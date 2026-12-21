@@ -1,0 +1,438 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import vm from "node:vm";
+import { fileURLToPath } from "node:url";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const diagSource = fs.readFileSync(path.join(__dirname, "js/error_diagnostics.js"), "utf8");
+
+function loadErrorDiagnostics() {
+  const sandbox = {
+    console,
+    Date,
+    RegExp,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Promise,
+    Error,
+    URL,
+    setTimeout,
+    clearTimeout,
+    window: {},
+    navigator: { onLine: true },
+    location: { origin: "https://example.invalid" },
+    document: {
+      getElementById: () => null,
+      createElement: () => ({}),
+      body: { appendChild: () => {} },
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.t = (s) => s;
+  vm.runInNewContext(diagSource, sandbox, { filename: "web/js/error_diagnostics.js" });
+  return sandbox.window.ErrorDiagnostics;
+}
+
+test("formatReport wraps diagnostic as safe Agent self-heal prompt with category checks", () => {
+  const ED = loadErrorDiagnostics();
+  const guide = ED.diagnose({
+    statusCode: 503,
+    mgyError: "gateway_offline",
+    rawMessage: "Gateway offline",
+  });
+  const report = ED.formatReport(guide, [
+    { id: "net", title: "1. Network", status: "ok", detail: "Online" },
+    { id: "gateway", title: "2. Gateway", status: "failed", detail: "HTTP 503", latencyMs: 142 },
+  ]);
+
+  assert.match(report, /Help me diagnose and fix this Multigravity issue/);
+  assert.match(report, /never run `mgy clear`/);
+  assert.match(report, /\[Multigravity Diagnostic\]/);
+  assert.match(report, /Category: gateway_offline/);
+  assert.match(report, /- \[FAIL\] 2\. Gateway \(142ms\): HTTP 503/);
+  assert.match(report, /Suggested Agent Checks:/);
+  assert.match(report, /mgy service status/);
+  assert.match(report, /mgy service install/);
+});
+
+test("formatReport includes upstreamReason-specific checks for cli_missing_csrf and ls_access_denied", () => {
+  const ED = loadErrorDiagnostics();
+
+  const csrfGuide = ED.diagnose({
+    statusCode: 503,
+    mgyError: "upstream_not_connected",
+    rawMessage: "cli_missing_csrf",
+    upstreamReason: "cli_missing_csrf",
+  });
+  const csrfReport = ED.formatReport(csrfGuide, []);
+  assert.match(csrfReport, /Upstream-Reason: cli_missing_csrf/);
+  assert.match(csrfReport, /mgy -cli/);
+
+  const deniedGuide = ED.diagnose({
+    statusCode: 503,
+    mgyError: "upstream_not_connected",
+    rawMessage: "ls_access_denied",
+    upstreamReason: "ls_access_denied",
+  });
+  const deniedReport = ED.formatReport(deniedGuide, []);
+  assert.match(deniedReport, /Upstream-Reason: ls_access_denied/);
+  assert.match(deniedReport, /mismatched privileges/);
+});
+
+test("formatReport redacts bearer tokens, query secrets, headers, and relay SIDs", () => {
+  const ED = loadErrorDiagnostics();
+  const guide = ED.diagnose({
+    statusCode: 401,
+    mgyError: "auth_expired",
+    rawMessage:
+      "GET https://r-a1b2c3d4.tw2.multigravity.app/api?token=supersecret123&pk=pubval999 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9",
+  });
+  const report = ED.formatReport(guide, [
+    {
+      id: "gateway",
+      title: "2. Gateway",
+      status: "failed",
+      detail: "Host https://r-deadbeef.hk1.multigravity.app X-Mgy-Token: leakedtok",
+    },
+  ]);
+
+  assert.doesNotMatch(report, /supersecret123/);
+  assert.doesNotMatch(report, /pubval999/);
+  assert.doesNotMatch(report, /eyJhbGciOiJIUzI1NiJ9/);
+  assert.doesNotMatch(report, /r-a1b2c3d4\./);
+  assert.doesNotMatch(report, /r-deadbeef\./);
+  assert.doesNotMatch(report, /leakedtok/);
+  assert.match(report, /r-\[REDACTED\]\.tw2\.multigravity\.app/);
+  assert.match(report, /r-\[REDACTED\]\.hk1\.multigravity\.app/);
+  assert.match(report, /token=\[REDACTED\]/);
+  assert.match(report, /pk=\[REDACTED\]/);
+  assert.match(report, /mgy pair/);
+});
+
+test("403 file access restricted maps to file_access_restricted instead of auth_expired", () => {
+  const ED = loadErrorDiagnostics();
+  const legacyGuide = ED.diagnose({
+    statusCode: 403,
+    rawMessage: "access to file is restricted",
+  });
+  assert.equal(legacyGuide.category, "file_access_restricted");
+  assert.equal(legacyGuide.severity, "warning");
+  assert.equal(legacyGuide.showsLinkDiagnostics, false);
+
+  const structuredGuide = ED.diagnose({
+    statusCode: 403,
+    mgyError: "file_access_restricted",
+    rawMessage: "HTTP 403",
+  });
+  assert.equal(structuredGuide.category, "file_access_restricted");
+
+  const report = ED.formatReport(legacyGuide, []);
+  assert.match(report, /Category: file_access_restricted/);
+  assert.match(report, /do NOT re-pair/);
+  assert.doesNotMatch(report, /mgy pair/);
+});
+
+test("413 relay_response_too_large shows dedicated shared-bandwidth relay limit guide", () => {
+  const ED = loadErrorDiagnostics();
+  const guide = ED.diagnose({
+    statusCode: 413,
+    mgyError: "relay_response_too_large",
+    rawMessage: "文件超过中继 64MB 限制",
+  });
+  assert.equal(guide.category, "payload_too_large");
+  assert.equal(guide.severity, "warning");
+  assert.equal(guide.title, "文件超过中继 64MB 限制");
+  assert.match(guide.summary, /免费中继节点带宽资源有限/);
+  assert.ok(Array.isArray(guide.checks) && guide.checks.length === 3);
+  assert.match(guide.checks[0], /局域网直连/);
+  assert.match(guide.checks[1], /Tailscale/);
+  assert.doesNotMatch(guide.checks[0], /图片数量/);
+
+  // Generic LAN 413 payload_too_large keeps standard upload hint.
+  const genericGuide = ED.diagnose({
+    statusCode: 413,
+    mgyError: "payload_too_large",
+    rawMessage: "request body too large",
+  });
+  assert.equal(genericGuide.category, "payload_too_large");
+  assert.equal(genericGuide.title, "文件或请求体积超出上限");
+
+  // Localized string-only fallbacks for ru/es/de/fr/id/th/it/pl/ar 64MB relay limit & network_unavailable
+  for (const msg of [
+    "Файл превышает лимит Relay 64 МБ.",
+    "Файл превышает лимит релея 64 МБ.",
+    "Файл превышает лимит ретрансляции 64 МБ.",
+    "El archivo supera el límite de 64 MB del relay.",
+    "Die Datei überschreitet das 64-MB-Relay-Limit.",
+    "Le fichier dépasse la limite Relay de 64 Mo.",
+    "File melebihi batas relay 64 MB.",
+    "File melebihi batas transfer relay 64 MB.",
+    "ไฟล์มีขนาดเกินขีดจำกัด Relay 64 MB",
+    "Il file supera il limite Relay di 64 MB.",
+    "Plik przekracza limit Relay 64 MB.",
+    "يتجاوز الملف حد Relay البالغ 64 MB.",
+    "Файл перевищує ліміт Relay 64 МБ.",
+    "Файл перевищує ліміт Relay у 64 МБ.",
+    "הקובץ חורג ממגבלת ה-Relay של 64 MB.",
+    "הקובץ חורג ממגבלת 64 MB של ה-Relay.",
+    "Fail melebihi had Relay 64 MB.",
+  ]) {
+    const g = ED.diagnose({ statusCode: 413, rawMessage: msg });
+    assert.equal(g.category, "payload_too_large", `Expected payload_too_large for: ${msg}`);
+    assert.equal(g.title, "文件超过中继 64MB 限制", `Expected 64MB relay guide for: ${msg}`);
+  }
+  for (const msg of [
+    "Не удалось подключиться к шлюзу",
+    "Сетевое соединение прервано",
+    "Sin conexión a la red",
+    "No se puede conectar con el Gateway",
+    "Keine Verbindung zum Gateway",
+    "Netzwerkverbindung unterbrochen",
+    "Impossible de se connecter au Gateway",
+    "Connexion réseau interrompue",
+    "Tidak dapat terhubung ke gateway",
+    "Koneksi jaringan terputus",
+    "ไม่สามารถเชื่อมต่อกับ Gateway ได้",
+    "การเชื่อมต่อเครือข่ายขาดหาย",
+    "Impossibile connettersi al Gateway",
+    "Connessione di rete interrotta",
+    "Nie można połączyć z Gateway",
+    "Połączenie sieciowe zostało przerwane",
+    "تعذر الاتصال بـ Gateway",
+    "انقطع اتصال الشبكة",
+    "Не вдалося підключитися до шлюзу",
+    "Мережеве з’єднання перервано",
+    "לא ניתן להתחבר ל-Gateway",
+    "חיבור הרשת נותק",
+    "Tidak dapat menyambung ke Gateway",
+    "Sambungan rangkaian terputus",
+  ]) {
+    const g = ED.diagnose({ rawMessage: msg });
+    assert.equal(g.category, "network_unavailable", `Expected network_unavailable for: ${msg}`);
+  }
+});
+
+test("buildHttpError sets structured isTimeout/code on 502/504/524 and isTimeoutError covers all 20 locales", () => {
+  const ED = loadErrorDiagnostics();
+
+  for (const status of [502, 504, 522, 524]) {
+    const err = ED.buildHttpError({ status, statusText: "Timeout", headers: new Map() }, { error: "upstream wait" }, "SendUserCascadeMessage");
+    assert.equal(err.isTimeout, true, `HTTP ${status} must set err.isTimeout = true`);
+    assert.equal(err.code, "gateway_timeout", `HTTP ${status} must set err.code = gateway_timeout`);
+    assert.equal(ED.isTimeoutError(err), true);
+  }
+
+  const err500 = ED.buildHttpError({ status: 500, statusText: "Internal Server Error", headers: new Map() }, { error: "db failure" }, "SendUserCascadeMessage");
+  assert.notEqual(err500.isTimeout, true);
+  assert.equal(ED.isTimeoutError(err500), false);
+
+  const abortErr = new Error("The operation was aborted");
+  abortErr.name = "AbortError";
+  assert.equal(ED.isTimeoutError(abortErr), true);
+
+  const localizedSamples = [
+    "Command reached the server, but response timed out",
+    "网关响应超时或链路波动",
+    "閘道回應逾時或連線波動",
+    "ゲートウェイ応答タイムアウト・回線不安定",
+    "게이트웨이 시간 초과 또는 불안정한 연결",
+    "Tempo limite do gateway ou conexão instável",
+    "Ağ geçidi zaman aşımı veya kararsız bağlantı",
+    "Gateway quá thời gian chờ hoặc kết nối không ổn định",
+    "Превышено время ожидания шлюза или нестабильное соединение",
+    "Tiempo de espera agotado del gateway o conexión inestable",
+    "Gateway-Zeitüberschreitung oder instabile Verbindung",
+    "Délai d'attente du Gateway expiré ou liaison instable",
+    "Gateway habis waktu atau tautan tidak stabil",
+    "Gateway หมดเวลาตอบกลับหรือการเชื่อมต่อไม่เสถียร",
+    "Timeout del Gateway o connessione instabile",
+    "Przekroczono limit czasu Gateway lub niestabilne połączenie",
+    "انتهت مهلة Gateway أو الاتصال غير مستقر",
+    "Перевищено час очікування шлюзу або нестабільне з’єднання",
+    "Час очікування шлюзу вичерпано або нестабільне з'єднання",
+    "פג זמן ההמתנה של ה-Gateway או שהחיבור אינו יציב",
+    "תם הזמן לתגובת ה-Gateway או שהחיבור אינו יציב",
+    "Masa menunggu Gateway tamat atau sambungan tidak stabil",
+    "Gateway tamat masa atau pautan tidak stabil",
+  ];
+  for (const sample of localizedSamples) {
+    assert.equal(ED.isTimeoutError(sample), true, `Expected timeout match for: ${sample}`);
+    const g = ED.diagnose({ rawMessage: sample });
+    assert.equal(g.category, "network_unavailable", `Expected network_unavailable for localized timeout: ${sample}`);
+  }
+});
+
+test("formatReport redacts relay tokens, OAuth tokens, JWTs, API keys, CLI token flags, and email local-parts", () => {
+  const ED = loadErrorDiagnostics();
+  const guide = ED.diagnose({
+    statusCode: 401,
+    mgyError: "auth_expired",
+    rawMessage: "relay=mgyr1.abcdef123456.sig999 tok_live_secret987654 ya29.a0AfH6SM_REAL_ACCESS_TOKEN 1//04abcDEF_REAL_REFRESH_TOKEN",
+  });
+  const report = ED.formatReport(guide, [
+    {
+      id: "h1",
+      title: "1. JWT & API Keys",
+      status: "failed",
+      detail: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV sk-proj-secret123456789 rk-live-secret123456789 pk-live-secret123456789 AIzaSyDummyKey1234567890abcd",
+    },
+    {
+      id: "h2",
+      title: "2. GitHub, CLI & Email",
+      status: "failed",
+      detail: "ghp_secretGitHubToken123456 gho_oauthGitHubToken123456 --csrf_token cliSecretVal123 --relay-token=cliEqSecret456 account alice.smith@example.com failed",
+    },
+  ]);
+
+  for (const secret of [
+    "mgyr1.abcdef123456",
+    "tok_live_secret987654",
+    "ya29.a0AfH6SM_REAL_ACCESS_TOKEN",
+    "1//04abcDEF_REAL_REFRESH_TOKEN",
+    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+    "sk-proj-secret123456789",
+    "rk-live-secret123456789",
+    "pk-live-secret123456789",
+    "AIzaSyDummyKey1234567890abcd",
+    "ghp_secretGitHubToken123456",
+    "gho_oauthGitHubToken123456",
+    "cliSecretVal123",
+    "cliEqSecret456",
+    "alice.smith@example.com",
+  ]) {
+    assert.equal(report.includes(secret), false, `formatReport leaked secret: ${secret}`);
+  }
+  assert.match(report, /a\*\*\*@example\.com/);
+
+  const safeGuide = ED.diagnoseError(
+    "load icon@2x.png git@github.com:org/repo --api-key secKey999 --password 'space pass' --csrf csrfVal888",
+    "check"
+  );
+  const safeReport = ED.formatReport(safeGuide, []);
+  assert.ok(safeReport.includes("icon@2x.png"), "Retina filename must remain intact");
+  assert.ok(safeReport.includes("git@github.com"), "git SSH address must remain intact");
+  assert.equal(safeReport.includes("secKey999"), false, "--api-key must be redacted");
+  assert.equal(safeReport.includes("space pass"), false, "quoted --password must be redacted");
+  assert.equal(safeReport.includes("csrfVal888"), false, "--csrf must be redacted");
+});
+
+test("429 tunnel_quota_exceeded returns dedicated 24h public relay traffic cap guide and tunnel_ip_busy/tunnel_rate_limited stay rate_limited", () => {
+  const ED = loadErrorDiagnostics();
+
+  const quotaGuide = ED.diagnose({
+    statusCode: 429,
+    mgyError: "tunnel_quota_exceeded",
+    rawMessage: "HTTP 429 tunnel_quota_exceeded",
+  });
+  assert.equal(quotaGuide.category, "rate_limited");
+  assert.equal(quotaGuide.severity, "warning");
+  assert.equal(quotaGuide.title, "公网中继 24 小时流量已达上限");
+  assert.match(quotaGuide.summary, /防滥用硬顶/);
+  assert.equal(quotaGuide.primaryAction, "dismiss");
+  assert.equal(quotaGuide.showsLinkDiagnostics, true);
+  assert.ok(Array.isArray(quotaGuide.checks) && quotaGuide.checks.length === 2);
+  assert.match(quotaGuide.checks[0], /局域网 Wi-Fi 直连/);
+  assert.match(quotaGuide.checks[1], /自建中继/);
+
+  for (const code of ["tunnel_ip_busy", "tunnel_rate_limited"]) {
+    const busyGuide = ED.diagnose({ statusCode: 429, mgyError: code, rawMessage: `HTTP 429 ${code}` });
+    assert.equal(busyGuide.category, "rate_limited");
+    assert.equal(busyGuide.severity, "warning");
+    assert.notEqual(busyGuide.title, "公网中继 24 小时流量已达上限");
+  }
+});
+
+test("Issue #173: probeUpstreamLaunchCapability and launchUpstreamAndWait handle connected, desktop/cli launch, and failure reasons", async () => {
+  const fetchCalls = [];
+  let mockFetchImpl = async () => ({ ok: false, status: 500, json: async () => ({}) });
+
+  const sandbox = {
+    window: { location: { href: "https://example.test/" } },
+    document: {
+      addEventListener() {},
+      getElementById() { return null; }
+    },
+    navigator: { onLine: true },
+    fetch: (url, init) => {
+      fetchCalls.push({ url, method: init?.method || "GET" });
+      return mockFetchImpl(url, init);
+    },
+    setTimeout: (fn) => { fn(); return 0; },
+    clearTimeout() {},
+    Date,
+    console,
+    URL,
+    Promise,
+  };
+  sandbox.window.document = sandbox.document;
+  sandbox.t = (s) => s;
+  vm.createContext(sandbox);
+  vm.runInContext(diagSource, sandbox, { filename: "web/js/error_diagnostics.js" });
+  const ED = sandbox.window.ErrorDiagnostics;
+
+  // 1. Connected -> alreadyConnected=true, canLaunch=false
+  mockFetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ status: "connected", upstream: { is_healthy: true, port: 54321 }, can_launch_upstream: true }),
+  });
+  let cap = await ED.probeUpstreamLaunchCapability();
+  assert.deepEqual({ ...cap }, { canLaunch: false, target: "", alreadyConnected: true, reason: "" });
+
+  // 2. Disconnected + antigravity_not_running + can_launch_upstream -> canLaunch=true, target=cli
+  mockFetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ status: "disconnected", upstream_reason: "antigravity_not_running", can_launch_upstream: true, launch_target: "cli" }),
+  });
+  cap = await ED.probeUpstreamLaunchCapability();
+  assert.deepEqual({ ...cap }, { canLaunch: true, target: "cli", alreadyConnected: false, reason: "antigravity_not_running" });
+
+  // 3. Disconnected + ls_access_denied -> never offers launch
+  mockFetchImpl = async () => ({
+    ok: true,
+    json: async () => ({ status: "disconnected", upstream_reason: "ls_access_denied", can_launch_upstream: true, launch_target: "desktop" }),
+  });
+  cap = await ED.probeUpstreamLaunchCapability();
+  assert.equal(cap.canLaunch, false);
+  assert.equal(cap.reason, "ls_access_denied");
+
+  // 4. launchUpstreamAndWait: launching -> ls_not_ready -> connected
+  const statuses = [];
+  let statusPollCount = 0;
+  mockFetchImpl = async (url, init) => {
+    if (url === "/gateway/upstream/launch" && init?.method === "POST") {
+      return { ok: true, json: async () => ({ ok: true, status: "launching", target: "desktop" }) };
+    }
+    statusPollCount += 1;
+    if (statusPollCount === 1) {
+      return { ok: true, json: async () => ({ status: "disconnected", upstream_reason: "ls_not_ready" }) };
+    }
+    return { ok: true, json: async () => ({ status: "connected", upstream: { is_healthy: true } }) };
+  };
+  const resOk = await ED.launchUpstreamAndWait({
+    targetHint: "desktop",
+    onStatus: (s) => statuses.push(s),
+  });
+  assert.equal(resOk.ok, true);
+  assert.equal(resOk.status, "connected");
+  assert.equal(statuses[0], "正在启动电脑端 Antigravity...");
+  assert.equal(statuses[1], "已启动，等待服务就绪...");
+
+  // 5. launchUpstreamAndWait: permission isolation detected during poll aborts promptly
+  mockFetchImpl = async (url, init) => {
+    if (url === "/gateway/upstream/launch" && init?.method === "POST") {
+      return { ok: true, json: async () => ({ ok: true, status: "launching", target: "desktop" }) };
+    }
+    return { ok: true, json: async () => ({ status: "disconnected", upstream_reason: "ls_access_denied" }) };
+  };
+  const resDenied = await ED.launchUpstreamAndWait({ targetHint: "desktop" });
+  assert.equal(resDenied.ok, false);
+  assert.match(resDenied.message, /权限隔离/);
+});

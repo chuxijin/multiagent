@@ -1,0 +1,187 @@
+package main
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"antigravity-mobile/internal/relay"
+)
+
+func TestRunTokenCmd_OfflineSignAndVerify(t *testing.T) {
+	secret := "byo-relay-test-secret-0123456789"
+
+	var stdout, stderr bytes.Buffer
+	err := runTokenCmd([]string{
+		"--domain", "dev.example.com",
+		"--secret", secret,
+		"--endpoint", "wss://relay.example.com/_mgy_tunnel",
+		"--region", "home",
+		"--json",
+	}, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("runTokenCmd failed: %v", err)
+	}
+
+	var parsed struct {
+		Token     string            `json:"token"`
+		Domain    string            `json:"domain"`
+		PublicURL string            `json:"public_url"`
+		ShortID   string            `json:"short_id"`
+		OwnerHash string            `json:"owner_hash"`
+		Region    string            `json:"region"`
+		Env       map[string]string `json:"env"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal json output: %v (raw=%s)", err, stdout.String())
+	}
+	if !strings.HasPrefix(parsed.Token, "mgyr1.") {
+		t.Fatalf("expected mgyr1 token, got %q", parsed.Token)
+	}
+	if parsed.Domain != "dev.example.com" || parsed.PublicURL != "https://dev.example.com" {
+		t.Fatalf("unexpected domain/url: %+v", parsed)
+	}
+	if parsed.Env["MGY_CUSTOM_RELAY_ENDPOINT"] != "wss://relay.example.com/_mgy_tunnel" {
+		t.Fatalf("unexpected env endpoint: %+v", parsed.Env)
+	}
+
+	// Verify token against a self-hosted relay.Server configured for .example.com
+	claims, err := relay.VerifyToken(secret, parsed.Token, time.Now(), 0)
+	if err != nil {
+		t.Fatalf("VerifyToken failed: %v", err)
+	}
+	if claims.Domain != "dev.example.com" || claims.Region != "home" {
+		t.Fatalf("unexpected verified claims: %+v", claims)
+	}
+
+	peeked, err := relay.PeekTokenClaims(parsed.Token)
+	if err != nil || peeked.Domain != "dev.example.com" {
+		t.Fatalf("PeekTokenClaims failed: err=%v peeked=%+v", err, peeked)
+	}
+}
+
+func TestRunTokenCmd_ValidationErrors(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	if err := runTokenCmd([]string{"--secret", "abc"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error when --domain missing")
+	}
+	if err := runTokenCmd([]string{"--domain", "dev.example.com", "--secret", ""}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error when secret missing")
+	}
+	if err := runTokenCmd([]string{"--domain", "invalid_host", "--secret", "sec"}, &stdout, &stderr); err == nil {
+		t.Fatal("expected error for invalid hostname")
+	}
+}
+
+func TestParseTrustedProxyCIDRs(t *testing.T) {
+	nets, err := parseTrustedProxyCIDRs("173.245.48.0/20, 10.0.0.5, 2400:cb00::/32")
+	if err != nil {
+		t.Fatalf("parseTrustedProxyCIDRs valid: %v", err)
+	}
+	if len(nets) != 3 {
+		t.Fatalf("expected 3 parsed CIDRs, got %d", len(nets))
+	}
+	if _, err := parseTrustedProxyCIDRs("not-a-cidr"); err == nil {
+		t.Fatal("expected error for invalid CIDR")
+	}
+}
+
+func TestHostDispatchAndSNICertSelection(t *testing.T) {
+	relayHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("relay"))
+	})
+	pushHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("push"))
+	})
+
+	h := newHostDispatchHandler(relayHandler, pushHandler, []string{"push.multigravity.app", "PUSH.JIUGE.SPACE."})
+
+	for _, tc := range []struct {
+		host string
+		want string
+	}{
+		{"push.multigravity.app", "push"},
+		{"push.multigravity.app:443", "push"},
+		{"push.jiuge.space", "push"},
+		{"usw1.multigravity.app", "relay"},
+		{"abc12345.usw1.multigravity.app:443", "relay"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+		req.Host = tc.host
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if got := rec.Body.String(); got != tc.want {
+			t.Errorf("host %q routed to %q, want %q", tc.host, got, tc.want)
+		}
+	}
+
+	defaultCert := &tls.Certificate{Certificate: [][]byte{[]byte("default-cert")}}
+	pushCert := &tls.Certificate{Certificate: [][]byte{[]byte("push-cert")}}
+	tlsCfg := buildSNITLSConfig(defaultCert, pushCert, []string{"push.multigravity.app", "push.jiuge.space"})
+
+	gotPush, err := tlsCfg.GetCertificate(&tls.ClientHelloInfo{ServerName: "PUSH.MULTIGRAVITY.APP."})
+	if err != nil || gotPush != pushCert {
+		t.Fatalf("expected pushCert for push.multigravity.app, got %v (err=%v)", gotPush, err)
+	}
+	gotDefault, err := tlsCfg.GetCertificate(&tls.ClientHelloInfo{ServerName: "usw1.multigravity.app"})
+	if err != nil || gotDefault != defaultCert {
+		t.Fatalf("expected defaultCert for usw1.multigravity.app, got %v (err=%v)", gotDefault, err)
+	}
+}
+
+type deadlineTrackingRW struct {
+	*httptest.ResponseRecorder
+	readDeadlines  []time.Time
+	writeDeadlines []time.Time
+}
+
+func (d *deadlineTrackingRW) SetReadDeadline(t time.Time) error {
+	d.readDeadlines = append(d.readDeadlines, t)
+	return nil
+}
+
+func (d *deadlineTrackingRW) SetWriteDeadline(t time.Time) error {
+	d.writeDeadlines = append(d.writeDeadlines, t)
+	return nil
+}
+
+func TestHostDispatchResetsDeadlinesAfterPush(t *testing.T) {
+	relayHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	pushHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := newHostDispatchHandler(relayHandler, pushHandler, []string{"push.multigravity.app"})
+
+	// Bodyless request: read deadline cleared on return, write deadline stays bounded for finishRequest flush.
+	rw := &deadlineTrackingRW{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodPost, "/api/push", nil)
+	req.Host = "push.multigravity.app"
+	h.ServeHTTP(rw, req)
+
+	if len(rw.readDeadlines) == 0 || !rw.readDeadlines[len(rw.readDeadlines)-1].IsZero() {
+		t.Fatalf("expected bodyless read deadline to be cleared on return, got %v", rw.readDeadlines)
+	}
+	if len(rw.writeDeadlines) < 2 || rw.writeDeadlines[len(rw.writeDeadlines)-1].IsZero() {
+		t.Fatalf("expected bounded write drain deadline on return, got %v", rw.writeDeadlines)
+	}
+
+	// Body-bearing request: read deadline must stay bounded (non-zero) so net/http finishRequest()
+	// cannot hang forever draining an unconsumed HTTP/1.1 request body.
+	rwBody := &deadlineTrackingRW{ResponseRecorder: httptest.NewRecorder()}
+	reqBody := httptest.NewRequest(http.MethodPost, "/api/push", strings.NewReader(`{"ok":true}`))
+	reqBody.Host = "push.multigravity.app"
+	h.ServeHTTP(rwBody, reqBody)
+
+	if len(rwBody.readDeadlines) < 2 || rwBody.readDeadlines[len(rwBody.readDeadlines)-1].IsZero() {
+		t.Fatalf("expected body-bearing read deadline to stay bounded for drain, got %v", rwBody.readDeadlines)
+	}
+}

@@ -1,0 +1,99 @@
+package com.antigravity.mobile.ui.viewmodel
+
+import com.antigravity.mobile.ui.util.loc
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.antigravity.mobile.data.model.PairingInfo
+import com.antigravity.mobile.data.service.ApiClient
+import com.antigravity.mobile.data.service.FcmTokenManager
+import com.antigravity.mobile.data.service.PreferencesManager
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+
+import android.util.Log
+
+sealed interface PairingUiState {
+    data object Idle : PairingUiState
+    data class Pairing(val message: String) : PairingUiState
+    data object Success : PairingUiState
+    data class Error(val message: String) : PairingUiState
+}
+
+class PairingViewModel(
+    private val apiClient: ApiClient,
+    private val prefs: PreferencesManager,
+    private var onPreheatData: (suspend () -> Unit)? = null
+) : ViewModel() {
+
+    private val _uiState = MutableStateFlow<PairingUiState>(
+        if (prefs.isPaired()) PairingUiState.Success else PairingUiState.Idle
+    )
+    val uiState: StateFlow<PairingUiState> = _uiState.asStateFlow()
+    private var pairingJob: Job? = null
+
+    fun setPreheatAction(action: suspend () -> Unit) {
+        onPreheatData = action
+    }
+
+    fun pairWithUri(uriString: String) {
+        val info = PairingInfo.parseFromUri(uriString)
+        if (info == null) {
+            _uiState.value = PairingUiState.Error("无法识别配对链接，请扫描正确的 agy://pair 二维码".loc)
+            return
+        }
+
+        executePairing(info)
+    }
+
+    fun pairWithInfo(info: PairingInfo) {
+        executePairing(info)
+    }
+
+    fun pairWithHostAndCode(host: String, port: Int, code: String, ssl: Boolean) {
+        executePairing(
+            PairingInfo.fromManualInput(
+                rawHost = host,
+                rawPort = port,
+                rawCode = code,
+                ssl = ssl
+            )
+        )
+    }
+
+    private fun executePairing(info: PairingInfo) {
+        pairingJob?.cancel()
+        _uiState.value = PairingUiState.Pairing("正在向网关验证并签发设备证书...".loc)
+        pairingJob = viewModelScope.launch {
+            val result = apiClient.pair(info)
+            result.onSuccess {
+                FcmTokenManager.refreshAndSyncIfPaired(prefs = prefs, apiClient = apiClient, force = true)
+                _uiState.value = PairingUiState.Pairing("正在同步会话与工作区...".loc)
+                try {
+                    onPreheatData?.invoke()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w("PairingViewModel", "Failed to preheat data: ${e.message}")
+                }
+                _uiState.value = PairingUiState.Success
+            }.onFailure { err ->
+                _uiState.value = PairingUiState.Error(err.message ?: "配对失败，请检查网络和网关".loc)
+            }
+        }
+    }
+
+    fun resetState() {
+        pairingJob?.cancel()
+        pairingJob = null
+        _uiState.value = PairingUiState.Idle
+    }
+
+    override fun onCleared() {
+        onPreheatData = null
+        super.onCleared()
+    }
+}

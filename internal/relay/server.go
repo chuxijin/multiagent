@@ -1,0 +1,1411 @@
+package relay
+
+import (
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/netip"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/gorilla/websocket"
+	"github.com/hashicorp/yamux"
+)
+
+const (
+	TunnelUpgradePath                = "/_mgy_tunnel"
+	RelayVersion                     = "1.2.3"
+	HeaderPoolMaxConns               = "X-Mgy-Relay-Pool-Max"
+	defaultMaxConnsPerTunnel         = 4
+	relayWSReadBufferSize            = 16 << 10 // TLS records cap at 16 KiB; avoids 64 KiB idle per-conn bloat
+	relayWSWriteBufferSize           = 32 << 10 // pooled via WriteBufferPool so idle conns hold 0 B write buffer
+	relayProxyCopyBufferSize         = 32 << 10 // shared across ReverseProxy instances via httputil.BufferPool
+	maxIPRateEntries                 = 8192     // hard cap on per-IP register rate table entries
+	ipRateSweepInterval              = 15 * time.Second
+	defaultSIDStatsSweepInterval     = 10 * time.Minute
+	defaultMaxStreamsPerIPPerTunnel  = 32
+	largeProxyUploadThreshold        = int64(1 << 20) // 1 MiB threshold for slow-network large upload read deadline
+	nonWSProxyReadTimeout            = 60 * time.Second
+	nonWSProxyLargeUploadReadTimeout = 240 * time.Second
+	nonWSProxyWriteTimeout           = 240 * time.Second
+)
+
+// relayBufferPool implements httputil.BufferPool using a sync.Pool of fixed-size byte slices.
+type ServerConfig struct {
+	SigningSecret            string
+	ControlHosts             []string      // hosts that serve /healthz and /_mgy_tunnel (e.g. "relay.jiuge.space")
+	AllowedSuffixes          []string      // allowed tunnel domain suffixes (e.g. ".jiuge.space")
+	ReservedHosts            []string      // domains forbidden from being claimed as user tunnels
+	MaxTunnels               int           // global concurrent tunnel ceiling (default 10000)
+	MaxStreamsPerTunnel      int           // concurrent HTTP/WS streams per tunnel (default 64)
+	MaxStreamsPerIPPerTunnel int           // concurrent HTTP/WS streams per client IP per tunnel (default 32; <0 disables)
+	MaxConnsPerTunnel        int           // max parallel yamux connections per gateway domain (default 4)
+	TokenMaxAge              time.Duration // 0 = no expiry (tokens are long-lived until rotated)
+	TrustedProxyCIDRs        []*net.IPNet  // optional additional proxy/CDN CIDRs trusted to set CF-Connecting-IP
+	Logger                   *slog.Logger
+
+	// Per-SID anti-abuse guards (0 = safe default; < 0 = disabled).
+	MaxRequestBodyBytes           int64         // per-request HTTP body cap (default 80 MiB; WebSocket exempt)
+	PerTunnelRateBytesPerSec      int64         // sustained per-SID bandwidth cap (default 2.5 MB/s = 20 Mbps)
+	PerTunnelBurstBytes           int64         // burst allowance per SID (default 16 MiB)
+	PerTunnelDailySoftBytes       int64         // rolling 24h bytes triggering automatic soft-throttle (default 2 GiB)
+	PerTunnelDailyHardBytes       int64         // rolling 24h bytes triggering hard 429 cutoff (default 10 GiB)
+	PerTunnelThrottledBytesPerSec int64         // downgraded bandwidth when soft-throttled (default 256 KiB/s)
+	PerIPDailySoftBytes           int64         // rolling 24h bytes aggregated per gateway source IP triggering soft-throttle (default 6 GiB; <0 disables)
+	PerIPDailyHardBytes           int64         // rolling 24h bytes aggregated per gateway source IP triggering hard 429 cutoff (default 20 GiB; <0 disables)
+	PerTunnelRPS                  float64       // sustained per-SID HTTP request rate limit (default 30 req/s)
+	PerTunnelRPSBurst             int           // per-SID request burst allowance (default 60)
+	SIDStatsSweepInterval         time.Duration // optional background idle sidStats eviction cadence (default 10m; <0 disables background ticker)
+}
+
+var errGatewayOffline = errors.New("gateway_offline")
+
+var defaultRelayCloudflareCIDRs = mustParseRelayCIDRs([]string{
+	"173.245.48.0/20",
+	"103.21.244.0/22",
+	"103.22.200.0/22",
+	"103.31.4.0/22",
+	"141.101.64.0/18",
+	"108.162.192.0/18",
+	"190.93.240.0/20",
+	"188.114.96.0/20",
+	"197.234.240.0/22",
+	"198.41.128.0/17",
+	"162.158.0.0/15",
+	"104.16.0.0/13",
+	"104.24.0.0/14",
+	"172.64.0.0/13",
+	"131.0.72.0/22",
+	"2400:cb00::/32",
+	"2606:4700::/32",
+	"2803:f800::/32",
+	"2405:b500::/32",
+	"2405:8100::/32",
+	"2a06:98c0::/29",
+	"2c0f:f248::/32",
+})
+
+func mustParseRelayCIDRs(raws []string) []*net.IPNet {
+	out := make([]*net.IPNet, 0, len(raws))
+	for _, r := range raws {
+		_, n, err := net.ParseCIDR(r)
+		if err == nil && n != nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+type Server struct {
+	cfg               ServerConfig
+	logger            *slog.Logger
+	startedAt         time.Time
+	controlHosts      map[string]bool
+	reservedHosts     map[string]bool
+	suffixes          []string
+	trustedProxyCIDRs []*net.IPNet
+	upgrader          websocket.Upgrader
+	proxyBufPool      *relayBufferPool
+
+	mu            sync.RWMutex
+	tunnels       map[string]*tunnelGroup // domain -> active tunnel group (1..N yamux conns)
+	activeStreams atomic.Int64
+	totalStreams  atomic.Int64
+
+	healthzMu        sync.Mutex
+	healthzCachedAt  time.Time
+	healthzCachedGen uint64
+	healthzBody      []byte
+	healthzGen       atomic.Uint64
+
+	rateMu        sync.Mutex
+	ipRates       map[string]*ipBucket
+	lastRateSweep time.Time
+
+	quotaCfg         sidQuotaConfig
+	sidStatsMu       sync.Mutex
+	sidStats         map[string]*sidQuotaState
+	lastSIDSweep     time.Time
+	sidSweepInterval time.Duration
+
+	ipQuotaCfg  ipQuotaConfig
+	ipStatsMu   sync.Mutex
+	ipStats     map[string]*ipQuotaState
+	lastIPSweep time.Time
+
+	closeOnce sync.Once
+	stopCh    chan struct{}
+	closed    bool
+}
+
+type relayResponseControllerKey struct{}
+
+type relayDeadlineState struct {
+	rc       *http.ResponseController
+	upgraded atomic.Bool
+}
+
+const (
+	relayControlTimeout     = 15 * time.Second
+	relayDrainTimeout       = 5 * time.Second
+	relayHealthzCacheWindow = 2 * time.Second
+)
+
+const maxSIDQuotaEntries = 8192
+
+type ipBucket struct {
+	windowStart time.Time
+	lastSeen    time.Time
+	count       int
+}
+
+// NewServer constructs a new mgy-relay HTTP/WebSocket handler.
+func NewServer(cfg ServerConfig) (*Server, error) {
+	if strings.TrimSpace(cfg.SigningSecret) == "" {
+		return nil, fmt.Errorf("SigningSecret is required")
+	}
+	if cfg.MaxTunnels <= 0 {
+		cfg.MaxTunnels = 10000
+	}
+	if cfg.MaxStreamsPerTunnel <= 0 {
+		cfg.MaxStreamsPerTunnel = 64
+	}
+	if cfg.MaxStreamsPerIPPerTunnel == 0 {
+		if cfg.MaxStreamsPerTunnel < defaultMaxStreamsPerIPPerTunnel {
+			cfg.MaxStreamsPerIPPerTunnel = cfg.MaxStreamsPerTunnel
+		} else {
+			cfg.MaxStreamsPerIPPerTunnel = defaultMaxStreamsPerIPPerTunnel
+		}
+	}
+	if cfg.MaxConnsPerTunnel <= 0 {
+		cfg.MaxConnsPerTunnel = defaultMaxConnsPerTunnel
+	}
+	if cfg.MaxConnsPerTunnel > 8 {
+		cfg.MaxConnsPerTunnel = 8
+	}
+	if cfg.MaxRequestBodyBytes == 0 {
+		cfg.MaxRequestBodyBytes = defaultMaxRequestBodyBytes
+	}
+	if cfg.PerTunnelRateBytesPerSec == 0 {
+		cfg.PerTunnelRateBytesPerSec = defaultPerTunnelRateBytesPerSec
+	}
+	if cfg.PerTunnelBurstBytes == 0 {
+		cfg.PerTunnelBurstBytes = defaultPerTunnelBurstBytes
+	}
+	if cfg.PerTunnelDailySoftBytes == 0 {
+		cfg.PerTunnelDailySoftBytes = defaultPerTunnelDailySoftBytes
+	}
+	if cfg.PerTunnelDailyHardBytes == 0 {
+		cfg.PerTunnelDailyHardBytes = defaultPerTunnelDailyHardBytes
+	}
+	if cfg.PerTunnelThrottledBytesPerSec == 0 {
+		cfg.PerTunnelThrottledBytesPerSec = defaultPerTunnelThrottledBytesPerSec
+	}
+	if cfg.PerIPDailySoftBytes == 0 {
+		cfg.PerIPDailySoftBytes = defaultPerIPDailySoftBytes
+	}
+	if cfg.PerIPDailyHardBytes == 0 {
+		cfg.PerIPDailyHardBytes = defaultPerIPDailyHardBytes
+	}
+	if cfg.PerTunnelRPS == 0 {
+		cfg.PerTunnelRPS = defaultPerTunnelRPS
+	}
+	if cfg.PerTunnelRPS > 0 && cfg.PerTunnelRPSBurst == 0 {
+		if cfg.PerTunnelRPS == defaultPerTunnelRPS {
+			cfg.PerTunnelRPSBurst = defaultPerTunnelRPSBurst
+		} else {
+			cfg.PerTunnelRPSBurst = int(math.Ceil(cfg.PerTunnelRPS * 2))
+			if cfg.PerTunnelRPSBurst < 1 {
+				cfg.PerTunnelRPSBurst = 1
+			}
+		}
+	}
+	throttledBurst := cfg.PerTunnelThrottledBytesPerSec
+	if throttledBurst > 0 {
+		if throttledBurst < 4<<10 {
+			throttledBurst = 4 << 10
+		}
+		if cfg.PerTunnelBurstBytes > 0 && throttledBurst > cfg.PerTunnelBurstBytes {
+			throttledBurst = cfg.PerTunnelBurstBytes
+		}
+	}
+	quotaCfg := sidQuotaConfig{
+		normalRate:     cfg.PerTunnelRateBytesPerSec,
+		normalBurst:    cfg.PerTunnelBurstBytes,
+		dailySoftBytes: cfg.PerTunnelDailySoftBytes,
+		dailyHardBytes: cfg.PerTunnelDailyHardBytes,
+		throttledRate:  cfg.PerTunnelThrottledBytesPerSec,
+		throttledBurst: throttledBurst,
+		rps:            cfg.PerTunnelRPS,
+		rpsBurst:       cfg.PerTunnelRPSBurst,
+	}
+	ipQuotaCfg := ipQuotaConfig{
+		dailySoftBytes: cfg.PerIPDailySoftBytes,
+		dailyHardBytes: cfg.PerIPDailyHardBytes,
+		throttledRate:  cfg.PerTunnelThrottledBytesPerSec,
+		throttledBurst: throttledBurst,
+	}
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	ctrl := make(map[string]bool, len(cfg.ControlHosts))
+	for _, h := range cfg.ControlHosts {
+		h = normalizeHost(h)
+		if h != "" {
+			ctrl[h] = true
+		}
+	}
+
+	var suffixes []string
+	usesOfficialSpace := false
+	usesOfficialApp := false
+	for _, s := range cfg.AllowedSuffixes {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			continue
+		}
+		if !strings.HasPrefix(s, ".") {
+			s = "." + s
+		}
+		if s == ".jiuge.space" || strings.HasSuffix(s, ".jiuge.space") {
+			usesOfficialSpace = true
+		}
+		if s == ".multigravity.app" || strings.HasSuffix(s, ".multigravity.app") {
+			usesOfficialApp = true
+		}
+		suffixes = append(suffixes, s)
+	}
+	for h := range ctrl {
+		if h == "jiuge.space" || strings.HasSuffix(h, ".jiuge.space") {
+			usesOfficialSpace = true
+		}
+		if h == "multigravity.app" || strings.HasSuffix(h, ".multigravity.app") {
+			usesOfficialApp = true
+		}
+	}
+
+	reserved := make(map[string]bool)
+	if usesOfficialSpace {
+		for _, official := range []string{
+			"jiuge.space",
+			"www.jiuge.space",
+			"mgy.jiuge.space",
+			"dispatcher.jiuge.space",
+			"push.jiuge.space",
+			"relay.jiuge.space",
+			"hal9000.jiuge.space",
+		} {
+			reserved[official] = true
+		}
+	}
+	if usesOfficialApp {
+		for _, official := range []string{
+			"multigravity.app",
+			"www.multigravity.app",
+			"dispatcher.multigravity.app",
+			"push.multigravity.app",
+			"relay.multigravity.app",
+		} {
+			reserved[official] = true
+		}
+	}
+	for h := range ctrl {
+		reserved[h] = true
+	}
+	for _, h := range cfg.ReservedHosts {
+		h = normalizeHost(h)
+		if h != "" {
+			reserved[h] = true
+		}
+	}
+
+	sidSweepInterval := cfg.SIDStatsSweepInterval
+	if sidSweepInterval == 0 {
+		sidSweepInterval = defaultSIDStatsSweepInterval
+	}
+
+	srv := &Server{
+		cfg:               cfg,
+		logger:            logger,
+		startedAt:         time.Now(),
+		controlHosts:      ctrl,
+		reservedHosts:     reserved,
+		suffixes:          suffixes,
+		trustedProxyCIDRs: append(append([]*net.IPNet(nil), defaultRelayCloudflareCIDRs...), cfg.TrustedProxyCIDRs...),
+		upgrader: websocket.Upgrader{
+			ReadBufferSize:  relayWSReadBufferSize,
+			WriteBufferSize: relayWSWriteBufferSize,
+			WriteBufferPool: &sync.Pool{},
+			CheckOrigin: func(r *http.Request) bool {
+				// Tunnel ingress is authenticated by Bearer HMAC token, never cookies.
+				return true
+			},
+		},
+		proxyBufPool:     newRelayBufferPool(relayProxyCopyBufferSize),
+		tunnels:          make(map[string]*tunnelGroup),
+		ipRates:          make(map[string]*ipBucket),
+		quotaCfg:         quotaCfg,
+		sidStats:         make(map[string]*sidQuotaState),
+		sidSweepInterval: sidSweepInterval,
+		ipQuotaCfg:       ipQuotaCfg,
+		ipStats:          make(map[string]*ipQuotaState),
+		stopCh:           make(chan struct{}),
+	}
+	if sidSweepInterval > 0 {
+		go srv.runSIDStatsSweeper(sidSweepInterval)
+	}
+	return srv, nil
+}
+
+// ActiveTunnels returns the number of currently connected gateways.
+func (s *Server) ActiveTunnels() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return len(s.tunnels)
+}
+
+// ActiveConns returns the total number of live yamux connections across all gateways.
+func (s *Server) ActiveConns() int {
+	s.mu.RLock()
+	groups := make([]*tunnelGroup, 0, len(s.tunnels))
+	for _, g := range s.tunnels {
+		groups = append(groups, g)
+	}
+	s.mu.RUnlock()
+
+	total := 0
+	for _, g := range groups {
+		g.mu.RLock()
+		for _, c := range g.conns {
+			if !c.session.IsClosed() {
+				total++
+			}
+		}
+		g.mu.RUnlock()
+	}
+	return total
+}
+
+// Close terminates all active gateway sessions gracefully.
+func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		if s.stopCh != nil {
+			close(s.stopCh)
+		}
+	})
+	s.mu.Lock()
+	s.closed = true
+	groups := make([]*tunnelGroup, 0, len(s.tunnels))
+	for _, g := range s.tunnels {
+		groups = append(groups, g)
+	}
+	s.tunnels = make(map[string]*tunnelGroup)
+	s.mu.Unlock()
+
+	for _, g := range groups {
+		g.mu.Lock()
+		conns := append([]*tunnelConn(nil), g.conns...)
+		g.conns = nil
+		g.mu.Unlock()
+		for _, c := range conns {
+			_ = c.session.Close()
+		}
+	}
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	ds := &relayDeadlineState{rc: rc}
+	hasBody := r.Body != nil && r.Body != http.NoBody
+	now := time.Now()
+	// Bound all control, auth-error, and early-return paths so unauthenticated HTTP/1.1 callers
+	// withholding body bytes cannot pin net/http finishRequest() draining up to 256 KiB forever.
+	if hasBody {
+		_ = rc.SetReadDeadline(now.Add(relayControlTimeout))
+	}
+	_ = rc.SetWriteDeadline(now.Add(relayControlTimeout))
+	defer func() {
+		if ds.upgraded.Load() {
+			return
+		}
+		if hasBody {
+			_ = rc.SetReadDeadline(time.Now().Add(relayDrainTimeout))
+		} else {
+			_ = rc.SetReadDeadline(time.Time{})
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(relayDrainTimeout))
+	}()
+	r = r.WithContext(context.WithValue(r.Context(), relayResponseControllerKey{}, ds))
+
+	host := normalizeHost(r.Host)
+
+	// 1. Gateway reverse-tunnel registration endpoint
+	if r.URL.Path == TunnelUpgradePath && (s.isControlHostOrIP(host) || len(s.controlHosts) == 0) {
+		s.handleTunnelConnect(w, r)
+		return
+	}
+
+	// 2. Relay server health check (only on control hosts, loopback, or raw IP — NEVER hijack user tunnel /healthz!)
+	if (r.URL.Path == "/healthz" || r.URL.Path == "/") && s.isControlHostOrIP(host) {
+		s.handleHealthz(w, r)
+		return
+	}
+
+	// 3. Forward public traffic to the registered gateway session for this Host
+	s.handlePublicProxy(w, r, host)
+}
+
+func (s *Server) isControlHost(host string) bool {
+	return s.controlHosts[host]
+}
+
+func (s *Server) isControlHostOrIP(host string) bool {
+	if s.controlHosts[host] || host == "" || host == "localhost" {
+		return true
+	}
+	return net.ParseIP(host) != nil
+}
+
+func (s *Server) isDomainAllowed(domain string) bool {
+	if s.reservedHosts[domain] {
+		return false
+	}
+	if len(s.suffixes) == 0 {
+		return true
+	}
+	for _, suf := range s.suffixes {
+		if strings.HasSuffix(domain, suf) && len(domain) > len(suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizeRateLimitIP canonicalizes IPv4/IPv6 client addresses and groups IPv6 clients
+// by /64 prefix so a single IPv6 allocation cannot multiply rate-limit buckets.
+func normalizeRateLimitIP(raw string) string {
+	s := strings.TrimSpace(strings.Trim(raw, "[]"))
+	if s == "" {
+		return ""
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		addr = addr.Unmap()
+		if addr.Is6() {
+			return netip.PrefixFrom(addr, 64).Masked().String()
+		}
+		return addr.String()
+	}
+	return s
+}
+
+func hasValidTokenFormat(token string) bool {
+	if !strings.HasPrefix(token, tokenPrefix+".") || len(token) > 4096 {
+		return false
+	}
+	parts := strings.Split(token, ".")
+	return len(parts) == 3 && parts[0] == tokenPrefix && len(parts[1]) > 0 && len(parts[2]) > 0
+}
+
+func (s *Server) allowRegisterIP(ip string) bool {
+	key := normalizeRateLimitIP(ip)
+	now := time.Now()
+	s.rateMu.Lock()
+	defer s.rateMu.Unlock()
+
+	if b, ok := s.ipRates[key]; ok {
+		b.lastSeen = now
+		if now.Sub(b.windowStart) > time.Minute {
+			b.windowStart = now
+			b.count = 1
+			return true
+		}
+		b.count++
+		return b.count <= 30
+	}
+
+	if len(s.ipRates) > 4096 && now.Sub(s.lastRateSweep) >= ipRateSweepInterval {
+		s.lastRateSweep = now
+		for k, b := range s.ipRates {
+			if now.Sub(b.windowStart) > time.Minute {
+				delete(s.ipRates, k)
+			}
+		}
+	}
+
+	// SEC: Force-sweep expired entries BEFORE rejecting or evicting when at cap,
+	// and if still at cap evict oldest entries so spoofed floods cannot globally lock out new gateways.
+	if len(s.ipRates) >= maxIPRateEntries {
+		s.lastRateSweep = now
+		for k, b := range s.ipRates {
+			if now.Sub(b.windowStart) > time.Minute {
+				delete(s.ipRates, k)
+			}
+		}
+	}
+
+	if len(s.ipRates) >= maxIPRateEntries {
+		type ipEntry struct {
+			k  string
+			ts time.Time
+		}
+		entries := make([]ipEntry, 0, len(s.ipRates))
+		for k, b := range s.ipRates {
+			ts := b.lastSeen
+			if ts.IsZero() {
+				ts = b.windowStart
+			}
+			entries = append(entries, ipEntry{k: k, ts: ts})
+		}
+		sort.Slice(entries, func(i, j int) bool {
+			return entries[i].ts.Before(entries[j].ts)
+		})
+		evictN := len(s.ipRates) - maxIPRateEntries + 64
+		if evictN > len(entries) {
+			evictN = len(entries)
+		}
+		for i := 0; i < evictN; i++ {
+			delete(s.ipRates, entries[i].k)
+		}
+	}
+
+	s.ipRates[key] = &ipBucket{windowStart: now, lastSeen: now, count: 1}
+	return true
+}
+
+// LegacyCFTunnels returns the number of active tunnels registered on legacy orange-cloud fallback domains.
+func (s *Server) LegacyCFTunnels() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	n := 0
+	for domain := range s.tunnels {
+		if isLegacyCFTunnelDomain(domain) {
+			n++
+		}
+	}
+	return n
+}
+
+func (s *Server) runSIDStatsSweeper(interval time.Duration) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopCh:
+			return
+		case now := <-ticker.C:
+			s.sweepIdleSIDStats(now)
+		}
+	}
+}
+
+func (s *Server) sweepIdleSIDStatsLocked(now time.Time) int {
+	s.lastSIDSweep = now
+	evicted := 0
+	evictSec := int64(sidQuotaIdleEvictWindow.Seconds())
+	for key, st := range s.sidStats {
+		if now.Unix()-st.lastActiveUnix.Load() <= evictSec {
+			continue
+		}
+		if st.daily.sum(now) == 0 {
+			delete(s.sidStats, key)
+			evicted++
+		}
+	}
+	return evicted
+}
+
+// sweepIdleSIDStats evicts disconnected/idle SID and IP quota entries independently of /healthz scraping.
+func (s *Server) sweepIdleSIDStats(now time.Time) int {
+	s.sidStatsMu.Lock()
+	evicted := s.sweepIdleSIDStatsLocked(now)
+	s.sidStatsMu.Unlock()
+
+	s.ipStatsMu.Lock()
+	evicted += s.sweepIdleIPStatsLocked(now)
+	s.ipStatsMu.Unlock()
+	return evicted
+}
+
+func (s *Server) sweepIdleIPStatsLocked(now time.Time) int {
+	s.lastIPSweep = now
+	evicted := 0
+	evictSec := int64(sidQuotaIdleEvictWindow.Seconds())
+	for key, st := range s.ipStats {
+		if now.Unix()-st.lastActiveUnix.Load() <= evictSec {
+			continue
+		}
+		if st.daily.sum(now) == 0 {
+			delete(s.ipStats, key)
+			evicted++
+		}
+	}
+	return evicted
+}
+
+func (s *Server) getOrCreateIPQuota(rawIP string) *ipQuotaState {
+	if s.ipQuotaCfg.dailySoftBytes <= 0 && s.ipQuotaCfg.dailyHardBytes <= 0 {
+		return nil
+	}
+	ipKey := normalizeRateLimitIP(rawIP)
+	if ipKey == "" {
+		return nil
+	}
+	now := time.Now()
+	s.ipStatsMu.Lock()
+	defer s.ipStatsMu.Unlock()
+	if st, ok := s.ipStats[ipKey]; ok {
+		st.lastActiveUnix.Store(now.Unix())
+		return st
+	}
+	if len(s.ipStats) >= maxIPQuotaEntries {
+		s.sweepIdleIPStatsLocked(now)
+		// If still at hard cap after idle eviction, evict the oldest inactive zero/low entry.
+		if len(s.ipStats) >= maxIPQuotaEntries {
+			var oldestKey string
+			var oldestUnix int64
+			for k, v := range s.ipStats {
+				u := v.lastActiveUnix.Load()
+				if oldestKey == "" || u < oldestUnix {
+					oldestKey = k
+					oldestUnix = u
+				}
+			}
+			if oldestKey != "" {
+				delete(s.ipStats, oldestKey)
+			}
+		}
+	}
+	st := newIPQuotaState(ipKey, s.ipQuotaCfg, s.logger, now)
+	s.ipStats[ipKey] = st
+	return st
+}
+
+func (s *Server) getOrCreateSIDQuota(key, sid string) *sidQuotaState {
+	now := time.Now()
+	s.sidStatsMu.Lock()
+	defer s.sidStatsMu.Unlock()
+	if st, ok := s.sidStats[key]; ok {
+		st.lastActiveUnix.Store(now.Unix())
+		return st
+	}
+	if len(s.sidStats) >= maxSIDQuotaEntries {
+		s.sweepIdleSIDStatsLocked(now)
+		if len(s.sidStats) >= maxSIDQuotaEntries {
+			var oldestKey string
+			var oldestUnix int64
+			for k, v := range s.sidStats {
+				u := v.lastActiveUnix.Load()
+				if oldestKey == "" || u < oldestUnix {
+					oldestKey = k
+					oldestUnix = u
+				}
+			}
+			if oldestKey != "" {
+				delete(s.sidStats, oldestKey)
+			}
+		}
+	} else if len(s.sidStats) > 4096 && now.Sub(s.lastSIDSweep) >= defaultSIDStatsSweepInterval {
+		s.sweepIdleSIDStatsLocked(now)
+	}
+	st := newSIDQuotaState(sid, s.quotaCfg, s.logger, now)
+	s.sidStats[key] = st
+	return st
+}
+
+type relayQuotaSnapshot struct {
+	throttledTunnels       int
+	topTunnelMB            float64
+	activeThrottledTunnels int
+	activeTopTunnelMB      float64
+	throttledIPs           int
+	activeThrottledIPs     int
+	topIPMB                float64
+}
+
+func (s *Server) quotaMetrics(now time.Time) relayQuotaSnapshot {
+	// Snapshot live tunnel quota pointers without holding s.mu while iterating stats maps.
+	activeSIDs := make(map[*sidQuotaState]*ipQuotaState)
+	activeIPs := make(map[*ipQuotaState]struct{})
+	s.mu.RLock()
+	for _, g := range s.tunnels {
+		if g == nil || !g.hasLiveConn() {
+			continue
+		}
+		ipq := g.ipQuota.Load()
+		if g.quota != nil {
+			activeSIDs[g.quota] = ipq
+		}
+		if ipq != nil {
+			activeIPs[ipq] = struct{}{}
+		}
+	}
+	s.mu.RUnlock()
+
+	var snap relayQuotaSnapshot
+	var maxBytes int64
+	var activeMaxBytes int64
+
+	s.sidStatsMu.Lock()
+	for key, st := range s.sidStats {
+		isThrottled, sum := st.isSoftThrottled(now)
+		if isThrottled {
+			snap.throttledTunnels++
+		}
+		if sum > maxBytes {
+			maxBytes = sum
+		}
+		if ipq, isLive := activeSIDs[st]; isLive {
+			if sum > activeMaxBytes {
+				activeMaxBytes = sum
+			}
+			ipThrottled := false
+			if ipq != nil {
+				ipThrottled, _ = ipq.isSoftThrottled(now)
+			}
+			if isThrottled || ipThrottled {
+				snap.activeThrottledTunnels++
+			}
+		}
+		if sum == 0 && now.Unix()-st.lastActiveUnix.Load() > int64(sidQuotaIdleEvictWindow.Seconds()) {
+			delete(s.sidStats, key)
+		}
+	}
+	s.lastSIDSweep = now
+	s.sidStatsMu.Unlock()
+
+	var maxIPBytes int64
+	s.ipStatsMu.Lock()
+	for key, st := range s.ipStats {
+		isThrottled, sum := st.isSoftThrottled(now)
+		if isThrottled {
+			snap.throttledIPs++
+			if _, isLive := activeIPs[st]; isLive {
+				snap.activeThrottledIPs++
+			}
+		}
+		if sum > maxIPBytes {
+			maxIPBytes = sum
+		}
+		if sum == 0 && now.Unix()-st.lastActiveUnix.Load() > int64(sidQuotaIdleEvictWindow.Seconds()) {
+			delete(s.ipStats, key)
+		}
+	}
+	s.lastIPSweep = now
+	s.ipStatsMu.Unlock()
+
+	if maxBytes > 0 {
+		snap.topTunnelMB = round1(float64(maxBytes) / (1024 * 1024))
+	}
+	if activeMaxBytes > 0 {
+		snap.activeTopTunnelMB = round1(float64(activeMaxBytes) / (1024 * 1024))
+	}
+	if maxIPBytes > 0 {
+		snap.topIPMB = round1(float64(maxIPBytes) / (1024 * 1024))
+	}
+	return snap
+}
+
+func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
+	now := time.Now()
+	curGen := s.healthzGen.Load()
+	s.healthzMu.Lock()
+	if len(s.healthzBody) > 0 && s.healthzCachedGen == curGen && now.Sub(s.healthzCachedAt) < relayHealthzCacheWindow {
+		cached := s.healthzBody
+		s.healthzMu.Unlock()
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached)
+		return
+	}
+	s.healthzMu.Unlock()
+
+	qm := s.quotaMetrics(now)
+	payload := map[string]any{
+		"status":                         "ok",
+		"service":                        "mgy-relay",
+		"version":                        RelayVersion,
+		"active_tunnels":                 s.ActiveTunnels(),
+		"active_conns":                   s.ActiveConns(),
+		"active_streams":                 s.activeStreams.Load(),
+		"total_streams":                  s.totalStreams.Load(),
+		"uptime_sec":                     int64(time.Since(s.startedAt).Seconds()),
+		"throttled_tunnels":              qm.throttledTunnels,
+		"top_tunnel_bytes_24h_mb":        qm.topTunnelMB,
+		"active_throttled_tunnels":       qm.activeThrottledTunnels,
+		"active_top_tunnel_bytes_24h_mb": qm.activeTopTunnelMB,
+		"throttled_ips":                  qm.throttledIPs,
+		"active_throttled_ips":           qm.activeThrottledIPs,
+		"top_ip_bytes_24h_mb":            qm.topIPMB,
+		"legacy_cf_tunnels":              s.LegacyCFTunnels(),
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		writeRelayJSON(w, http.StatusOK, payload)
+		return
+	}
+	s.healthzMu.Lock()
+	if s.healthzGen.Load() == curGen {
+		s.healthzBody = raw
+		s.healthzCachedAt = time.Now()
+		s.healthzCachedGen = curGen
+	}
+	s.healthzMu.Unlock()
+
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(raw)
+}
+
+func (s *Server) handleTunnelConnect(w http.ResponseWriter, r *http.Request) {
+	// Reject requests missing a syntactically valid `Bearer mgyr1.*` token BEFORE touching ipRates
+	// so unauthenticated scanner traffic cannot churn the registration rate-limit table.
+	token := extractBearerToken(r)
+	if token == "" {
+		writeRelayJSON(w, http.StatusUnauthorized, map[string]string{"error": "missing_token"})
+		return
+	}
+	if !hasValidTokenFormat(token) {
+		writeRelayJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token"})
+		return
+	}
+
+	clientIP := s.extractClientIP(r)
+	if !s.allowRegisterIP(clientIP) {
+		writeRelayJSON(w, http.StatusTooManyRequests, map[string]string{"error": "rate_limited"})
+		return
+	}
+
+	claims, err := VerifyToken(s.cfg.SigningSecret, token, time.Now(), s.cfg.TokenMaxAge)
+	if err != nil {
+		writeRelayJSON(w, http.StatusUnauthorized, map[string]string{"error": "invalid_token"})
+		return
+	}
+
+	if !s.isDomainAllowed(claims.Domain) {
+		writeRelayJSON(w, http.StatusForbidden, map[string]string{"error": "domain_not_allowed"})
+		return
+	}
+
+	// Verify capacity and owner binding BEFORE upgrading to WebSocket
+	s.mu.RLock()
+	existing := s.tunnels[claims.Domain]
+	curCount := len(s.tunnels)
+	s.mu.RUnlock()
+
+	if existing != nil {
+		if subtle.ConstantTimeCompare([]byte(existing.ownerHash), []byte(claims.OwnerHash)) != 1 {
+			writeRelayJSON(w, http.StatusForbidden, map[string]string{"error": "domain_owner_mismatch"})
+			return
+		}
+	} else if curCount >= s.cfg.MaxTunnels {
+		writeRelayJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "relay_capacity_full"})
+		return
+	}
+
+	slotID := strings.TrimSpace(r.URL.Query().Get("conn"))
+	if len(slotID) > 16 {
+		slotID = slotID[:16]
+	}
+	gen := strings.TrimSpace(r.URL.Query().Get("gen"))
+	if len(gen) > 32 {
+		gen = gen[:32]
+	}
+
+	respHeader := http.Header{
+		HeaderPoolMaxConns: []string{strconv.Itoa(s.cfg.MaxConnsPerTunnel)},
+	}
+	ws, err := s.upgrader.Upgrade(w, r, respHeader)
+	if err != nil {
+		return
+	}
+	if ds, ok := r.Context().Value(relayResponseControllerKey{}).(*relayDeadlineState); ok && ds != nil {
+		ds.upgraded.Store(true)
+	}
+
+	wsc := newWSNetConn(ws)
+	ycfg := defaultYamuxConfig()
+	sess, err := yamux.Server(wsc, ycfg)
+	if err != nil {
+		_ = wsc.Close()
+		return
+	}
+
+	tc := &tunnelConn{
+		slotID:      slotID,
+		gen:         gen,
+		session:     sess,
+		connectedAt: time.Now(),
+	}
+
+	// Pre-fetch SID and IP quota buckets OUTSIDE s.mu.Lock() so quota map sweeps never stall
+	// concurrent handlePublicProxy RLock readers.
+	quotaKey := claims.ShortID
+	if quotaKey == "" {
+		quotaKey = claims.Domain
+	}
+	sidQuota := s.getOrCreateSIDQuota(quotaKey, claims.ShortID)
+	ipQuota := s.getOrCreateIPQuota(clientIP)
+
+	// Register atomically into the domain's tunnelGroup.
+	// - Legacy clients (no ?conn= slot) replace all existing connections (1:1 backwards-compatible).
+	// - Multi-connection pool clients (?conn=0..N&gen=...) coexist up to MaxConnsPerTunnel,
+	//   evicting same-slot reconnects and previous process generations automatically.
+	var toClose []*tunnelConn
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = sess.Close()
+		return
+	}
+	g := s.tunnels[claims.Domain]
+	if g != nil && subtle.ConstantTimeCompare([]byte(g.ownerHash), []byte(claims.OwnerHash)) != 1 {
+		s.mu.Unlock()
+		_ = sess.Close()
+		return
+	}
+	if g == nil {
+		if len(s.tunnels) >= s.cfg.MaxTunnels {
+			s.mu.Unlock()
+			_ = sess.Close()
+			return
+		}
+		g = s.newTunnelGroupWithQuota(claims, sidQuota)
+		s.tunnels[claims.Domain] = g
+	}
+	g.ipQuota.Store(ipQuota)
+	g.mu.Lock()
+	if slotID == "" {
+		toClose = append(toClose, g.conns...)
+		g.conns = []*tunnelConn{tc}
+	} else {
+		kept := make([]*tunnelConn, 0, len(g.conns)+1)
+		for _, prev := range g.conns {
+			superseded := prev.session.IsClosed() ||
+				prev.slotID == "" ||
+				prev.slotID == slotID ||
+				(gen != "" && prev.gen != "" && prev.gen != gen)
+			if superseded {
+				toClose = append(toClose, prev)
+			} else {
+				kept = append(kept, prev)
+			}
+		}
+		kept = append(kept, tc)
+		for len(kept) > s.cfg.MaxConnsPerTunnel {
+			toClose = append(toClose, kept[0])
+			kept = kept[1:]
+		}
+		g.conns = kept
+	}
+	groupConns := len(g.conns)
+	g.mu.Unlock()
+	total := len(s.tunnels)
+	s.mu.Unlock()
+	s.healthzGen.Add(1)
+
+	for _, prev := range toClose {
+		_ = prev.session.Close()
+	}
+
+	s.logger.Info("tunnel connected", "sid", claims.ShortID, "region", claims.Region, "slot", slotID, "conns", groupConns, "active_tunnels", total)
+
+	// Block until this yamux session closes, then remove only this connection from its group
+	<-sess.CloseChan()
+	_ = wsc.Close()
+
+	s.mu.Lock()
+	remainingConns := 0
+	if curGroup := s.tunnels[claims.Domain]; curGroup == g {
+		g.mu.Lock()
+		filtered := g.conns[:0]
+		for _, c := range g.conns {
+			if c != tc {
+				filtered = append(filtered, c)
+			}
+		}
+		clear(g.conns[len(filtered):])
+		g.conns = filtered
+		remainingConns = len(g.conns)
+		g.mu.Unlock()
+		if remainingConns == 0 {
+			delete(s.tunnels, claims.Domain)
+		}
+	}
+	remainingTunnels := len(s.tunnels)
+	s.mu.Unlock()
+	s.healthzGen.Add(1)
+
+	s.logger.Info("tunnel disconnected", "sid", claims.ShortID, "slot", slotID, "conns", remainingConns, "active_tunnels", remainingTunnels)
+}
+
+func (s *Server) newTunnelGroup(claims *TokenClaims) *tunnelGroup {
+	quotaKey := claims.ShortID
+	if quotaKey == "" {
+		quotaKey = claims.Domain
+	}
+	return s.newTunnelGroupWithQuota(claims, s.getOrCreateSIDQuota(quotaKey, claims.ShortID))
+}
+
+func (s *Server) newTunnelGroupWithQuota(claims *TokenClaims, quota *sidQuotaState) *tunnelGroup {
+	g := &tunnelGroup{
+		domain:       claims.Domain,
+		shortID:      claims.ShortID,
+		ownerHash:    claims.OwnerHash,
+		sem:          make(chan struct{}, s.cfg.MaxStreamsPerTunnel),
+		quota:        quota,
+		maxStreamsIP: s.cfg.MaxStreamsPerIPPerTunnel,
+		ipStreams:    make(map[string]int),
+	}
+
+	targetURL := &url.URL{Scheme: "http", Host: "mgy.local"}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return g.openStream(ctx)
+		},
+		// Opening a fresh yamux stream is 0-RTT over the persistent WSS tunnel; disabling HTTP/1.1
+		// idle keep-alive pooling eliminates stale-stream EOF 502 errors on non-idempotent POSTs.
+		// Allow up to 95s before response headers so slow E2EE RPCs (e.g. SendUserCascadeMessage
+		// ingesting large video/media attachments or account switching) do not trip premature 502s
+		// while still staying below Cloudflare's 100s edge origin timeout.
+		DisableKeepAlives:     true,
+		ResponseHeaderTimeout: 95 * time.Second,
+		DisableCompression:    true, // preserve upstream gzip/br/ETag transparently
+	}
+
+	g.proxy = &httputil.ReverseProxy{
+		Transport:     transport,
+		BufferPool:    s.proxyBufPool,
+		FlushInterval: -1, // immediate flush for SSE / streaming
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(targetURL)
+			pr.Out.Host = pr.In.Host
+			pr.SetXForwarded()
+			pr.Out.Header.Set("X-Mgy-Relay", "1")
+			pr.Out.Header.Del("CF-Connecting-IP")
+			pr.Out.Header.Del("CF-Ray")
+			if s.isTrustedProxyPeer(pr.In.RemoteAddr) {
+				if cfRay := strings.TrimSpace(pr.In.Header.Get("CF-Ray")); cfRay != "" {
+					if cfIP := strings.TrimSpace(pr.In.Header.Get("CF-Connecting-IP")); cfIP != "" {
+						if parsed := net.ParseIP(strings.Trim(cfIP, "[]")); parsed != nil {
+							pr.Out.Header.Set("CF-Connecting-IP", parsed.String())
+						}
+					}
+					pr.Out.Header.Set("CF-Ray", cfRay)
+				}
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp == nil || resp.Request == nil {
+				return nil
+			}
+			if ds, ok := resp.Request.Context().Value(relayResponseControllerKey{}).(*relayDeadlineState); ok && ds != nil && ds.rc != nil {
+				if resp.StatusCode == http.StatusSwitchingProtocols {
+					ds.upgraded.Store(true)
+					_ = ds.rc.SetReadDeadline(time.Time{})
+					_ = ds.rc.SetWriteDeadline(time.Time{})
+				} else if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+					_ = ds.rc.SetReadDeadline(time.Time{})
+					_ = ds.rc.SetWriteDeadline(time.Time{})
+				}
+			}
+			if isRelayCORSPath(resp.Request.URL.Path) {
+				if allowedOrigin := allowedRelayCORSOrigin(resp.Request.Host, resp.Request.Header.Get("Origin")); allowedOrigin != "" {
+					resp.Header.Set("Access-Control-Allow-Origin", allowedOrigin)
+					appendVaryHeader(resp.Header, "Origin")
+				}
+			}
+			return nil
+		},
+		ErrorHandler: func(rw http.ResponseWriter, req *http.Request, err error) {
+			if req.Context().Err() != nil {
+				return
+			}
+			if isRelayCORSPath(req.URL.Path) {
+				if allowedOrigin := allowedRelayCORSOrigin(req.Host, req.Header.Get("Origin")); allowedOrigin != "" {
+					rw.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+					appendVaryHeader(rw.Header(), "Origin")
+				}
+			}
+			var maxBytesErr *http.MaxBytesError
+			if errors.As(err, &maxBytesErr) {
+				writeRelayJSON(rw, http.StatusRequestEntityTooLarge, map[string]any{
+					"error":     "request_body_too_large",
+					"max_bytes": maxBytesErr.Limit,
+				})
+				return
+			}
+			if errors.Is(err, errTunnelQuotaExceeded) {
+				if g.quota != nil {
+					rw.Header().Set("Retry-After", strconv.Itoa(g.quota.retryAfterSeconds(time.Now())))
+				}
+				writeRelayJSON(rw, http.StatusTooManyRequests, map[string]string{
+					"error": "tunnel_quota_exceeded",
+				})
+				return
+			}
+			if errors.Is(err, errGatewayOffline) {
+				reqHost := normalizeHost(req.Host)
+				if shouldServeOfflineAutoHealHTML(req) {
+					if sid := extractOfficialRelayHostSID(reqHost); sid != "" {
+						writeOfflineAutoHealHTML(rw, sid, reqHost)
+						return
+					}
+					if extractRelayHostSID(reqHost) != "" {
+						writeSelfHostedOfflineHTML(rw, reqHost)
+						return
+					}
+				}
+				writeRelayJSON(rw, http.StatusServiceUnavailable, map[string]string{
+					"error": "gateway_offline",
+				})
+				return
+			}
+			writeRelayJSON(rw, http.StatusBadGateway, map[string]string{
+				"error": "gateway_unreachable",
+			})
+		},
+	}
+
+	return g
+}
+
+func (s *Server) handlePublicProxy(w http.ResponseWriter, r *http.Request, host string) {
+	if !s.isDomainAllowed(host) {
+		writeRelayJSON(w, http.StatusNotFound, map[string]string{"error": "unknown_host"})
+		return
+	}
+
+	// Strict per-SID CORS preflight for /healthz and /api/v1/e2ee/pair (enables dedicated portal & 503 auto-heal)
+	if r.Method == http.MethodOptions && isRelayCORSPath(r.URL.Path) {
+		if allowedOrigin := allowedRelayCORSOrigin(host, r.Header.Get("Origin")); allowedOrigin != "" {
+			w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+			appendVaryHeader(w.Header(), "Origin")
+			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+			w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+			w.Header().Set("Access-Control-Max-Age", "86400")
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+	}
+
+	s.mu.RLock()
+	g := s.tunnels[host]
+	s.mu.RUnlock()
+
+	applyPublicCORS := func() {
+		if isRelayCORSPath(r.URL.Path) {
+			if allowedOrigin := allowedRelayCORSOrigin(host, r.Header.Get("Origin")); allowedOrigin != "" {
+				w.Header().Set("Access-Control-Allow-Origin", allowedOrigin)
+				appendVaryHeader(w.Header(), "Origin")
+			}
+		}
+	}
+
+	if g == nil || !g.hasLiveConn() {
+		applyPublicCORS()
+		if shouldServeOfflineAutoHealHTML(r) {
+			if sid := extractOfficialRelayHostSID(host); sid != "" {
+				writeOfflineAutoHealHTML(w, sid, host)
+				return
+			}
+			if extractRelayHostSID(host) != "" {
+				writeSelfHostedOfflineHTML(w, host)
+				return
+			}
+		}
+		writeRelayJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"error": "gateway_offline",
+		})
+		return
+	}
+
+	wsUpgrade := isWebSocketUpgrade(r)
+	if !wsUpgrade && s.cfg.MaxRequestBodyBytes > 0 && r.ContentLength > s.cfg.MaxRequestBodyBytes {
+		applyPublicCORS()
+		writeRelayJSON(w, http.StatusRequestEntityTooLarge, map[string]any{
+			"error":     "request_body_too_large",
+			"max_bytes": s.cfg.MaxRequestBodyBytes,
+		})
+		return
+	}
+
+	if g.quota != nil || g.ipQuota.Load() != nil {
+		now := time.Now()
+		sidCapped := g.quota != nil && g.quota.isHardCapped(now)
+		ipq := g.ipQuota.Load()
+		ipCapped := ipq != nil && ipq.isHardCapped(now)
+		if sidCapped || ipCapped {
+			applyPublicCORS()
+			retryAfter := 60
+			if sidCapped {
+				if sec := g.quota.retryAfterSeconds(now); sec > retryAfter {
+					retryAfter = sec
+				}
+			}
+			if ipCapped {
+				if sec := ipq.retryAfterSeconds(now); sec > retryAfter {
+					retryAfter = sec
+				}
+			}
+			w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+			writeRelayJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": "tunnel_quota_exceeded",
+			})
+			return
+		}
+		if g.quota != nil && !g.quota.allowRequest(now) {
+			applyPublicCORS()
+			w.Header().Set("Retry-After", "1")
+			writeRelayJSON(w, http.StatusTooManyRequests, map[string]string{
+				"error": "tunnel_rate_limited",
+			})
+			return
+		}
+	}
+
+	clientIPKey := normalizeRateLimitIP(s.extractClientIP(r))
+	if !g.acquireIPSlot(clientIPKey) {
+		applyPublicCORS()
+		writeRelayJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "tunnel_ip_busy",
+		})
+		return
+	}
+	defer g.releaseIPSlot(clientIPKey)
+
+	select {
+	case g.sem <- struct{}{}:
+		defer func() { <-g.sem }()
+	default:
+		applyPublicCORS()
+		writeRelayJSON(w, http.StatusTooManyRequests, map[string]string{
+			"error": "tunnel_busy",
+		})
+		return
+	}
+
+	ds, _ := r.Context().Value(relayResponseControllerKey{}).(*relayDeadlineState)
+	var rc *http.ResponseController
+	if ds != nil && ds.rc != nil {
+		rc = ds.rc
+	} else {
+		rc = http.NewResponseController(w)
+		ds = &relayDeadlineState{rc: rc}
+		r = r.WithContext(context.WithValue(r.Context(), relayResponseControllerKey{}, ds))
+	}
+	hasBody := r.Body != nil && r.Body != http.NoBody
+	if !wsUpgrade {
+		// Bound slow-body uploads and response drains on plain HTTP requests without imposing a
+		// server-wide ReadTimeout that would break long-lived WebSocket tunnels.
+		// Only set a read deadline when the request actually carries a body: on bodyless HTTP/1.1
+		// requests Go's net/http runs cr.backgroundRead() concurrently, and a 60s conn read deadline
+		// would cancel r.Context() and kill long-lived SSE streams, slow GET RPCs, and large downloads.
+		if hasBody {
+			_ = rc.SetReadDeadline(time.Now().Add(nonWSReadTimeoutForRequest(r)))
+		}
+		_ = rc.SetWriteDeadline(time.Now().Add(nonWSProxyWriteTimeout))
+		if s.cfg.MaxRequestBodyBytes > 0 && r.Body != nil {
+			r.Body = http.MaxBytesReader(w, r.Body, s.cfg.MaxRequestBodyBytes)
+		}
+	} else {
+		// Enforce handshake deadlines until the upstream confirms 101 Switching Protocols in ModifyResponse.
+		_ = rc.SetReadDeadline(time.Now().Add(nonWSProxyReadTimeout))
+		_ = rc.SetWriteDeadline(time.Now().Add(nonWSProxyWriteTimeout))
+	}
+
+	s.activeStreams.Add(1)
+	s.totalStreams.Add(1)
+	defer func() {
+		s.activeStreams.Add(-1)
+	}()
+
+	g.proxy.ServeHTTP(w, r)
+}
+
+func nonWSReadTimeoutForRequest(r *http.Request) time.Duration {
+	if r != nil && r.ContentLength > largeProxyUploadThreshold {
+		return nonWSProxyLargeUploadReadTimeout
+	}
+	return nonWSProxyReadTimeout
+}
+
+func defaultYamuxConfig() *yamux.Config {
+	cfg := yamux.DefaultConfig()
+	cfg.LogOutput = io.Discard
+	cfg.EnableKeepAlive = true
+	cfg.KeepAliveInterval = 20 * time.Second
+	cfg.ConnectionWriteTimeout = 20 * time.Second
+	cfg.MaxStreamWindowSize = 1 << 20 // 1 MiB per stream to avoid window stalls on lossy WAN links
+	return cfg
+}
+
+func normalizeHost(h string) string {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	}
+	return strings.ToLower(strings.Trim(h, "[]"))
+}
+
+func extractBearerToken(r *http.Request) string {
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if len(auth) > 7 && strings.EqualFold(auth[:7], "Bearer ") {
+		return strings.TrimSpace(auth[7:])
+	}
+	return ""
+}
+
+func (s *Server) isTrustedProxyPeer(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if s != nil {
+		for _, cidr := range s.trustedProxyCIDRs {
+			if cidr != nil && cidr.Contains(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s *Server) extractClientIP(r *http.Request) string {
+	if s.isTrustedProxyPeer(r.RemoteAddr) && strings.TrimSpace(r.Header.Get("CF-Ray")) != "" {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			if parsed := net.ParseIP(strings.Trim(cf, "[]")); parsed != nil {
+				return parsed.String()
+			}
+		}
+	}
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil && host != "" {
+		return strings.Trim(host, "[]")
+	}
+	return strings.Trim(strings.TrimSpace(r.RemoteAddr), "[]")
+}

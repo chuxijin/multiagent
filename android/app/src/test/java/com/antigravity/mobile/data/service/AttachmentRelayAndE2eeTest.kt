@@ -1,0 +1,370 @@
+package com.antigravity.mobile.data.service
+
+import com.antigravity.mobile.data.model.AttachmentFile
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
+import org.junit.Test
+import java.io.File
+import java.io.IOException
+import java.nio.ByteBuffer
+
+class AttachmentRelayAndE2eeTest {
+
+    @Test
+    fun attachmentRules_direct200MB_vs_relay64MB() {
+        val mb = 1024L * 1024L
+        AttachmentRules.setConfiguredMaxUploadMB(AttachmentRules.DEFAULT_MAX_UPLOAD_MB)
+        try {
+            // Direct connection: 190 MB video & 120 MB archive allowed under 200 MB default, 205 MB video triggers OversizedVideo
+            assertTrue(
+                AttachmentRules.checkFile("demo.mp4", 190L * mb, emptyList(), isRelay = false)
+                    is AttachmentRules.ValidationOutcome.Allowed
+            )
+            assertTrue(
+                AttachmentRules.checkFile("wechat_chat.zip", 120L * mb, emptyList(), isRelay = false)
+                    is AttachmentRules.ValidationOutcome.Allowed
+            )
+            val directOver = AttachmentRules.checkFile("demo.mp4", 205L * mb, emptyList(), isRelay = false)
+            assertTrue(directOver is AttachmentRules.ValidationOutcome.OversizedVideo)
+            directOver as AttachmentRules.ValidationOutcome.OversizedVideo
+            assertEquals(200L * mb, directOver.maxBytes)
+            assertEquals(false, directOver.isRelay)
+
+            // Relay pool: 64 MB allowed, 65 MB video triggers OversizedVideo(64MB, isRelay=true), 65 MB zip rejected
+            assertTrue(
+                AttachmentRules.checkFile("demo.mov", 64L * mb, emptyList(), isRelay = true)
+                    is AttachmentRules.ValidationOutcome.Allowed
+            )
+            val relayOver = AttachmentRules.checkFile("demo.mov", 65L * mb, emptyList(), isRelay = true)
+            assertTrue(relayOver is AttachmentRules.ValidationOutcome.OversizedVideo)
+            relayOver as AttachmentRules.ValidationOutcome.OversizedVideo
+            assertEquals(64L * mb, relayOver.maxBytes)
+            assertEquals(true, relayOver.isRelay)
+            assertTrue(
+                AttachmentRules.checkFile("wechat_chat.zip", 65L * mb, emptyList(), isRelay = true)
+                    is AttachmentRules.ValidationOutcome.Rejected
+            )
+
+            // Raising configuredMaxUploadMB to 1024 MB allows 800 MB archive on direct LAN, keeps Relay capped at 64 MB
+            AttachmentRules.setConfiguredMaxUploadMB(1024)
+            assertTrue(
+                AttachmentRules.checkFile("wechat_chat.zip", 800L * mb, emptyList(), isRelay = false)
+                    is AttachmentRules.ValidationOutcome.Allowed
+            )
+            assertEquals(1024L * mb, AttachmentRules.maxFileBytesFor("wechat_chat.zip", isRelay = false))
+            assertEquals(64L * mb, AttachmentRules.maxFileBytesFor("wechat_chat.zip", isRelay = true))
+
+            // Stricter configuredMaxUploadMB (32 MB < 64 MB) applies even over Relay
+            AttachmentRules.setConfiguredMaxUploadMB(32)
+            assertEquals(32L * mb, AttachmentRules.maxFileBytesFor("spec.pdf", isRelay = true))
+            assertTrue(
+                AttachmentRules.checkFile("spec.pdf", 40L * mb, emptyList(), isRelay = false)
+                    is AttachmentRules.ValidationOutcome.Rejected
+            )
+
+            // T3-008: Unified per-message attachment cap is 24 (matching Gateway maxAttachmentsPerMsg = 24)
+            AttachmentRules.setConfiguredMaxUploadMB(AttachmentRules.DEFAULT_MAX_UPLOAD_MB)
+            assertEquals(24, AttachmentRules.MAX_FILES_PER_MESSAGE)
+            val existing23 = (1..23).map { i -> AttachmentFile(name = "f$i.txt", size = 1024L, localPath = "") }
+            assertTrue(
+                AttachmentRules.checkFile("f24.txt", 1024L, existing23, isRelay = false)
+                    is AttachmentRules.ValidationOutcome.Allowed
+            )
+            val existing24 = existing23 + AttachmentFile(name = "f24.txt", size = 1024L, localPath = "")
+            assertTrue(
+                AttachmentRules.checkFile("f25.txt", 1024L, existing24, isRelay = false)
+                    is AttachmentRules.ValidationOutcome.Rejected
+            )
+        } finally {
+            AttachmentRules.setConfiguredMaxUploadMB(AttachmentRules.DEFAULT_MAX_UPLOAD_MB)
+        }
+    }
+
+    @Test
+    fun streamEncryptBinaryRequestToFile_roundTripsAcrossMultipleChunks() {
+        val key = ByteArray(32) { (it * 7 + 3).toByte() }
+        val aad = E2eeCrypto.frameAad("dev-stream-test", "c2s")
+        val metaJson = """{"m":"POST","p":"/api/v1/attachments","ts":1700000000000,"id":"req1"}"""
+            .toByteArray(Charsets.UTF_8)
+        // > 3x the 64 KiB chunk size so streaming loop executes multiple Cipher.update iterations.
+        val payload = ByteArray(200 * 1024 + 137) { (it % 251).toByte() }
+        val body = payload.toRequestBody("application/octet-stream".toMediaType())
+
+        val tmpFile = File.createTempFile("mgy-e2ee-test-", ".bin")
+        try {
+            E2eeCrypto.streamEncryptBinaryRequestToFile(
+                key = key,
+                aad = aad,
+                metaJson = metaJson,
+                body = body,
+                outputFile = tmpFile
+            )
+            val cipherFrame = tmpFile.readBytes()
+            val plain = E2eeCrypto.decrypt(key, cipherFrame, aad)
+
+            assertEquals(E2eeCrypto.FRAME_BIN_RAW, plain[0])
+            val metaLen = ByteBuffer.wrap(plain, 1, 4).int
+            assertEquals(metaJson.size, metaLen)
+            assertArrayEquals(metaJson, plain.copyOfRange(5, 5 + metaLen))
+            assertArrayEquals(payload, plain.copyOfRange(5 + metaLen, plain.size))
+        } finally {
+            tmpFile.delete()
+        }
+    }
+
+    @Test
+    fun resolveSendMessageTimeoutSeconds_promotesMediaAndLargePayloadsTo180s() {
+        assertEquals(180L, ApiClient.SEND_MESSAGE_MEDIA_TIMEOUT_SECONDS)
+        assertEquals(
+            ApiClient.SEND_MESSAGE_DEFAULT_TIMEOUT_SECONDS,
+            ApiClient.resolveSendMessageTimeoutSeconds(
+                text = "hello",
+                hasImages = false,
+                hasAttachments = false,
+                payloadByteCount = 128
+            )
+        )
+        assertEquals(
+            ApiClient.SEND_MESSAGE_MEDIA_TIMEOUT_SECONDS,
+            ApiClient.resolveSendMessageTimeoutSeconds(
+                text = "",
+                hasImages = true,
+                hasAttachments = false
+            )
+        )
+        assertEquals(
+            ApiClient.SEND_MESSAGE_MEDIA_TIMEOUT_SECONDS,
+            ApiClient.resolveSendMessageTimeoutSeconds(
+                text = "看下这个视频",
+                hasImages = false,
+                hasAttachments = true
+            )
+        )
+        assertEquals(
+            ApiClient.SEND_MESSAGE_MEDIA_TIMEOUT_SECONDS,
+            ApiClient.resolveSendMessageTimeoutSeconds(
+                text = "请分析\n${AttachmentRules.BLOCK_HEADER}\n- /tmp/clip.mp4",
+                hasImages = false,
+                hasAttachments = false
+            )
+        )
+        assertEquals(
+            ApiClient.SEND_MESSAGE_MEDIA_TIMEOUT_SECONDS,
+            ApiClient.resolveSendMessageTimeoutSeconds(
+                text = "plain text",
+                hasImages = false,
+                hasAttachments = false,
+                payloadByteCount = ApiClient.LARGE_PAYLOAD_TIMEOUT_BYTE_THRESHOLD
+            )
+        )
+        assertEquals(
+            ApiClient.SEND_MESSAGE_DEFAULT_TIMEOUT_SECONDS,
+            ApiClient.resolveSendMessageTimeoutSeconds(
+                text = "plain text",
+                hasImages = false,
+                hasAttachments = false,
+                payloadByteCount = ApiClient.LARGE_PAYLOAD_TIMEOUT_BYTE_THRESHOLD - 1
+            )
+        )
+    }
+
+    @Test
+    fun buildDecryptedResponse_acceptsLegacyNonAsciiContentDispositionWithoutThrowing() {
+        val originalReq = Request.Builder()
+            .url("https://r-2b6ce1ef.hk2.multigravity.app/api/v1/files/raw?uri=file:///tmp/test.html")
+            .build()
+        val legacyDisposition =
+            "attachment; filename=\"Article_80_雷电9_Antigravity_0刀开通GeminiPro教程.html\"; " +
+                "filename*=UTF-8''Article_80_%E9%9B%B7%E7%94%B59_Antigravity_0%E5%88%80%E5%BC%80%E9%80%9AGeminiPro%E6%95%99%E7%A8%8B.html"
+        val htmlBytes = "<html><body>测试</body></html>".toByteArray(Charsets.UTF_8)
+
+        val resp = E2eeTransportInterceptor.buildDecryptedResponse(
+            original = originalReq,
+            protocol = Protocol.HTTP_2,
+            statusCode = 200,
+            headerEntries = listOf(
+                "Content-Type" to "text/html; charset=utf-8",
+                "Content-Disposition" to legacyDisposition,
+                "ETag" to "\"abc123\""
+            ),
+            respBodyBytes = htmlBytes,
+            fallbackMediaType = "application/octet-stream".toMediaType()
+        )
+
+        resp.use {
+            assertEquals(200, it.code)
+            assertEquals(legacyDisposition, it.header("Content-Disposition"))
+            assertEquals("\"abc123\"", it.header("ETag"))
+            assertEquals("text/html; charset=utf-8", it.header("Content-Type"))
+            assertArrayEquals(htmlBytes, it.body?.bytes())
+        }
+    }
+
+    @Test
+    fun buildDecryptedResponse_sanitizesControlCharsInvalidHeaderNamesAndMalformedContentType() {
+        val originalReq = Request.Builder()
+            .url("https://r-2b6ce1ef.hk2.multigravity.app/api/v1/files/raw")
+            .build()
+        val fallback = "application/octet-stream".toMediaType()
+
+        val resp = E2eeTransportInterceptor.buildDecryptedResponse(
+            original = originalReq,
+            protocol = Protocol.HTTP_1_0,
+            statusCode = 200,
+            headerEntries = listOf(
+                "" to "ignored",
+                "Bad Header Name" to "ignored",
+                "中文头" to "ignored",
+                "X-Test-Header" to "ok\r\nInjected: bad\u0000value",
+                "Content-Type" to "not-a-valid-mime-type"
+            ),
+            respBodyBytes = "hello".toByteArray(Charsets.UTF_8),
+            fallbackMediaType = fallback
+        )
+
+        resp.use {
+            assertEquals(Protocol.HTTP_1_1, it.protocol)
+            assertNull(it.header("Bad Header Name"))
+            assertEquals("okInjected: badvalue", it.header("X-Test-Header"))
+            assertEquals(fallback, it.body?.contentType())
+            assertEquals("hello", it.body?.string())
+        }
+    }
+
+    @Test
+    fun inflateRaw_wrapsCorruptDeflateInIOException() {
+        val corrupt = byteArrayOf(0x78, 0x01, 0xFF.toByte(), 0xFF.toByte(), 0x00, 0x11, 0x22)
+        try {
+            E2eeCrypto.inflateRaw(corrupt)
+            fail("Expected IOException for corrupt raw-deflate payload")
+        } catch (_: IOException) {
+            // Expected: DataFormatException must be wrapped as IOException for OkHttp interceptors.
+        }
+    }
+
+    @Test
+    fun byteArraySliceResponseBody_readsExactSliceWithoutLeadingOrTrailingBytes() {
+        val backing = byteArrayOf(0x01, 0x00, 0x00, 0x00, 0x02, '{'.code.toByte(), '}'.code.toByte(), 'H'.code.toByte(), 'I'.code.toByte(), '!'.code.toByte())
+        val body = E2eeTransportInterceptor.Companion.ByteArraySliceResponseBody(
+            mediaType = "text/plain".toMediaType(),
+            bytes = backing,
+            offset = 7,
+            length = 3
+        )
+        body.use {
+            assertEquals(3L, it.contentLength())
+            assertEquals("HI!", it.string())
+        }
+    }
+
+    @Test
+    fun inflateBin2ToTempFileRaw_streamsMetaAndBodyAndCleansTempFileOnClose() {
+        val metaBytes = """{"s":200,"h":{"Content-Type":"application/octet-stream"}}""".toByteArray(Charsets.UTF_8)
+        // > 3x the 16 KiB inflate buffer so header, meta, and body span multiple inflate iterations
+        val payload = ByteArray(96 * 1024 + 513) { ((it * 31 + 7) and 0xFF).toByte() }
+        val unpacked = ByteArray(4 + metaBytes.size + payload.size)
+        unpacked[0] = ((metaBytes.size ushr 24) and 0xFF).toByte()
+        unpacked[1] = ((metaBytes.size ushr 16) and 0xFF).toByte()
+        unpacked[2] = ((metaBytes.size ushr 8) and 0xFF).toByte()
+        unpacked[3] = (metaBytes.size and 0xFF).toByte()
+        System.arraycopy(metaBytes, 0, unpacked, 4, metaBytes.size)
+        System.arraycopy(payload, 0, unpacked, 4 + metaBytes.size, payload.size)
+
+        val deflater = java.util.zip.Deflater(java.util.zip.Deflater.DEFAULT_COMPRESSION, true)
+        val compressedOut = java.io.ByteArrayOutputStream()
+        try {
+            deflater.setInput(unpacked)
+            deflater.finish()
+            val tmp = ByteArray(8192)
+            while (!deflater.finished()) {
+                val n = deflater.deflate(tmp)
+                if (n > 0) compressedOut.write(tmp, 0, n)
+            }
+        } finally {
+            deflater.end()
+        }
+        val compressed = compressedOut.toByteArray()
+        val cacheDir = File(System.getProperty("java.io.tmpdir"))
+
+        val streamed = E2eeTransportInterceptor.inflateBin2ToTempFileRaw(
+            data = compressed,
+            offset = 0,
+            length = compressed.size,
+            cacheDir = cacheDir
+        )
+        assertArrayEquals(metaBytes, streamed.metaBytes)
+        assertEquals(payload.size.toLong(), streamed.bodyLength)
+        assertTrue(streamed.bodyFile.exists())
+
+        val responseBody = E2eeTransportInterceptor.Companion.TempFileResponseBody(
+            mediaType = "application/octet-stream".toMediaType(),
+            file = streamed.bodyFile,
+            length = streamed.bodyLength
+        )
+        val readBack = responseBody.use { it.bytes() }
+        assertArrayEquals(payload, readBack)
+        assertTrue("TempFileResponseBody must delete temp file on close", !streamed.bodyFile.exists())
+    }
+
+    @Test
+    fun attachmentRules_parseBlockRecognizesLocalizedAndStructuralHeaders() {
+        val samples = listOf(
+            AttachmentRules.BLOCK_HEADER,
+            "📎 Attachments (uploaded locally, ready to read):",
+            "📎 Вложения (загружены локально, готовы к чтению):",
+            "📎 添付ファイル（ローカルにアップロード済み・読み取り可能）：",
+            "📎 Priponke (naloženo lokalno):"
+        )
+        for (hdr in samples) {
+            val raw = "Check this\n\n$hdr\n- /tmp/0123456789abcdef-Запись_20261217.m4a (m4a, 42 KB)"
+            assertTrue("hasAttachmentBlock failed for $hdr", AttachmentRules.hasAttachmentBlock(raw))
+            val (body, files) = AttachmentRules.parseBlock(raw)
+            assertEquals("Check this", body)
+            assertEquals(1, files.size)
+            assertEquals("Запись_20261217.m4a", files[0].name)
+            assertEquals("m4a", files[0].ext)
+            assertEquals("42 KB", files[0].sizeLabel)
+        }
+    }
+
+    @Test
+    fun routeFailover_doesNotChainSecondTimeoutOnRawFileReadTimeout() {
+        val rawFileReq = Request.Builder()
+            .url("https://r-2b6ce1ef.hk1.multigravity.app/api/v1/files/raw?uri=final_step_6.png")
+            .get()
+            .build()
+        val normalGetReq = Request.Builder()
+            .url("https://r-2b6ce1ef.hk1.multigravity.app/api/v1/gateway/status")
+            .get()
+            .build()
+
+        val readTimeout = java.net.SocketTimeoutException("timeout")
+        val connectTimeout = java.net.SocketTimeoutException("failed to connect to r-2b6ce1ef.hk1.multigravity.app")
+        val connectErr = java.net.ConnectException("Connection refused")
+
+        assertFalse(
+            "Raw file read timeout must surface immediately instead of chaining failover",
+            RouteFailoverInterceptor.canSafelyFailover(rawFileReq, readTimeout)
+        )
+        assertTrue(
+            "Raw file connect timeout may still fail over immediately",
+            RouteFailoverInterceptor.canSafelyFailover(rawFileReq, connectTimeout)
+        )
+        assertTrue(
+            "Raw file ConnectException may still fail over immediately",
+            RouteFailoverInterceptor.canSafelyFailover(rawFileReq, connectErr)
+        )
+        assertTrue(
+            "Short GET API requests keep read-timeout failover",
+            RouteFailoverInterceptor.canSafelyFailover(normalGetReq, readTimeout)
+        )
+    }
+}

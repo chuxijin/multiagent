@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">Multi Agent</string>
+    <string name="pair_title">Device Pairing</string>
+    <string name="conversations_title">Conversations</string>
+    <string name="chat_placeholder">Send instructions to Multi Agent...</string>
+    <string name="send">Send</string>
+    <string name="stop">Stop</string>
+    <string name="proceed">Proceed</string>
+    <string name="approve">Approve</string>
+    <string name="reject">Deny</string>
+    <string name="channel_task_status">Antigravity Task Notifications</string>
+    <string name="channel_task_status_desc">Real-time status updates, tool calls, and completions for Agent tasks</string>
+    <string name="channel_live_activity">Live Activity Notifications</string>
+    <string name="channel_live_activity_desc">Dynamic lock screen and status bar progress cards</string>
+    <string name="channel_approval">Approvals &amp; Manual Confirmations</string>
+    <string name="channel_approval_desc">High-priority alerts requiring user permission or confirmation</string>
+    <string name="widget_quota_label">Quota Monitor</string>
+    <string name="widget_quota_description">Track 5h and 7d quota balances, reset countdowns, and active chats right on your Home Screen.</string>
+    <string name="widget_agent_label">Active Chats</string>
+    <string name="widget_agent_description">Monitor pending approvals and running Agent tasks on your Home Screen, and jump straight into any chat.</string>
+    <string name="widget_action_refresh">Refresh</string>
+</resources>

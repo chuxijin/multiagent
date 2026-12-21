@@ -1,0 +1,338 @@
+package com.antigravity.mobile.ui.viewmodel
+
+import com.antigravity.mobile.ui.util.loc
+import androidx.lifecycle.viewModelScope
+import com.antigravity.mobile.data.model.*
+import kotlinx.coroutines.launch
+
+internal fun ChatViewModel.filterRunningTasks(tasks: List<RunningTaskItem>?): List<RunningTaskItem> {
+    if (tasks.isNullOrEmpty()) {
+        stoppedTaskKeys.clear()
+        return emptyList()
+    }
+    if (stoppedTaskKeys.isEmpty()) return tasks
+    return tasks.filterNot { task ->
+        stoppedTaskKeys.contains("${task.id}:${task.stepIndex}") ||
+        (task.id.isNotBlank() && stoppedTaskKeys.contains(task.id))
+    }
+}
+
+internal fun ChatViewModel.extractStepIndex(id: String): Int? {
+    if (id.startsWith("step-")) {
+        return id.removePrefix("step-").toIntOrNull()
+    }
+    return null
+}
+
+internal fun ChatViewModel.isStatusRunning(status: String?): Boolean {
+    return com.antigravity.mobile.data.service.LiveActivityStatusHelper.isStatusRunning(status)
+}
+
+internal fun ChatViewModel.sanitizeMessageOrder(list: List<GatewayMessageItem>): List<GatewayMessageItem> {
+    val guarded = filterActiveRevertFloor(list)
+    if (guarded.size < 2) return guarded
+
+    var dropIndex: Int? = null
+    var prevStep = -1
+
+    for (i in guarded.indices) {
+        val msg = guarded[i]
+        val step = msg.stepIndex ?: extractStepIndex(msg.id)
+        if (step != null) {
+            if (prevStep != -1 && step < prevStep && (prevStep - step) >= 2) {
+                dropIndex = i
+                break
+            }
+            prevStep = step
+        }
+    }
+
+    val ordered = if (dropIndex != null) {
+        val head = guarded.subList(0, dropIndex)
+        val tail = guarded.subList(dropIndex, guarded.size)
+        tail + head
+    } else {
+        guarded
+    }
+    return collapseAttemptErrors(ordered)
+}
+
+data class ParsedAttemptError(
+    val isAttempt: Boolean,
+    val prefix: String,
+    val attempt: Int,
+    val maxAttempts: Int,
+    val baseError: String
+)
+
+private val attemptPattern = Regex("""(?i)^(.*?)\s*\(attempt\s+(\d+)(?:\s*(?:of|/)\s*(\d+))?(?:\s*[·,]\s*[^)]*)?\)\s*[:：\-]?\s*(.*)$""")
+
+internal fun parseAttemptError(text: String): ParsedAttemptError {
+    val trimmed = text.trim()
+    val match = attemptPattern.find(trimmed)
+    if (match != null) {
+        var prefix = match.groupValues[1].trim()
+        if (prefix.isBlank()) prefix = "API error"
+        val attempt = match.groupValues[2].toIntOrNull() ?: 1
+        var maxAttempts = match.groupValues[3].toIntOrNull() ?: 0
+        if (maxAttempts == 0) {
+            maxAttempts = if (attempt <= 9) 9 else attempt
+        }
+        val baseError = match.groupValues[4].trim()
+        return ParsedAttemptError(
+            isAttempt = true,
+            prefix = prefix,
+            attempt = attempt,
+            maxAttempts = maxAttempts,
+            baseError = baseError
+        )
+    }
+    return ParsedAttemptError(
+        isAttempt = false,
+        prefix = "API error",
+        attempt = 1,
+        maxAttempts = 9,
+        baseError = trimmed
+    )
+}
+
+internal fun normalizeErrKey(text: String): String {
+    var s = text.trim().lowercase()
+    while (s.endsWith(".") || s.endsWith(":") || s.endsWith(";") || s.endsWith(",")) {
+        s = s.substring(0, s.length - 1)
+    }
+    return s.trim()
+}
+
+internal fun collapseAttemptErrors(list: List<GatewayMessageItem>): List<GatewayMessageItem> {
+    if (list.size < 2) return list
+    val result = ArrayList<GatewayMessageItem>(list.size)
+
+    for (msg in list) {
+        val last = result.lastOrNull()
+        if (msg.isError && last != null && last.isError) {
+            val msgText = msg.effectiveText.ifBlank { "执行遇到错误".loc }
+            val lastText = last.effectiveText.ifBlank { "执行遇到错误".loc }
+            val parsed = parseAttemptError(msgText)
+            val prevParsed = parseAttemptError(lastText)
+
+            if (parsed.isAttempt && prevParsed.isAttempt && normalizeErrKey(prevParsed.baseError) == normalizeErrKey(parsed.baseError)) {
+                val newAttempt = maxOf(parsed.attempt, (last.attemptCount ?: prevParsed.attempt) + 1)
+                val maxAttempts = if (parsed.maxAttempts > 0) parsed.maxAttempts else (last.maxAttempts ?: 9)
+                val formatted = "%1\$s (attempt %2\$d/%3\$d · 已重试 %2\$d 次): %4\$s".loc(parsed.prefix, newAttempt, maxAttempts, parsed.baseError)
+                result[result.size - 1] = last.copy(
+                    text = formatted,
+                    content = formatted,
+                    stepIndex = msg.stepIndex ?: last.stepIndex,
+                    attemptCount = newAttempt,
+                    maxAttempts = maxAttempts
+                )
+                continue
+            } else if (parsed.isAttempt && normalizeErrKey(lastText) == normalizeErrKey(parsed.baseError)) {
+                val newAttempt = maxOf(parsed.attempt, (last.attemptCount ?: 1) + 1)
+                val maxAttempts = if (parsed.maxAttempts > 0) parsed.maxAttempts else 9
+                val formatted = "%1\$s (attempt %2\$d/%3\$d · 已重试 %2\$d 次): %4\$s".loc(parsed.prefix, newAttempt, maxAttempts, parsed.baseError)
+                result[result.size - 1] = last.copy(
+                    text = formatted,
+                    content = formatted,
+                    stepIndex = msg.stepIndex ?: last.stepIndex,
+                    attemptCount = newAttempt,
+                    maxAttempts = maxAttempts
+                )
+                continue
+            } else if (!parsed.isAttempt && !prevParsed.isAttempt && normalizeErrKey(lastText) == normalizeErrKey(msgText)) {
+                val count = (last.attemptCount ?: 1) + 1
+                val formatted = "%1\$s (已重试 %2\$d 次)".loc(msgText, count)
+                result[result.size - 1] = last.copy(
+                    text = formatted,
+                    content = formatted,
+                    stepIndex = msg.stepIndex ?: last.stepIndex,
+                    attemptCount = count,
+                    maxAttempts = null
+                )
+                continue
+            }
+        }
+        result.add(msg)
+    }
+    return result
+}
+
+internal fun ChatViewModel.mergeIncomingMessages(incoming: List<GatewayMessageItem>): List<GatewayMessageItem> {
+    val filteredIncoming = filterActiveRevertFloor(incoming)
+    if (filteredIncoming.isEmpty()) return filterActiveRevertFloor(_uiState.value.messages)
+    val currentMessages = filterActiveRevertFloor(_uiState.value.messages)
+    if (currentMessages.isEmpty()) {
+        val healed = sanitizeMessageOrder(filteredIncoming)
+        if (pendingOptimisticMessageId == null) {
+            knownServerMessageIds = healed.filterNot { isOptimisticMessageId(it.id) }.map { it.id }.toSet()
+        }
+        return healed
+    }
+
+    val clientMaxStep = maxStepIndexOf(currentMessages)
+    val incomingMaxStep = maxStepIndexOf(filteredIncoming)
+    if (shouldIgnoreStaleStepRegression(incomingMaxStep, clientMaxStep)) {
+        return currentMessages
+    }
+
+    val cid = _uiState.value.cascadeId
+    var currentOptId = pendingOptimisticMessageId
+    var optimisticMessage: GatewayMessageItem? = null
+    if (currentOptId != null) {
+        optimisticMessage = currentMessages.firstOrNull { it.id == currentOptId }
+            ?: PendingOptimisticSendStore.activeRecord(cid)?.message
+    } else {
+        val pendingRec = PendingOptimisticSendStore.activeRecord(cid)
+        if (pendingRec != null) {
+            currentOptId = pendingRec.message.id
+            pendingOptimisticMessageId = pendingRec.message.id
+            preSendMaxStepIndex = pendingRec.preSendMaxStepIndex
+            knownServerMessageIds = pendingRec.knownServerMessageIds
+            optimisticMessage = pendingRec.message
+        }
+    }
+    if (currentOptId != null) {
+        val confirmedMsg = filteredIncoming.lastOrNull { msg ->
+            if (!msg.isUser) return@lastOrNull false
+            val optClientId = optimisticMessage?.clientMessageId
+            if (!optClientId.isNullOrEmpty() && msg.clientMessageId == optClientId) {
+                return@lastOrNull true
+            }
+            if (msg.id != currentOptId && !knownServerMessageIds.contains(msg.id)) {
+                val stepIdx = msg.stepIndex ?: extractStepIndex(msg.id)
+                if (stepIdx != null && preSendMaxStepIndex >= 0) {
+                    return@lastOrNull stepIdx > preSendMaxStepIndex
+                }
+                return@lastOrNull true
+            }
+            false
+        }
+        if (confirmedMsg != null) {
+            val rec = PendingOptimisticSendStore.activeRecord(cid)
+            val elapsed = rec?.deliveredAtMs?.let { System.currentTimeMillis() - it } ?: 0L
+            val holdMs = (3500L - elapsed).coerceAtLeast(2200L)
+            val oldKeys = buildList {
+                add(currentOptId)
+                optimisticMessage?.clientMessageId?.takeIf { it.isNotBlank() }?.let { add("cid:$it") }
+            }
+            setMessageDeliveryStatus(null, oldKeys)
+            setMessageDeliveryStatus(MessageDeliveryStatus.DELIVERED, deliveryKeysFor(confirmedMsg), autoClearAfterMs = holdMs)
+            pendingOptimisticMessageId = null
+            PendingOptimisticSendStore.clear(cid, currentOptId)
+            optimisticMessage = null
+        }
+    }
+
+    var base = currentMessages.filter { msg ->
+        if (currentOptId != null && msg.id == currentOptId) return@filter false
+        if (isOptimisticMessageId(msg.id)) return@filter false
+        true
+    }
+
+    if (base.isEmpty()) {
+        base = filteredIncoming
+    } else {
+        var firstBaseMatchIdx: Int? = null
+        var incomingMatchIdxForFirstBaseMatch: Int? = null
+
+        val incomingFirstIndexById = HashMap<String, Int>(filteredIncoming.size * 2)
+        for (i in filteredIncoming.indices) {
+            incomingFirstIndexById.putIfAbsent(filteredIncoming[i].id, i)
+        }
+        for (baseIdx in base.indices) {
+            val incIdx = incomingFirstIndexById[base[baseIdx].id]
+            if (incIdx != null) {
+                firstBaseMatchIdx = baseIdx
+                incomingMatchIdxForFirstBaseMatch = incIdx
+                break
+            }
+        }
+
+        if (firstBaseMatchIdx != null && incomingMatchIdxForFirstBaseMatch != null) {
+            val bIdx = firstBaseMatchIdx
+            val iIdx = incomingMatchIdxForFirstBaseMatch
+            val prefix = base.subList(0, bIdx)
+            val incomingPrefix = filteredIncoming.subList(0, iIdx)
+            val incomingTail = filteredIncoming.subList(iIdx, filteredIncoming.size)
+            base = prefix + incomingPrefix + incomingTail
+        } else {
+            val baseStep = base.mapNotNull { it.stepIndex ?: extractStepIndex(it.id) }.firstOrNull()
+            val incomingStep = filteredIncoming.mapNotNull { it.stepIndex ?: extractStepIndex(it.id) }.firstOrNull()
+
+            if (baseStep != null && incomingStep != null && incomingStep < baseStep) {
+                base = filteredIncoming + base
+            } else {
+                base = base + filteredIncoming
+            }
+        }
+    }
+
+    if (optimisticMessage != null) {
+        base = base + optimisticMessage
+    }
+
+    val sanitized = sanitizeMessageOrder(base)
+    if (pendingOptimisticMessageId == null) {
+        knownServerMessageIds = sanitized.filterNot { isOptimisticMessageId(it.id) }.map { it.id }.toSet()
+    }
+    return sanitized
+}
+
+internal fun ChatViewModel.refreshMessages() {
+    val cascadeId = _uiState.value.cascadeId
+    if (cascadeId.isBlank()) return
+    viewModelScope.launch {
+        apiClient.fetchMessages(cascadeId, limit = 15).onSuccess { payload ->
+            if (_uiState.value.cascadeId == cascadeId) {
+                val incoming = payload.messages ?: emptyList()
+                val clientMaxStep = maxStepIndexOf(_uiState.value.messages)
+                val incomingMaxStep = maxStepIndexOf(incoming)
+                if (_uiState.value.messages.isNotEmpty() && shouldIgnoreStaleStepRegression(incomingMaxStep, clientMaxStep)) {
+                    return@onSuccess
+                }
+                if (incoming.isEmpty()) {
+                    if (pendingOptimisticMessageId != null) {
+                        return@onSuccess
+                    }
+                    val emptyTitle = if (_uiState.value.workspaceName.isNotBlank() && _uiState.value.workspaceName != "Chat") {
+                        _uiState.value.workspaceName
+                    } else {
+                        "新对话".loc
+                    }
+                    knownServerMessageIds = emptySet()
+                    _uiState.value = _uiState.value.copy(
+                        messages = emptyList(),
+                        turnOutline = emptyList(),
+                        stepCount = 0,
+                        totalTools = 0,
+                        duration = "0秒".loc,
+                        isNewConversation = true,
+                        title = emptyTitle
+                    )
+                    viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+                        cacheManager?.updateSessionTitle(cascadeId, emptyTitle)
+                    }
+                } else {
+                    val merged = if (_uiState.value.messages.isNotEmpty() && incomingMaxStep >= clientMaxStep) {
+                        mergeIncomingMessages(incoming)
+                    } else {
+                        val healed = sanitizeMessageOrder(incoming)
+                        if (pendingOptimisticMessageId == null) {
+                            knownServerMessageIds = healed.filterNot { isOptimisticMessageId(it.id) }.map { it.id }.toSet()
+                        }
+                        healed
+                    }
+                    _uiState.value = _uiState.value.copy(
+                        messages = merged,
+                        turnOutline = payload.turnOutline ?: _uiState.value.turnOutline,
+                        stepCount = payload.totalSteps,
+                        totalTools = payload.totalTools,
+                        duration = payload.duration ?: _uiState.value.duration,
+                        isNewConversation = false
+                    )
+                }
+            }
+        }
+    }
+}

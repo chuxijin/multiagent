@@ -1,0 +1,493 @@
+package service
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/xml"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"unicode/utf16"
+)
+
+func TestBuildServiceArgsModesAndFlags(t *testing.T) {
+	cfg := InstallConfig{
+		BinaryPath:  "/usr/local/bin/mgy",
+		DataDir:     "/tmp/mgy-data",
+		LogPath:     "/tmp/mgy-data/logs/service.log",
+		Mode:        "hub",
+		Port:        58910,
+		Host:        "127.0.0.1",
+		EnableIPv6:  true,
+		Headless:    true,
+		Name:        "HomeHub",
+		NoDiscovery: true,
+	}
+
+	args, err := BuildServiceArgs(cfg, true)
+	if err != nil {
+		t.Fatalf("BuildServiceArgs: %v", err)
+	}
+	got := strings.Join(args, " ")
+	want := "hub -qr=false -port 58910 -host 127.0.0.1 -ipv6 -headless -name HomeHub -no-discovery -log-file /tmp/mgy-data/logs/service.log"
+	if got != want {
+		t.Fatalf("args = %q, want %q", got, want)
+	}
+
+	// Default mode omits optional flags so ~/.multigravity/.env stays dynamic.
+	minCfg := InstallConfig{
+		BinaryPath: "/usr/local/bin/mgy",
+		DataDir:    "/tmp/mgy-data",
+	}
+	minArgs, err := BuildServiceArgs(minCfg, false)
+	if err != nil {
+		t.Fatalf("BuildServiceArgs minimal: %v", err)
+	}
+	if strings.Join(minArgs, " ") != "run -qr=false" {
+		t.Fatalf("minArgs = %q, want %q", strings.Join(minArgs, " "), "run -qr=false")
+	}
+
+	// Reject invalid mode and control characters.
+	bad := minCfg
+	bad.Mode = "bogus"
+	if _, err := BuildServiceArgs(bad, false); err == nil {
+		t.Fatalf("expected error for invalid mode")
+	}
+	bad2 := minCfg
+	bad2.Host = "127.0.0.1\nrm -rf /"
+	if _, err := BuildServiceArgs(bad2, false); err == nil {
+		t.Fatalf("expected error for newline in host")
+	}
+}
+
+func TestRenderDarwinPlistValidXML(t *testing.T) {
+	cfg := InstallConfig{
+		BinaryPath: "/Users/alice/.local/bin/mgy",
+		DataDir:    "/Users/alice/.multigravity",
+		LogPath:    "/Users/alice/.multigravity/logs/service.log",
+		Mode:       "run",
+	}
+	plist, err := RenderDarwinPlist(cfg, "/Users/alice")
+	if err != nil {
+		t.Fatalf("RenderDarwinPlist: %v", err)
+	}
+
+	// Must parse cleanly as XML.
+	var v any
+	if err := xml.Unmarshal([]byte(plist), &v); err != nil {
+		t.Fatalf("invalid darwin plist XML: %v\n%s", err, plist)
+	}
+	for _, want := range []string{
+		"<string>com.multigravity.gateway</string>",
+		"<string>/Users/alice/.local/bin/mgy</string>",
+		"<string>run</string>",
+		"<string>-qr=false</string>",
+		"<key>RunAtLoad</key>",
+		"<key>KeepAlive</key>",
+		"<key>ProcessType</key>",
+		"<string>Interactive</string>",
+		"<string>/Users/alice/.multigravity/logs/service.log</string>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("plist missing %q:\n%s", want, plist)
+		}
+	}
+	if strings.Contains(plist, "<string>Background</string>") {
+		t.Fatalf("darwin plist should use Interactive rather than Background ProcessType:\n%s", plist)
+	}
+	// macOS LaunchAgent uses StandardOutPath/StandardErrorPath, so -log-file should NOT be duplicated.
+	if strings.Contains(plist, "-log-file") {
+		t.Fatalf("darwin plist should not include -log-file to avoid duplicate logging")
+	}
+}
+
+func TestRenderLinuxUnit(t *testing.T) {
+	cfg := InstallConfig{
+		BinaryPath: "/home/alice/.local/bin/mgy",
+		DataDir:    "/home/alice/.multigravity",
+		LogPath:    "/home/alice/.multigravity/logs/service.log",
+		Mode:       "node",
+		Name:       "Build Box",
+		HubURL:     "http://192.168.50.10:58900",
+	}
+	unit, err := RenderLinuxUnit(cfg, "/home/alice")
+	if err != nil {
+		t.Fatalf("RenderLinuxUnit: %v", err)
+	}
+	for _, want := range []string{
+		"WorkingDirectory=/home/alice/.multigravity",
+		`ExecStart=/home/alice/.local/bin/mgy node -qr=false -name "Build Box" -hub http://192.168.50.10:58900 -log-file /home/alice/.multigravity/logs/service.log`,
+		"Restart=always",
+		"StandardOutput=journal",
+		"StandardError=journal",
+		"WantedBy=default.target",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("linux unit missing %q:\n%s", want, unit)
+		}
+	}
+	// Linux systemd units rely on mgy's built-in rotating -log-file writer rather than
+	// unbounded StandardOutput/StandardError=append: redirection.
+	for _, forbidden := range []string{
+		"StandardOutput=append:",
+		"StandardError=append:",
+	} {
+		if strings.Contains(unit, forbidden) {
+			t.Fatalf("linux unit should not contain %q:\n%s", forbidden, unit)
+		}
+	}
+}
+
+func TestRenderWindowsTaskXMLAndUTF16RoundTrip(t *testing.T) {
+	cfg := InstallConfig{
+		BinaryPath: `C:\Users\Alice Smith\.local\bin\mgy.exe`,
+		DataDir:    `C:\Users\Alice Smith\.multigravity`,
+		LogPath:    `C:\Users\Alice Smith\.multigravity\logs\service.log`,
+		Mode:       "run",
+	}
+
+	// Default S4U boot + logon mode.
+	xmlDoc, err := RenderWindowsTaskXML(cfg, WindowsTaskSpec{
+		UserID:    `DESKTOP-1\Alice Smith`,
+		LogonOnly: false,
+	})
+	if err != nil {
+		t.Fatalf("RenderWindowsTaskXML (S4U): %v", err)
+	}
+	encoded := EncodeUTF16LEWithBOM(xmlDoc)
+	if len(encoded) < 2 || encoded[0] != 0xFF || encoded[1] != 0xFE {
+		t.Fatalf("expected UTF-16 LE BOM")
+	}
+
+	meta, err := ParseWindowsTaskXMLMetadata(encoded)
+	if err != nil {
+		t.Fatalf("ParseWindowsTaskXMLMetadata: %v", err)
+	}
+	if meta.LogonType != "S4U" {
+		t.Fatalf("LogonType = %q, want S4U", meta.LogonType)
+	}
+	if meta.RunLevel != "LeastPrivilege" {
+		t.Fatalf("RunLevel = %q, want LeastPrivilege", meta.RunLevel)
+	}
+	if strings.Contains(xmlDoc, "HighestAvailable") {
+		t.Fatalf("windows XML must never emit HighestAvailable:\n%s", xmlDoc)
+	}
+	if !meta.HasBootTrigger || !meta.HasLogonTrigger {
+		t.Fatalf("expected both BootTrigger and LogonTrigger, got boot=%v logon=%v", meta.HasBootTrigger, meta.HasLogonTrigger)
+	}
+	if meta.Command != cfg.BinaryPath {
+		t.Fatalf("Command = %q, want %q", meta.Command, cfg.BinaryPath)
+	}
+	if !strings.Contains(meta.Arguments, `-log-file "C:\Users\Alice Smith\.multigravity\logs\service.log"`) {
+		t.Fatalf("Arguments missing quoted -log-file: %q", meta.Arguments)
+	}
+	for _, want := range []string{
+		"<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
+		"<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+		"<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>",
+		"<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>",
+		"<Interval>PT1M</Interval>",
+		"<Count>999</Count>",
+		"<Hidden>true</Hidden>",
+	} {
+		if !strings.Contains(xmlDoc, want) {
+			t.Fatalf("windows XML missing %q:\n%s", want, xmlDoc)
+		}
+	}
+
+	// Interactive logon-only fallback with conhost --headless.
+	xmlLogon, err := RenderWindowsTaskXML(cfg, WindowsTaskSpec{
+		UserID:      `DESKTOP-1\Alice Smith`,
+		LogonOnly:   true,
+		ConhostPath: `C:\Windows\System32\conhost.exe`,
+	})
+	if err != nil {
+		t.Fatalf("RenderWindowsTaskXML (LogonOnly): %v", err)
+	}
+	metaLogon, err := ParseWindowsTaskXMLMetadata([]byte(xmlLogon))
+	if err != nil {
+		t.Fatalf("ParseWindowsTaskXMLMetadata (LogonOnly): %v", err)
+	}
+	if metaLogon.LogonType != "InteractiveToken" || metaLogon.RunLevel != "LeastPrivilege" || metaLogon.HasBootTrigger || !metaLogon.HasLogonTrigger {
+		t.Fatalf("unexpected LogonOnly metadata: %+v", metaLogon)
+	}
+	if strings.Contains(xmlLogon, "HighestAvailable") {
+		t.Fatalf("LogonOnly XML must never emit HighestAvailable:\n%s", xmlLogon)
+	}
+	if metaLogon.Command != `C:\Windows\System32\conhost.exe` {
+		t.Fatalf("Command = %q, want conhost.exe", metaLogon.Command)
+	}
+	if !strings.HasPrefix(metaLogon.Arguments, `--headless "C:\Users\Alice Smith\.local\bin\mgy.exe" run -qr=false`) {
+		t.Fatalf("unexpected conhost Arguments: %q", metaLogon.Arguments)
+	}
+
+	// Standard-user LeastPrivilege Task Scheduler mode (zero-admin primary).
+	xmlLeast, err := RenderWindowsTaskXML(cfg, WindowsTaskSpec{
+		UserID:         `DESKTOP-1\Alice Smith`,
+		LogonOnly:      true,
+		ConhostPath:    `C:\Windows\System32\conhost.exe`,
+		LeastPrivilege: true,
+	})
+	if err != nil {
+		t.Fatalf("RenderWindowsTaskXML (LeastPrivilege): %v", err)
+	}
+	metaLeast, err := ParseWindowsTaskXMLMetadata([]byte(xmlLeast))
+	if err != nil {
+		t.Fatalf("ParseWindowsTaskXMLMetadata (LeastPrivilege): %v", err)
+	}
+	if metaLeast.LogonType != "InteractiveToken" || metaLeast.RunLevel != "LeastPrivilege" || metaLeast.HasBootTrigger || !metaLeast.HasLogonTrigger {
+		t.Fatalf("unexpected LeastPrivilege metadata: %+v", metaLeast)
+	}
+}
+
+func TestWindowsUserRunFallbackHelpers(t *testing.T) {
+	cfg := InstallConfig{
+		BinaryPath: `C:\Users\Alice Smith\.local\bin\mgy.exe`,
+		DataDir:    `C:\Users\Alice Smith\.multigravity`,
+		LogPath:    `C:\Users\Alice Smith\.multigravity\logs\service.log`,
+		Mode:       "run",
+	}
+
+	cmdLine, svcArgs, err := BuildWindowsRunCommandLine(cfg, `C:\Windows\System32\conhost.exe`)
+	if err != nil {
+		t.Fatalf("BuildWindowsRunCommandLine (conhost): %v", err)
+	}
+	if !strings.HasPrefix(cmdLine, `C:\Windows\System32\conhost.exe --headless "C:\Users\Alice Smith\.local\bin\mgy.exe" run -qr=false`) {
+		t.Fatalf("unexpected conhost command line: %q", cmdLine)
+	}
+	if !strings.Contains(cmdLine, `-log-file "C:\Users\Alice Smith\.multigravity\logs\service.log"`) {
+		t.Fatalf("command line missing quoted -log-file: %q", cmdLine)
+	}
+	if len(svcArgs) < 3 || svcArgs[0] != "run" {
+		t.Fatalf("unexpected svcArgs: %v", svcArgs)
+	}
+
+	directCmd, _, err := BuildWindowsRunCommandLine(cfg, "")
+	if err != nil {
+		t.Fatalf("BuildWindowsRunCommandLine (direct): %v", err)
+	}
+	if !strings.HasPrefix(directCmd, `"C:\Users\Alice Smith\.local\bin\mgy.exe" run -qr=false`) {
+		t.Fatalf("unexpected direct command line: %q", directCmd)
+	}
+
+	// ParseWindowsRunQueryOutput should extract REG_SZ and REG_EXPAND_SZ cleanly.
+	regOut := "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\r\n" +
+		"    MultigravityGateway    REG_SZ    " + cmdLine + "\r\n\r\n"
+	parsed, ok := ParseWindowsRunQueryOutput(regOut, DefaultWindowsTaskName)
+	if !ok || parsed != cmdLine {
+		t.Fatalf("ParseWindowsRunQueryOutput = (%q, %v), want (%q, true)", parsed, ok, cmdLine)
+	}
+	if _, ok := ParseWindowsRunQueryOutput(regOut, "OtherApp"); ok {
+		t.Fatalf("expected non-matching value name to return false")
+	}
+
+	// Persistence round-trip for WindowsUserServiceSpec.
+	tmpDir := t.TempDir()
+	spec := WindowsUserServiceSpec{
+		Backend:     "Windows Startup Registry (HKCU Run)",
+		Name:        DefaultWindowsTaskName,
+		BinaryPath:  cfg.BinaryPath,
+		Args:        svcArgs,
+		DataDir:     tmpDir,
+		LogPath:     filepath.Join(tmpDir, "logs", "service.log"),
+		ConhostPath: `C:\Windows\System32\conhost.exe`,
+		CommandLine: cmdLine,
+	}
+	if err := SaveWindowsUserServiceSpec(tmpDir, spec); err != nil {
+		t.Fatalf("SaveWindowsUserServiceSpec: %v", err)
+	}
+	loaded, err := LoadWindowsUserServiceSpec(tmpDir)
+	if err != nil {
+		t.Fatalf("LoadWindowsUserServiceSpec: %v", err)
+	}
+	if loaded.BinaryPath != spec.BinaryPath || loaded.CommandLine != spec.CommandLine || len(loaded.Args) != len(spec.Args) {
+		t.Fatalf("loaded spec mismatch: got %+v, want %+v", loaded, spec)
+	}
+	if err := RemoveWindowsUserServiceSpec(tmpDir); err != nil {
+		t.Fatalf("RemoveWindowsUserServiceSpec: %v", err)
+	}
+	if err := RemoveWindowsUserServiceSpec(tmpDir); err != nil {
+		t.Fatalf("RemoveWindowsUserServiceSpec idempotent call failed: %v", err)
+	}
+	if _, err := LoadWindowsUserServiceSpec(tmpDir); err == nil {
+		t.Fatalf("expected LoadWindowsUserServiceSpec to fail after removal")
+	}
+}
+
+func TestQuoteWindowsArg(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"plain", "plain"},
+		{"", `""`},
+		{`C:\Users\My Name\mgy.exe`, `"C:\Users\My Name\mgy.exe"`},
+		{`C:\dir with space\`, `"C:\dir with space\\"`},
+		{`say "hi"`, `"say \"hi\""`},
+	}
+	for _, tc := range cases {
+		if got := QuoteWindowsArg(tc.in); got != tc.want {
+			t.Errorf("QuoteWindowsArg(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestTailAndFollowLogs(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "service.log")
+	content := "line1\nline2\nline3\nline4\nline5\n"
+	if err := os.WriteFile(logPath, []byte(content), 0600); err != nil {
+		t.Fatalf("write log: %v", err)
+	}
+
+	got, err := TailLogs(logPath, 3)
+	if err != nil {
+		t.Fatalf("TailLogs: %v", err)
+	}
+	if strings.Join(got, ",") != "line3,line4,line5" {
+		t.Fatalf("TailLogs = %v, want [line3 line4 line5]", got)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var buf strings.Builder
+	if err := FollowLogs(ctx, logPath, 2, &buf); err != nil {
+		t.Fatalf("FollowLogs: %v", err)
+	}
+	if buf.String() != "line4\nline5\n" {
+		t.Fatalf("FollowLogs initial output = %q, want %q", buf.String(), "line4\nline5\n")
+	}
+}
+
+func TestEncodePowerShellCommandAndTaskStateCOMScript(t *testing.T) {
+	script := BuildWindowsTaskStateCOMScript("My'Task")
+	for _, want := range []string{
+		"$ProgressPreference = 'SilentlyContinue'",
+		"New-Object -ComObject Schedule.Service",
+		"$folder.GetTask('My''Task')",
+		"Write-Output ([int]$task.State)",
+		"Write-Output 'ACCESS_DENIED'",
+		"Write-Output 'NOT_FOUND'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("COM script missing %q:\n%s", want, script)
+		}
+	}
+
+	encoded := EncodePowerShellCommand(script)
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		t.Fatalf("base64 decode failed: %v", err)
+	}
+	if len(raw)%2 != 0 {
+		t.Fatalf("UTF-16LE byte length must be even, got %d", len(raw))
+	}
+	units := make([]uint16, len(raw)/2)
+	for i := range units {
+		units[i] = binary.LittleEndian.Uint16(raw[i*2:])
+	}
+	decoded := string(utf16.Decode(units))
+	if decoded != script {
+		t.Fatalf("round-trip decoded script mismatch:\ngot:  %q\nwant: %q", decoded, script)
+	}
+}
+
+func TestParseWindowsTaskStateOutput(t *testing.T) {
+	cases := []struct {
+		name        string
+		raw         string
+		wantState   string
+		wantRunning bool
+		wantOK      bool
+	}{
+		{name: "numeric running", raw: "4\r\n", wantState: "Running", wantRunning: true, wantOK: true},
+		{name: "numeric ready", raw: "3\n", wantState: "Ready", wantRunning: false, wantOK: true},
+		{name: "numeric disabled", raw: "1", wantState: "Disabled", wantRunning: false, wantOK: true},
+		{name: "numeric queued", raw: "2", wantState: "Queued", wantRunning: false, wantOK: true},
+		{name: "numeric unknown", raw: "0", wantState: "Unknown", wantRunning: false, wantOK: true},
+		{name: "explicit not found", raw: "NOT_FOUND\r\n", wantState: "", wantRunning: false, wantOK: true},
+		{name: "access denied triggers fallback", raw: "ACCESS_DENIED\r\n", wantState: "", wantRunning: false, wantOK: false},
+		{name: "clixml noise around state", raw: "#< CLIXML\r\n<Objs></Objs>\r\n4\r\n", wantState: "Running", wantRunning: true, wantOK: true},
+		{name: "text running", raw: "Running\r\n", wantState: "Running", wantRunning: true, wantOK: true},
+		{name: "text ready lower", raw: "ready", wantState: "Ready", wantRunning: false, wantOK: true},
+		{name: "empty", raw: "   \r\n", wantState: "", wantRunning: false, wantOK: false},
+		{name: "invalid code", raw: "99", wantState: "", wantRunning: false, wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotState, gotRunning, gotOK := ParseWindowsTaskStateOutput(tc.raw)
+			if gotState != tc.wantState || gotRunning != tc.wantRunning || gotOK != tc.wantOK {
+				t.Fatalf("ParseWindowsTaskStateOutput(%q) = (%q, %v, %v), want (%q, %v, %v)",
+					tc.raw, gotState, gotRunning, gotOK, tc.wantState, tc.wantRunning, tc.wantOK)
+			}
+		})
+	}
+}
+
+func TestRenderLinuxUnit_EscapesDollarInExecStartOnly(t *testing.T) {
+	cfg := InstallConfig{
+		BinaryPath: "/home/dev$user/.local/bin/mgy",
+		DataDir:    "/home/dev$user/.multigravity",
+		LogPath:    "/home/dev$user/.multigravity/logs/service$1.log",
+		Mode:       "node",
+		Name:       "Node $HOME ${USER}",
+		HubURL:     "http://192.168.50.10:58900",
+	}
+	unit, err := RenderLinuxUnit(cfg, "/home/dev$user")
+	if err != nil {
+		t.Fatalf("RenderLinuxUnit: %v", err)
+	}
+
+	var execLine, envLine string
+	for _, line := range strings.Split(unit, "\n") {
+		if strings.HasPrefix(line, "ExecStart=") {
+			execLine = line
+		}
+		if strings.HasPrefix(line, "Environment=") {
+			envLine = line
+		}
+	}
+	if execLine == "" || envLine == "" {
+		t.Fatalf("missing ExecStart or Environment line in unit:\n%s", unit)
+	}
+
+	for _, want := range []string{
+		`"/home/dev$$user/.local/bin/mgy"`,
+		`"Node $$HOME $${USER}"`,
+		`"/home/dev$$user/.multigravity/logs/service$$1.log"`,
+	} {
+		if !strings.Contains(execLine, want) {
+			t.Fatalf("ExecStart missing escaped dollar token %q:\n%s", want, execLine)
+		}
+	}
+	// Environment= must NOT double '$' -> '$$'.
+	wantEnv := `Environment="PATH=/home/dev$user/.local/bin:/usr/local/bin:/usr/bin:/bin"`
+	if envLine != wantEnv {
+		t.Fatalf("Environment line = %q, want %q", envLine, wantEnv)
+	}
+}
+
+func TestBuildWindowsTaskGrantUserExecuteACLScript(t *testing.T) {
+	script := BuildWindowsTaskGrantUserExecuteACLScript("O'BrienTask", `PC\O'Brien`)
+	for _, want := range []string{
+		"New-Object -ComObject Schedule.Service",
+		".GetTask('O''BrienTask')",
+		"NTAccount('PC\\O''Brien')",
+		"GetSecurityDescriptor(0x4)",
+		"CommonSecurityDescriptor($false, $false, $sddl)",
+		"AddAccess([System.Security.AccessControl.AccessControlType]::Allow, $sid, 0x1200A9,",
+		"SetSecurityDescriptor($newSddl, 0)",
+		"MGY_ACL_OK",
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("ACL grant script missing %q:\n%s", want, script)
+		}
+	}
+	// Security guard: must only grant Read+Execute (0x1200A9), never FullControl/Write.
+	if strings.Contains(script, "0x1F01FF") || strings.Contains(script, "FullControl") {
+		t.Fatalf("ACL grant script must not grant FullControl/Write:\n%s", script)
+	}
+}

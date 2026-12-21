@@ -1,0 +1,1096 @@
+package proxy
+
+import (
+	"bytes"
+	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"antigravity-mobile/internal/e2ee"
+	"antigravity-mobile/internal/testutil"
+
+	"github.com/gorilla/websocket"
+)
+
+func setupIsolatedDraftEnv(t *testing.T) (*Proxy, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	t.Setenv("MULTIGRAVITY_DATA_DIR", tmp)
+	t.Setenv("MGY_INBOX_DIR", filepath.Join(tmp, "Inbox"))
+
+	draftsMu.Lock()
+	draftsLoaded = false
+	draftsPath = ""
+	draftsGlobalRev = 0
+	draftsStore = make(map[string]*RoamingDraft)
+	draftsMu.Unlock()
+
+	p := &Proxy{wsConns: map[*websocket.Conn]struct{}{}}
+	return p, tmp
+}
+
+func doDraftPut(t *testing.T, p *Proxy, body map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/gateway/drafts", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	p.HandleDrafts(rec, req)
+	return rec
+}
+
+func TestRoamingDrafts_LifecycleAndPersistence(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	// Save conv draft
+	rec := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:cid-1",
+		"baseRev":     0,
+		"deviceId":    "mac-1",
+		"deviceLabel": "Mac Chrome",
+		"text":        "hello world",
+		"attachments": []map[string]any{
+			{"attachmentId": "0123456789abcdef", "kind": "image", "filename": "a.png", "mimeType": "image/png", "sha256": "aaaa"},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	var putResp struct {
+		Status    string        `json:"status"`
+		GlobalRev uint64        `json:"globalRev"`
+		Draft     *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &putResp); err != nil {
+		t.Fatal(err)
+	}
+	if putResp.Status != "ok" || putResp.Draft == nil || putResp.Draft.Rev != 1 {
+		t.Fatalf("unexpected putResp: %+v", putResp)
+	}
+
+	// Idempotent repeat write must not bump rev
+	rec2 := doDraftPut(t, p, map[string]any{
+		"scopeKey": "conv:cid-1",
+		"baseRev":  1,
+		"deviceId": "mac-1",
+		"text":     "hello world",
+		"attachments": []map[string]any{
+			{"attachmentId": "0123456789abcdef", "kind": "image", "filename": "a.png", "mimeType": "image/png", "sha256": "aaaa"},
+		},
+	})
+	var putResp2 struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	_ = json.Unmarshal(rec2.Body.Bytes(), &putResp2)
+	if putResp2.Draft.Rev != 1 {
+		t.Fatalf("expected idempotent rev=1, got %d", putResp2.Draft.Rev)
+	}
+
+	// Reload from disk snapshot
+	draftsMu.Lock()
+	draftsLoaded = false
+	draftsStore = make(map[string]*RoamingDraft)
+	draftsMu.Unlock()
+
+	getReq := httptest.NewRequest(http.MethodGet, "/gateway/drafts?scopeKey=conv:cid-1", nil)
+	getRec := httptest.NewRecorder()
+	p.HandleDrafts(getRec, getReq)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET status = %d", getRec.Code)
+	}
+	var getResp struct {
+		GlobalRev uint64        `json:"globalRev"`
+		Draft     *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getResp); err != nil {
+		t.Fatal(err)
+	}
+	if getResp.Draft == nil || getResp.Draft.Text != "hello world" || len(getResp.Draft.Attachments) != 1 {
+		t.Fatalf("reloaded draft mismatch: %+v", getResp.Draft)
+	}
+}
+
+func TestRoamingDrafts_ORSetAttachmentsAndSmartMergeAnd409Conflict(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	// Device A saves rev=1 with text "hello" + image A
+	recA1 := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:cid-merge",
+		"baseRev":     0,
+		"deviceId":    "ios-a",
+		"deviceLabel": "XiaoBai iPhone",
+		"text":        "hello",
+		"attachments": []map[string]any{
+			{"attachmentId": "1111111111111111", "kind": "image", "filename": "phone.png", "sha256": "sha-phone"},
+		},
+	})
+	if recA1.Code != http.StatusOK {
+		t.Fatalf("A1 failed: %d", recA1.Code)
+	}
+
+	// Device B (stale baseRev=0) extends prefix "hello world" and adds image B -> auto-merge with OR-Set union!
+	recB1 := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:cid-merge",
+		"baseRev":     0,
+		"deviceId":    "mac-b",
+		"deviceLabel": "Mac Chrome",
+		"text":        "hello world",
+		"attachments": []map[string]any{
+			{"attachmentId": "2222222222222222", "kind": "image", "filename": "mac.png", "sha256": "sha-mac"},
+		},
+	})
+	if recB1.Code != http.StatusOK {
+		t.Fatalf("B1 prefix auto-merge status=%d body=%s", recB1.Code, recB1.Body.String())
+	}
+	var b1Resp struct {
+		Status string        `json:"status"`
+		Draft  *RoamingDraft `json:"draft"`
+	}
+	_ = json.Unmarshal(recB1.Body.Bytes(), &b1Resp)
+	if b1Resp.Status != "merged" || b1Resp.Draft.Text != "hello world" || len(b1Resp.Draft.Attachments) != 2 {
+		t.Fatalf("expected merged text + 2 unioned attachments, got %+v", b1Resp)
+	}
+
+	// Device A (stale baseRev=1) edits divergently ("goodbye") and adds image C -> must return 409 Conflict!
+	recConflict := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:cid-merge",
+		"baseRev":     1,
+		"deviceId":    "ios-a",
+		"deviceLabel": "XiaoBai iPhone",
+		"text":        "goodbye",
+		"attachments": []map[string]any{
+			{"attachmentId": "3333333333333333", "kind": "image", "filename": "c.png", "sha256": "sha-c"},
+		},
+	})
+	if recConflict.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict, got %d body=%s", recConflict.Code, recConflict.Body.String())
+	}
+	var conflictResp struct {
+		Status            string            `json:"status"`
+		ServerDraft       *RoamingDraft     `json:"serverDraft"`
+		MergedAttachments []DraftAttachment `json:"mergedAttachments"`
+	}
+	_ = json.Unmarshal(recConflict.Body.Bytes(), &conflictResp)
+	if conflictResp.Status != "conflict" || conflictResp.ServerDraft == nil || conflictResp.ServerDraft.Text != "hello world" {
+		t.Fatalf("unexpected conflict response: %+v", conflictResp)
+	}
+	if len(conflictResp.MergedAttachments) != 3 {
+		t.Fatalf("expected 3 mergedAttachments (union of both devices), got %d", len(conflictResp.MergedAttachments))
+	}
+
+	// Device A resolves via force: true (e.g. user clicked "合并两版")
+	recForce := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:cid-merge",
+		"baseRev":     conflictResp.ServerDraft.Rev,
+		"deviceId":    "ios-a",
+		"deviceLabel": "XiaoBai iPhone",
+		"text":        "hello world\n---\ngoodbye",
+		"attachments": conflictResp.MergedAttachments,
+		"force":       true,
+	})
+	if recForce.Code != http.StatusOK {
+		t.Fatalf("force resolve failed: %d", recForce.Code)
+	}
+}
+
+func TestRoamingDrafts_SentTombstonePreventsGhostResurrection(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	// Device A writes rev=1
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "conv:cid-sent",
+		"baseRev":  0,
+		"deviceId": "ios-a",
+		"text":     "please fix bug",
+	})
+
+	// Gateway marks sent (e.g. Device B sent the message) -> rev=2, deleted=true, deletedReason="sent"
+	p.MarkDraftSent("cid-sent", "session:sess-1")
+
+	// Offline Device A reconnects and tries to flush pre-send draft with stale baseRev=1
+	recStale := doDraftPut(t, p, map[string]any{
+		"scopeKey": "conv:cid-sent",
+		"baseRev":  1,
+		"deviceId": "ios-a",
+		"text":     "please fix bug (offline typo fix)",
+	})
+	if recStale.Code != http.StatusOK {
+		t.Fatalf("stale sent flush code=%d", recStale.Code)
+	}
+	var staleResp struct {
+		Status string        `json:"status"`
+		Draft  *RoamingDraft `json:"draft"`
+	}
+	_ = json.Unmarshal(recStale.Body.Bytes(), &staleResp)
+	if staleResp.Status != "superseded_by_sent" || staleResp.Draft == nil || !staleResp.Draft.Deleted || staleResp.Draft.DeletedReason != "sent" {
+		t.Fatalf("expected superseded_by_sent tombstone, got %+v", staleResp)
+	}
+
+	// After adopting rev=2, typing a brand new draft with baseRev=2 succeeds cleanly
+	recFresh := doDraftPut(t, p, map[string]any{
+		"scopeKey": "conv:cid-sent",
+		"baseRev":  staleResp.Draft.Rev,
+		"deviceId": "ios-a",
+		"text":     "next follow-up question",
+	})
+	if recFresh.Code != http.StatusOK {
+		t.Fatalf("fresh post-send draft code=%d", recFresh.Code)
+	}
+	var freshResp struct {
+		Status string        `json:"status"`
+		Draft  *RoamingDraft `json:"draft"`
+	}
+	_ = json.Unmarshal(recFresh.Body.Bytes(), &freshResp)
+	if freshResp.Status != "ok" || freshResp.Draft.Deleted || freshResp.Draft.Text != "next follow-up question" {
+		t.Fatalf("unexpected fresh draft: %+v", freshResp)
+	}
+}
+
+func TestRoamingDrafts_JanitorProtectionAndAttachmentReadAndWSEvent(t *testing.T) {
+	p, tmp := setupIsolatedDraftEnv(t)
+
+	// Upload a test text attachment via POST /api/v1/attachments
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", strings.NewReader("draft attachment body"))
+	upReq.Header.Set("X-File-Name", "notes.txt")
+	upRec := httptest.NewRecorder()
+	p.HandleAttachmentUpload(upRec, upReq)
+	if upRec.Code != http.StatusOK {
+		t.Fatalf("upload failed: %d %s", upRec.Code, upRec.Body.String())
+	}
+	var att Attachment
+	if err := json.Unmarshal(upRec.Body.Bytes(), &att); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also upload an unreferenced attachment
+	upReq2 := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", strings.NewReader("orphan attachment body"))
+	upReq2.Header.Set("X-File-Name", "orphan.txt")
+	upRec2 := httptest.NewRecorder()
+	p.HandleAttachmentUpload(upRec2, upReq2)
+	var attOrphan Attachment
+	_ = json.Unmarshal(upRec2.Body.Bytes(), &attOrphan)
+
+	// Reference att in an active draft
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "session:draft-1",
+		"baseRev":  0,
+		"deviceId": "mac-1",
+		"text":     "see file",
+		"attachments": []map[string]any{
+			{"attachmentId": att.ID, "kind": att.Kind, "filename": att.Name},
+		},
+	})
+
+	// GET /api/v1/attachments/{id} returns bytes
+	rdReq := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+att.ID, nil)
+	rdRec := httptest.NewRecorder()
+	p.HandleAttachmentRead(rdRec, rdReq)
+	if rdRec.Code != http.StatusOK || rdRec.Body.String() != "draft attachment body" {
+		t.Fatalf("attachment read failed: %d %q", rdRec.Code, rdRec.Body.String())
+	}
+
+	// Age both files past TTL and run CleanupInbox: referenced draft file MUST survive, orphan MUST be deleted!
+	oldTime := time.Now().Add(-48 * time.Hour)
+	_ = os.Chtimes(att.Path, oldTime, oldTime)
+	_ = os.Chtimes(attOrphan.Path, oldTime, oldTime)
+
+	inbox := filepath.Join(tmp, "Inbox")
+	removed := CleanupInbox(inbox, 24*time.Hour)
+	if removed != 1 {
+		t.Fatalf("expected 1 orphan removed, got %d", removed)
+	}
+	if _, err := os.Stat(att.Path); err != nil {
+		t.Fatalf("protected draft attachment was wrongly removed: %v", err)
+	}
+	if _, err := os.Stat(attOrphan.Path); !os.IsNotExist(err) {
+		t.Fatalf("orphan attachment should have been removed")
+	}
+
+	// Verify /gateway/events WebSocket receives drafts_changed frame in real time
+	gw := httptest.NewServer(http.HandlerFunc(p.HandleEvents))
+	defer gw.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gw.URL, "http"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	frames := make(chan eventsFrame, 8)
+	go func() {
+		defer close(frames)
+		for {
+			var f eventsFrame
+			if err := conn.ReadJSON(&f); err != nil {
+				return
+			}
+			frames <- f
+		}
+	}()
+
+	// Drain hello
+	select {
+	case f := <-frames:
+		if f.Type != "hello" {
+			t.Fatalf("first frame = %q, want hello", f.Type)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for hello")
+	}
+
+	// Mutate draft -> expect drafts_changed frame
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey":    "new:home",
+		"baseRev":     0,
+		"deviceId":    "mac-ws",
+		"deviceLabel": "Mac Safari",
+		"text":        "live push test",
+	})
+
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case f := <-frames:
+			if f.Type == "drafts_changed" {
+				if f.Draft == nil || f.Draft.ScopeKey != "new:home" || f.Draft.Rev != 1 {
+					t.Fatalf("unexpected draft event: %+v", f.Draft)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for drafts_changed WS frame")
+		}
+	}
+}
+
+func TestHandleAttachmentRead_XSSDefensesAndDownloadLimits(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	uploadBytes := func(name string, data []byte) Attachment {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/attachments", bytes.NewReader(data))
+		req.Header.Set("X-File-Name", name)
+		rec := httptest.NewRecorder()
+		p.HandleAttachmentUpload(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("upload %s failed: %d %s", name, rec.Code, rec.Body.String())
+		}
+		var att Attachment
+		if err := json.Unmarshal(rec.Body.Bytes(), &att); err != nil {
+			t.Fatal(err)
+		}
+		return att
+	}
+
+	svgAtt := uploadBytes("xss.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`))
+	htmlAtt := uploadBytes("evil.html", []byte(`<!doctype html><script>alert(document.cookie)</script>`))
+
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 2, 2))
+	img.Set(0, 0, color.RGBA{R: 255, A: 255})
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	pngAtt := uploadBytes("safe.png", pngBuf.Bytes())
+
+	// 1. SVG & HTML must force Content-Disposition: attachment + sandbox CSP + nosniff
+	for _, tc := range []struct {
+		name string
+		att  Attachment
+	}{
+		{"svg", svgAtt},
+		{"html", htmlAtt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+tc.att.ID, nil)
+			rec := httptest.NewRecorder()
+			p.HandleAttachmentRead(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d, want 200", rec.Code)
+			}
+			if got := rec.Header().Get("X-Content-Type-Options"); got != "nosniff" {
+				t.Errorf("X-Content-Type-Options=%q, want nosniff", got)
+			}
+			if cd := rec.Header().Get("Content-Disposition"); !strings.HasPrefix(cd, "attachment;") {
+				t.Errorf("Content-Disposition=%q, want attachment;", cd)
+			}
+			csp := rec.Header().Get("Content-Security-Policy")
+			if !strings.Contains(csp, "default-src 'none'") || !strings.Contains(csp, "sandbox") {
+				t.Errorf("CSP=%q, want default-src 'none' + sandbox", csp)
+			}
+		})
+	}
+
+	// 2. Safe raster PNG is served inline with strict no-script sandbox CSP + nosniff
+	pngReq := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+pngAtt.ID, nil)
+	pngRec := httptest.NewRecorder()
+	p.HandleAttachmentRead(pngRec, pngReq)
+	if pngRec.Code != http.StatusOK {
+		t.Fatalf("png status=%d", pngRec.Code)
+	}
+	if pngRec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Errorf("png missing nosniff")
+	}
+	if !strings.HasPrefix(pngRec.Header().Get("Content-Disposition"), "inline;") {
+		t.Errorf("png Content-Disposition=%q, want inline;", pngRec.Header().Get("Content-Disposition"))
+	}
+	if csp := pngRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'none'") || !strings.Contains(csp, "sandbox") {
+		t.Errorf("png CSP=%q, want script-src 'none' + sandbox", csp)
+	}
+
+	// 3. Relay raw download limit (> 64 MiB) is rejected with 413 before streaming
+	bigAtt := uploadBytes("huge.bin", []byte("placeholder"))
+	if err := os.Truncate(bigAtt.Path, 70<<20); err != nil {
+		t.Fatal(err)
+	}
+	relayReq := httptest.NewRequest(http.MethodGet, "/api/v1/attachments/"+bigAtt.ID, nil)
+	relayReq = relayReq.WithContext(e2ee.WithRelayTransport(relayReq.Context()))
+	relayRec := httptest.NewRecorder()
+	p.HandleAttachmentRead(relayRec, relayReq)
+	if relayRec.Code != http.StatusRequestEntityTooLarge || !strings.Contains(relayRec.Body.String(), "relay_response_too_large") {
+		t.Fatalf("expected 413 relay_response_too_large, got %d: %s", relayRec.Code, relayRec.Body.String())
+	}
+}
+
+func TestRoamingDrafts_PreservesDesktopRichTextWhenNilFromPlainClient(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	const richPayload = `{"root":{"children":[{"type":"paragraph","children":[{"type":"text","text":"hello @main.go"}]}]}}`
+	// 1. Desktop saves canonical text + Lexical richText sidecar
+	rec1 := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:cid-rich",
+		"baseRev":     0,
+		"deviceId":    "desktop-1",
+		"deviceLabel": "Mac Desktop",
+		"text":        "hello @main.go",
+		"richText": map[string]any{
+			"format":      "lexical-v1",
+			"payloadJson": richPayload,
+		},
+	})
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("desktop put status=%d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	// 2. Mobile plain-text client adds an attachment with identical text and richText=nil
+	rec2 := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:cid-rich",
+		"baseRev":     1,
+		"deviceId":    "ios-1",
+		"deviceLabel": "iPhone",
+		"text":        "hello @main.go",
+		"attachments": []map[string]any{
+			{"attachmentId": "0123456789abcdef", "kind": "image", "filename": "shot.png", "sha256": "abc"},
+		},
+	})
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("mobile put status=%d: %s", rec2.Code, rec2.Body.String())
+	}
+	var resp2 struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.Draft == nil || resp2.Draft.RichText == nil || resp2.Draft.RichText.PayloadJSON != richPayload {
+		t.Fatalf("expected Desktop richText to be preserved, got %+v", resp2.Draft)
+	}
+
+	// 3. When mobile actually edits the canonical text, stale richText is cleared
+	rec3 := doDraftPut(t, p, map[string]any{
+		"scopeKey": "conv:cid-rich",
+		"baseRev":  resp2.Draft.Rev,
+		"deviceId": "ios-1",
+		"text":     "hello edited text",
+	})
+	var resp3 struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	_ = json.Unmarshal(rec3.Body.Bytes(), &resp3)
+	if resp3.Draft == nil || resp3.Draft.RichText != nil {
+		t.Fatalf("expected richText cleared after text change, got %+v", resp3.Draft)
+	}
+}
+
+func TestExtractCascadeIDFromBinaryBody_64KBWindowAndNewHomeCleanup(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	// UUID placed past byte 1024 (at byte 5000) must still be extracted within the 64 KB window
+	const cid = "12345678-9abc-def0-1234-56789abcdef0"
+	buf := bytes.Repeat([]byte("A"), 5000)
+	buf = append(buf, []byte(cid)...)
+	buf = append(buf, []byte(" please deploy the release now")...)
+	if got := extractCascadeIDFromBinaryBody(buf); got != cid {
+		t.Fatalf("extractCascadeIDFromBinaryBody(offset 5000) = %q, want %q", got, cid)
+	}
+
+	// Create matching new:home draft and an unrelated new:project draft
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:home",
+		"baseRev":  0,
+		"deviceId": "mac-1",
+		"text":     "please deploy the release now",
+	})
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:project:other-proj",
+		"baseRev":  0,
+		"deviceId": "mac-1",
+		"text":     "completely unrelated draft",
+	})
+
+	p.MarkDraftSentFromPayload(cid, buf)
+
+	draftsMu.Lock()
+	home := cloneDraft(draftsStore["new:home"])
+	other := cloneDraft(draftsStore["new:project:other-proj"])
+	conv := cloneDraft(draftsStore["conv:"+cid])
+	draftsMu.Unlock()
+
+	if conv == nil || !conv.Deleted || conv.DeletedReason != "sent" {
+		t.Fatalf("expected conv draft sent tombstone, got %+v", conv)
+	}
+	if home == nil || !home.Deleted || home.DeletedReason != "sent" {
+		t.Fatalf("expected matching new:home draft tombstoned as sent, got %+v", home)
+	}
+	if other == nil || other.Deleted {
+		t.Fatalf("unrelated new:project draft must NOT be cleared, got %+v", other)
+	}
+}
+
+func TestRoamingDrafts_SameDeviceStaleClearRejectedAndHistoryPreserved(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+	scope := "conv:stale-clear-guard-1"
+	att := DraftAttachment{AttachmentID: "abcdef0123456789", Kind: "image", Filename: "pic.png", MimeType: "image/png", SizeBytes: 1234}
+
+	// 1. Save rev=1 then rev=2 with 200+ chars and 1 image
+	r1 := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope, "baseRev": 0, "deviceId": "desk-1", "deviceLabel": "Desktop Web",
+		"text": "initial text",
+	})
+	if r1.Code != http.StatusOK {
+		t.Fatalf("r1 status=%d", r1.Code)
+	}
+	longText := strings.Repeat("important prompt text ", 10)
+	r2 := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope, "baseRev": 1, "deviceId": "desk-1", "deviceLabel": "Desktop Web",
+		"text": longText, "attachments": []DraftAttachment{att},
+	})
+	if r2.Code != http.StatusOK {
+		t.Fatalf("r2 status=%d", r2.Code)
+	}
+
+	// 2. Stale empty clear from SAME deviceId (baseRev=1 < rev=2) MUST return 409 Conflict, NOT wipe!
+	rStaleClear := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope, "baseRev": 1, "deviceId": "desk-1", "deviceLabel": "Desktop Web",
+		"text": "", "clear": true,
+	})
+	if rStaleClear.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for stale same-device clear, got %d: %s", rStaleClear.Code, rStaleClear.Body.String())
+	}
+
+	// 3. Stale simultaneous text+attachment drop from SAME deviceId (baseRev=1 < rev=2) MUST NOT silently wipe!
+	rStaleDrop := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope, "baseRev": 1, "deviceId": "desk-1", "deviceLabel": "Desktop Web",
+		"text": "stale short", "attachments": []DraftAttachment{},
+	})
+	if rStaleDrop.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for stale same-device text+attachment drop, got %d: %s", rStaleDrop.Code, rStaleDrop.Body.String())
+	}
+
+	// 4. Legitimate clear (baseRev=2) succeeds AND preserves prior draft in drafts_history.jsonl
+	rClear := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope, "baseRev": 2, "deviceId": "desk-1", "deviceLabel": "Desktop Web",
+		"text": "", "clear": true, "reason": "cleared",
+	})
+	if rClear.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid clear, got %d: %s", rClear.Code, rClear.Body.String())
+	}
+	histRaw, err := os.ReadFile(draftsHistoryFilePath())
+	if err != nil {
+		t.Fatalf("expected drafts_history.jsonl to be written, err=%v", err)
+	}
+	if !strings.Contains(string(histRaw), "important prompt text") || !strings.Contains(string(histRaw), "abcdef0123456789") {
+		t.Fatalf("expected drafts_history.jsonl to contain cleared text & attachment, got: %s", string(histRaw))
+	}
+}
+
+func TestClearSentDraftTombstoneForCascadeAfterRevert(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+	cid := "cid-revert-tombstone-test"
+	scope := "conv:" + cid
+
+	// 1. Save an initial draft and then mark it as sent (creating the "sent" tombstone).
+	r1 := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope, "baseRev": 0, "deviceId": "ios-1", "deviceLabel": "iPhone",
+		"text": "hello world",
+	})
+	if r1.Code != http.StatusOK {
+		t.Fatalf("r1 status=%d body=%s", r1.Code, r1.Body.String())
+	}
+	p.MarkDraftSent(cid, "")
+
+	// 2. Simulate cascade revert/undo clearing the "sent" tombstone.
+	p.ClearSentDraftTombstoneForCascade(cid)
+
+	// 3. Restored prompt pushed with stale baseRev=1 must succeed (not superseded_by_sent!).
+	rRestore := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope, "baseRev": 1, "deviceId": "ios-1", "deviceLabel": "iPhone",
+		"text": "hello world",
+	})
+	if rRestore.Code != http.StatusOK {
+		t.Fatalf("expected 200 after ClearSentDraftTombstoneForCascade, got %d: %s", rRestore.Code, rRestore.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rRestore.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["status"] == "superseded_by_sent" {
+		t.Fatalf("expected restored prompt to be saved, got superseded_by_sent: %s", rRestore.Body.String())
+	}
+	draftMap, _ := resp["draft"].(map[string]any)
+	if draftMap == nil || draftMap["text"] != "hello world" || draftMap["deleted"] == true {
+		t.Fatalf("expected non-deleted restored draft text, got: %s", rRestore.Body.String())
+	}
+}
+
+func TestCloudDraftDirectSend_HydratesTextImageFileAndMarksSent(t *testing.T) {
+	tmp := testutil.TempHome(t)
+	t.Setenv("MULTIGRAVITY_DATA_DIR", tmp)
+	inbox := filepath.Join(tmp, "Inbox")
+	t.Setenv("MGY_INBOX_DIR", inbox)
+
+	draftsMu.Lock()
+	draftsLoaded = false
+	draftsPath = ""
+	draftsGlobalRev = 0
+	draftsStore = make(map[string]*RoamingDraft)
+	draftsMu.Unlock()
+
+	subDir := filepath.Join(inbox, "2026-12")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a real 1x1 PNG image attachment + a real text document in Inbox.
+	imgID := "a1b2c3d4e5f60718"
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.Set(0, 0, color.RGBA{R: 12, G: 34, B: 56, A: 255})
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, imgID+"-shot.png"), pngBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	docID := "1122334455667788"
+	if err := os.WriteFile(filepath.Join(subDir, docID+"-spec.md"), []byte("# spec"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var captured map[string]interface{}
+	p := newContractMockProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/SendUserCascadeMessage") {
+			_ = json.NewDecoder(r.Body).Decode(&captured)
+		}
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	cid := "cid-cloud-send-1"
+	scope := "conv:" + cid
+	putRec := doDraftPut(t, p, map[string]any{
+		"scopeKey":    scope,
+		"baseRev":     0,
+		"deviceId":    "ios-1",
+		"deviceLabel": "iPhone",
+		"text":        "请分析这张截图和文档",
+		"attachments": []map[string]any{
+			{"attachmentId": imgID, "kind": "image", "filename": "shot.png", "mimeType": "image/png"},
+			{"attachmentId": docID, "kind": "file", "filename": "spec.md", "mimeType": "text/markdown"},
+		},
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT draft failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+	var putJSON map[string]any
+	if err := json.Unmarshal(putRec.Body.Bytes(), &putJSON); err != nil || putJSON["cloudDraftSend"] != true || putJSON["btwMediaAttachmentIds"] != true {
+		t.Fatalf("expected cloudDraftSend=true and btwMediaAttachmentIds=true in PUT response, got %s", putRec.Body.String())
+	}
+
+	// 1. Mismatched draftRev must return 409 draft_stale so client safely falls back.
+	staleReq := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+		strings.NewReader(`{"cascadeId":"`+cid+`","draftScopeKey":"`+scope+`","useCloudDraft":true,"draftRev":99}`))
+	staleReq.Header.Set("Content-Type", "application/json")
+	staleRec := httptest.NewRecorder()
+	p.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != http.StatusConflict || staleRec.Header().Get(HeaderMgyError) != ErrCodeDraftStale {
+		t.Fatalf("expected 409 draft_stale, got %d hdr=%q body=%s", staleRec.Code, staleRec.Header().Get(HeaderMgyError), staleRec.Body.String())
+	}
+
+	// 2. Matching rev=1 sends lightweight body, hydrates text + image + attachment block, strips gateway fields, marks draft sent.
+	sendReq := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+		strings.NewReader(`{"cascadeId":"`+cid+`","draftScopeKey":"`+scope+`","useCloudDraft":true,"draftRev":1}`))
+	sendReq.Header.Set("Content-Type", "application/json")
+	sendReq.Header.Set("X-Client-Message-Id", "cmsg-cloud-1")
+	sendRec := httptest.NewRecorder()
+	p.ServeHTTP(sendRec, sendReq)
+	if sendRec.Code != http.StatusOK {
+		t.Fatalf("cloud draft send failed: %d %s", sendRec.Code, sendRec.Body.String())
+	}
+	if captured == nil {
+		t.Fatalf("expected upstream SendUserCascadeMessage to be called")
+	}
+	for _, forbidden := range []string{"useCloudDraft", "draftRev", "draftScopeKey", "mediaAttachmentIds", "attachments"} {
+		if _, exists := captured[forbidden]; exists {
+			t.Fatalf("upstream must not receive gateway field %q: %+v", forbidden, captured)
+		}
+	}
+	items, _ := captured["items"].([]interface{})
+	if len(items) == 0 {
+		t.Fatalf("expected hydrated items[], got %+v", captured)
+	}
+	itemText, _ := items[0].(map[string]interface{})["text"].(string)
+	if !strings.Contains(itemText, "请分析这张截图和文档") || !strings.Contains(itemText, "spec.md") {
+		t.Fatalf("expected hydrated draft text + attachment path, got %q", itemText)
+	}
+	mediaList, _ := captured["media"].([]interface{})
+	if len(mediaList) == 0 {
+		t.Fatalf("expected hydrated PNG media[], got %+v", captured)
+	}
+
+	// Draft must now be marked deleted/sent with exact sent fingerprint.
+	draftsMu.Lock()
+	after := cloneDraft(draftsStore[scope])
+	draftsMu.Unlock()
+	if after == nil || !after.Deleted || after.DeletedReason != "sent" {
+		t.Fatalf("expected cloud draft tombstoned as sent, got %+v", after)
+	}
+	if after.SentTextHash != hashDraftText("请分析这张截图和文档") {
+		t.Fatalf("expected SentTextHash=%q, got %q", hashDraftText("请分析这张截图和文档"), after.SentTextHash)
+	}
+	if len(after.SentAttachmentIDs) != 2 {
+		t.Fatalf("expected 2 SentAttachmentIDs, got %+v", after.SentAttachmentIDs)
+	}
+}
+
+func TestRoamingDrafts_NonDraftCommandsSkipPhantomTombstoneAndPopulateWSSentFingerprint(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	var wsEvents []DraftChangeEvent
+	var wsMu sync.Mutex
+	prevSink := hubDraftSink
+	SetHubDraftChangeSink(func(ev DraftChangeEvent) {
+		wsMu.Lock()
+		wsEvents = append(wsEvents, ev)
+		wsMu.Unlock()
+	})
+	defer SetHubDraftChangeSink(prevSink)
+
+	// 1. /compact and empty command on clean conv:* must NOT manufacture a phantom sent tombstone.
+	cid := "cid-compact-clean"
+	scope := "conv:" + cid
+	p.MarkDraftSentFromPayload(cid, []byte(`{"cascadeId":"cid-compact-clean","items":[{"text":"/compact"}]}`))
+	p.MarkDraftSentFromPayload(cid, []byte(`{"cascadeId":"cid-compact-clean","items":[{"text":"   "}]}`))
+
+	draftsMu.Lock()
+	phantom := cloneDraft(draftsStore[scope])
+	draftsMu.Unlock()
+	if phantom != nil {
+		t.Fatalf("expected no phantom tombstone after /compact or empty send, got %+v", phantom)
+	}
+
+	// Typing a fresh draft immediately after /compact with baseRev=0 succeeds cleanly.
+	recNew := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope,
+		"baseRev":  0,
+		"deviceId": "web-1",
+		"text":     "follow up right after compact",
+	})
+	if recNew.Code != http.StatusOK {
+		t.Fatalf("expected 200 OK after /compact, got %d %s", recNew.Code, recNew.Body.String())
+	}
+	var newResp struct {
+		Status string        `json:"status"`
+		Draft  *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(recNew.Body.Bytes(), &newResp); err != nil {
+		t.Fatalf("decode newResp: %v", err)
+	}
+	if newResp.Status != "ok" || newResp.Draft == nil || newResp.Draft.Deleted {
+		t.Fatalf("expected active ok draft after /compact, got %+v", newResp)
+	}
+
+	// 2. Sending a real message populates SentTextHash + SentAttachmentIDs on both stored tombstone and WS DraftChangeEvent.
+	attID := "aabbccdd11223344"
+	p.MarkDraftSentFromPayload(cid, []byte(`{"cascadeId":"cid-compact-clean","items":[{"text":"follow up right after compact"}],"mediaAttachmentIds":["`+attID+`"]}`), scope)
+
+	draftsMu.Lock()
+	tomb := cloneDraft(draftsStore[scope])
+	draftsMu.Unlock()
+	wantHash := hashDraftText("follow up right after compact")
+	if tomb == nil || !tomb.Deleted || tomb.DeletedReason != "sent" {
+		t.Fatalf("expected sent tombstone, got %+v", tomb)
+	}
+	if tomb.SentTextHash != wantHash {
+		t.Fatalf("expected SentTextHash=%q, got %q", wantHash, tomb.SentTextHash)
+	}
+	if len(tomb.SentAttachmentIDs) != 1 || tomb.SentAttachmentIDs[0] != attID {
+		t.Fatalf("expected SentAttachmentIDs=[%s], got %+v", attID, tomb.SentAttachmentIDs)
+	}
+
+	wsMu.Lock()
+	var sentEv *DraftChangeEvent
+	for i := range wsEvents {
+		if wsEvents[i].ScopeKey == scope && wsEvents[i].Deleted && wsEvents[i].DeletedReason == "sent" {
+			evCopy := wsEvents[i]
+			sentEv = &evCopy
+		}
+	}
+	wsMu.Unlock()
+	if sentEv == nil {
+		t.Fatalf("expected WS DraftChangeEvent for sent tombstone, got %+v", wsEvents)
+	}
+	if sentEv.SentTextHash != wantHash || len(sentEv.SentAttachmentIDs) != 1 || sentEv.SentAttachmentIDs[0] != attID {
+		t.Fatalf("expected WS DraftChangeEvent fingerprint (%q, [%s]), got %+v", wantHash, attID, sentEv)
+	}
+}
+
+func TestCloudDraftDirectSend_ConcurrentInFlightReturns409DraftInFlight(t *testing.T) {
+	tmp := testutil.TempHome(t)
+	t.Setenv("MULTIGRAVITY_DATA_DIR", tmp)
+	t.Setenv("MGY_INBOX_DIR", filepath.Join(tmp, "Inbox"))
+
+	draftsMu.Lock()
+	draftsLoaded = false
+	draftsPath = ""
+	draftsGlobalRev = 0
+	draftsStore = make(map[string]*RoamingDraft)
+	draftsInFlightSends = make(map[cloudDraftClaimKey]cloudDraftSendClaim)
+	draftsMu.Unlock()
+
+	upstreamStarted := make(chan struct{})
+	releaseUpstream := make(chan struct{})
+	var upstreamCalls int32
+
+	p := newContractMockProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/SendUserCascadeMessage") {
+			if atomic.AddInt32(&upstreamCalls, 1) == 1 {
+				close(upstreamStarted)
+				<-releaseUpstream
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	cid := "cid-cloud-inflight-1"
+	scope := "conv:" + cid
+	putRec := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope,
+		"baseRev":  0,
+		"deviceId": "ios-1",
+		"text":     "only send once",
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT draft failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	body := `{"cascadeId":"` + cid + `","draftScopeKey":"` + scope + `","useCloudDraft":true,"draftRev":1}`
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		firstDone <- rec
+	}()
+
+	select {
+	case <-upstreamStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first cloud draft send to enter upstream")
+	}
+
+	// Second concurrent send of the exact same (scope, rev) must get 409 draft_in_flight (not draft_stale!).
+	secondReq := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", strings.NewReader(body))
+	secondReq.Header.Set("Content-Type", "application/json")
+	secondRec := httptest.NewRecorder()
+	p.ServeHTTP(secondRec, secondReq)
+	if secondRec.Code != http.StatusConflict || secondRec.Header().Get(HeaderMgyError) != ErrCodeDraftInFlight {
+		t.Fatalf("expected 409 draft_in_flight, got %d hdr=%q body=%s", secondRec.Code, secondRec.Header().Get(HeaderMgyError), secondRec.Body.String())
+	}
+
+	close(releaseUpstream)
+	firstRec := <-firstDone
+	if firstRec.Code != http.StatusOK {
+		t.Fatalf("expected first cloud draft send 200 OK, got %d %s", firstRec.Code, firstRec.Body.String())
+	}
+	if got := atomic.LoadInt32(&upstreamCalls); got != 1 {
+		t.Fatalf("expected exactly 1 upstream SendUserCascadeMessage call, got %d", got)
+	}
+
+	// After completion, the claim is released and the draft is tombstoned -> subsequent rev=1 send returns draft_stale.
+	thirdReq := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", strings.NewReader(body))
+	thirdReq.Header.Set("Content-Type", "application/json")
+	thirdRec := httptest.NewRecorder()
+	p.ServeHTTP(thirdRec, thirdReq)
+	if thirdRec.Code != http.StatusConflict || thirdRec.Header().Get(HeaderMgyError) != ErrCodeDraftStale {
+		t.Fatalf("expected 409 draft_stale after completion, got %d hdr=%q body=%s", thirdRec.Code, thirdRec.Header().Get(HeaderMgyError), thirdRec.Body.String())
+	}
+}
+
+func TestDeleteCascadeTrajectory_TombstonesActiveRoamingDraft(t *testing.T) {
+	tmp := testutil.TempHome(t)
+	t.Setenv("MULTIGRAVITY_DATA_DIR", tmp)
+	t.Setenv("MGY_INBOX_DIR", filepath.Join(tmp, "Inbox"))
+
+	draftsMu.Lock()
+	draftsLoaded = false
+	draftsPath = ""
+	draftsGlobalRev = 0
+	draftsStore = make(map[string]*RoamingDraft)
+	draftsInFlightSends = make(map[cloudDraftClaimKey]cloudDraftSendClaim)
+	draftsMu.Unlock()
+
+	var upstreamStatus int32 = http.StatusOK
+	p := newContractMockProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		code := int(atomic.LoadInt32(&upstreamStatus))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(code)
+		_, _ = w.Write([]byte(`{}`))
+	})
+
+	const cid = "cid-delete-cleanup-1"
+	const noDraftCID = "cid-delete-no-draft-2"
+	scope := "conv:" + cid
+
+	// 1. Seed an active iPhone draft on cid.
+	putRec := doDraftPut(t, p, map[string]any{
+		"scopeKey":    scope,
+		"baseRev":     0,
+		"deviceId":    "ios-device-1",
+		"deviceLabel": "iPhone",
+		"text":        "unsent draft before delete",
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT draft failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	// 2. Upstream delete failure (500) must NOT wipe the draft.
+	atomic.StoreInt32(&upstreamStatus, http.StatusInternalServerError)
+	failDelReq := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory", strings.NewReader(`{"cascadeId":"`+cid+`"}`))
+	failDelReq.Header.Set("Content-Type", "application/json")
+	failDelRec := httptest.NewRecorder()
+	p.ServeHTTP(failDelRec, failDelReq)
+	if failDelRec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on failed delete, got %d", failDelRec.Code)
+	}
+	draftsMu.Lock()
+	stillActive := cloneDraft(draftsStore[scope])
+	draftsMu.Unlock()
+	if stillActive == nil || stillActive.Deleted || stillActive.Text != "unsent draft before delete" {
+		t.Fatalf("failed DeleteCascadeTrajectory must preserve active draft, got %+v", stillActive)
+	}
+
+	// 3. Successful DeleteCascadeTrajectory tombstones conv:<cid> with reason="deleted".
+	atomic.StoreInt32(&upstreamStatus, http.StatusOK)
+	okDelReq := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory", strings.NewReader(`{"cascadeId":"`+cid+`"}`))
+	okDelReq.Header.Set("Content-Type", "application/json")
+	okDelRec := httptest.NewRecorder()
+	p.ServeHTTP(okDelRec, okDelReq)
+	if okDelRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on delete, got %d %s", okDelRec.Code, okDelRec.Body.String())
+	}
+	draftsMu.Lock()
+	afterDel := cloneDraft(draftsStore[scope])
+	revAfterDel := draftsGlobalRev
+	draftsMu.Unlock()
+	if afterDel == nil || !afterDel.Deleted || afterDel.DeletedReason != "deleted" || afterDel.Rev != 2 {
+		t.Fatalf("expected conv draft tombstoned with reason=deleted rev=2, got %+v", afterDel)
+	}
+
+	// 4. Deleting a conversation with NO existing draft must NOT manufacture a phantom tombstone or churn globalRev.
+	noDraftReq := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/DeleteCascadeTrajectory", strings.NewReader(`{"cascadeId":"`+noDraftCID+`"}`))
+	noDraftReq.Header.Set("Content-Type", "application/json")
+	noDraftRec := httptest.NewRecorder()
+	p.ServeHTTP(noDraftRec, noDraftReq)
+	if noDraftRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on no-draft delete, got %d", noDraftRec.Code)
+	}
+	draftsMu.Lock()
+	phantom := draftsStore["conv:"+noDraftCID]
+	revAfterNoDraft := draftsGlobalRev
+	draftsMu.Unlock()
+	if phantom != nil || revAfterNoDraft != revAfterDel {
+		t.Fatalf("deleting conversation without draft must not create tombstone or bump globalRev: phantom=%+v rev=%d->%d", phantom, revAfterDel, revAfterNoDraft)
+	}
+}
+
+func TestRoamingDrafts_LongInsertedConclusionRoundTripAnd512KBLimit(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+	const scope = "conv:parent-long-conclusion"
+
+	// 1. Multi-KB (> 1600 chars, ~60 KB UTF-8) inserted conclusion must round-trip intact via PUT + GET.
+	longText := "旁路深度结论：\n" + strings.Repeat("甲乙丙丁戊己庚辛壬癸", 2000) + "\n【END-MARKER】"
+	if len([]rune(longText)) < 20000 {
+		t.Fatalf("expected >20000 runes, got %d", len([]rune(longText)))
+	}
+	putRec := doDraftPut(t, p, map[string]any{
+		"scopeKey":    scope,
+		"baseRev":     0,
+		"deviceId":    "ios-long-1",
+		"deviceLabel": "iPhone",
+		"text":        longText,
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("long draft PUT failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	getRec := httptest.NewRecorder()
+	p.HandleDrafts(getRec, httptest.NewRequest(http.MethodGet, "/gateway/drafts?scopeKey="+scope, nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("long draft GET failed: %d %s", getRec.Code, getRec.Body.String())
+	}
+	var got struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode GET draft failed: %v", err)
+	}
+	if got.Draft == nil || got.Draft.Text != longText {
+		gotLen := 0
+		if got.Draft != nil {
+			gotLen = len(got.Draft.Text)
+		}
+		t.Fatalf("long draft text mismatch: got len=%d, want len=%d", gotLen, len(longText))
+	}
+
+	// 2. Oversized (> 512 KB UTF-8) draft must return HTTP 413 cleanly without corrupting existing draft.
+	oversizedText := strings.Repeat("A", maxDraftTextBytes+1)
+	overRec := doDraftPut(t, p, map[string]any{
+		"scopeKey":    scope,
+		"baseRev":     1,
+		"deviceId":    "ios-long-1",
+		"deviceLabel": "iPhone",
+		"text":        oversizedText,
+	})
+	if overRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized draft PUT = %d, want 413", overRec.Code)
+	}
+	draftsMu.Lock()
+	preserved := cloneDraft(draftsStore[scope])
+	draftsMu.Unlock()
+	if preserved == nil || preserved.Text != longText {
+		t.Fatalf("rejected 413 PUT must preserve previously saved draft intact")
+	}
+}

@@ -1,0 +1,63 @@
+{
+  "details": {
+    "cascadeId": "g-proceed-edit-before",
+    "title": "plan it",
+    "status": "CASCADE_RUN_STATUS_IDLE",
+    "hasError": false,
+    "duration": "0秒",
+    "totalSteps": 3,
+    "totalTools": 2,
+    "workspaceUri": "",
+    "steps": null,
+    "allMessages": [
+      {
+        "id": "step-0",
+        "type": "user",
+        "role": "user",
+        "text": "plan it",
+        "content": "plan it",
+        "stepIndex": 0
+      },
+      {
+        "id": "tools-1",
+        "type": "tools",
+        "role": "tools",
+        "text": "已思考并执行 2 项操作",
+        "content": "已思考并执行 2 项操作",
+        "toolCount": 2,
+        "toolNames": [
+          "code_action",
+          "code_action"
+        ],
+        "toolDetails": [
+          {
+            "name": "code_action",
+            "summary": "main.go",
+            "status": "done",
+            "stepIndex": 1,
+            "kind": "edit",
+            "prefix": "Edited",
+            "fileUri": "file:///src/main.go",
+            "fileName": "main.go"
+          },
+          {
+            "name": "code_action",
+            "summary": "implementation_plan.md",
+            "status": "done",
+            "stepIndex": 2,
+            "kind": "edit",
+            "prefix": "Created",
+            "fileUri": "file:///p/implementation_plan.md",
+            "fileName": "implementation_plan.md",
+            "isArtifact": true
+          }
+        ]
+      }
+    ],
+    "queuedMessages": [],
+    "canProceed": true,
+    "proceedArtifactUri": "file:///p/implementation_plan.md"
+  },
+  "cachedTitle": "plan it",
+  "lastKnownConfig": ""
+}

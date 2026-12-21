@@ -1,0 +1,251 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!-- 分享时检测并定向微信 -->
+    <queries>
+        <package android:name="com.tencent.mm" />
+    </queries>
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
+    <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
+
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+
+    <application
+        android:name=".MultigravityApplication"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@mipmap/ic_launcher"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Antigravity"
+        android:localeConfig="@xml/locales_config"
+        android:networkSecurityConfig="@xml/network_security_config">
+
+        <meta-data
+            android:name="com.google.mlkit.vision.DEPENDENCIES"
+            android:value="document_ui" />
+
+        <!-- Explicitly disable Firebase Analytics & Advertising ID collection (zero telemetry / Play Data Safety compliance) -->
+        <meta-data
+            android:name="firebase_analytics_collection_deactivated"
+            android:value="true" />
+        <meta-data
+            android:name="google_analytics_adid_collection_enabled"
+            android:value="false" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_icon"
+            android:resource="@drawable/ic_stat_antigravity" />
+        <meta-data
+            android:name="com.google.firebase.messaging.default_notification_channel_id"
+            android:value="antigravity_alerts" />
+
+        <meta-data android:name="miui.rear.policy" android:value="1" />
+        <meta-data android:name="moe.shizuku.client.V3_SUPPORT" android:value="true" />
+
+        <provider
+            android:name="rikka.shizuku.ShizukuProvider"
+            android:authorities="${applicationId}.shizuku"
+            android:enabled="true"
+            android:exported="true"
+            android:multiprocess="false"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|keyboard|keyboardHidden|density"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.Antigravity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+
+            <!-- Files shared from other apps (WeChat, file manager, ...) via the system share sheet -->
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND_MULTIPLE" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+            <!-- "Open with" (e.g. WeChat's "用其他应用打开") hands over a content:// document -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="content" />
+                <data android:mimeType="*/*" />
+            </intent-filter>
+
+            <!-- DeepLink for agy://pair & multigravity://pair -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="pair"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="pair"
+                    android:scheme="agy" />
+            </intent-filter>
+
+            <!-- DeepLink for antigravity://session/{id} & multigravity://session/{id} -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="session"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="session"
+                    android:scheme="antigravity" />
+            </intent-filter>
+
+            <!-- DeepLink for antigravity://cascade/{id}, quota & Home Screen Quick Actions -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data
+                    android:host="cascade"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="cascade"
+                    android:scheme="antigravity" />
+                <data
+                    android:host="quota"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="quota"
+                    android:scheme="antigravity" />
+                <data
+                    android:host="conversations"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="conversations"
+                    android:scheme="antigravity" />
+                <data
+                    android:host="new-chat"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="new-chat"
+                    android:scheme="antigravity" />
+                <data
+                    android:host="new-workspace"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="new-workspace"
+                    android:scheme="antigravity" />
+                <data
+                    android:host="camera"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="camera"
+                    android:scheme="antigravity" />
+                <data
+                    android:host="scan"
+                    android:scheme="multigravity" />
+                <data
+                    android:host="scan"
+                    android:scheme="antigravity" />
+            </intent-filter>
+        </activity>
+
+        <!-- Firebase Cloud Messaging Push Service -->
+        <service
+            android:name=".data.service.AntigravityMessagingService"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.google.firebase.MESSAGING_EVENT" />
+            </intent-filter>
+        </service>
+
+        <!-- Lock Screen / Notification Shade Quick Actions (Approve / Reject / Stop) -->
+        <receiver
+            android:name=".data.service.NotificationActionReceiver"
+            android:exported="false" />
+
+        <!-- Home Screen AppWidget: Quota Monitor (2x2 / 4x2 / 4x4) -->
+        <receiver
+            android:name=".widget.QuotaStatusWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_quota_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_quota_info" />
+        </receiver>
+
+        <!-- Home Screen AppWidget: Active Chats (2x2 / 4x2 / 4x4) -->
+        <receiver
+            android:name=".widget.AgentStatusWidgetProvider"
+            android:exported="true"
+            android:label="@string/widget_agent_label">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_agent_info" />
+        </receiver>
+
+        <!-- Custom Pairing QR Scanner (live camera + system Photo Picker gallery QR decode) -->
+        <activity
+            android:name=".PairingQrCaptureActivity"
+            android:exported="false"
+            android:screenOrientation="unspecified"
+            android:stateNotNeeded="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode"
+            android:theme="@style/Theme.Antigravity" />
+
+        <activity
+            android:name=".RearScreenActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|uiMode|density"
+            android:excludeFromRecents="true"
+            android:exported="true"
+            android:launchMode="singleInstance"
+            android:resizeableActivity="true"
+            android:taskAffinity="${applicationId}.rear"
+            android:theme="@style/Theme.Antigravity" />
+
+        <!-- ZXing Scanner: adaptive orientation for Android 16 large-screen / foldable compliance -->
+        <activity
+            android:name="com.journeyapps.barcodescanner.CaptureActivity"
+            android:screenOrientation="unspecified"
+            android:stateNotNeeded="true"
+            tools:replace="android:screenOrientation" />
+
+        <!-- FileProvider for secure image sharing and camera capture -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
+
+    </application>
+
+</manifest>
