@@ -222,7 +222,7 @@ jobs:
             gradle wrapper
           fi
           chmod +x gradlew
-          ./gradlew :app:testDirectDebugUnitTest --tests 'com.antigravity.mobile.data.service.AppUpdateParserTest' --tests 'com.antigravity.mobile.data.service.AppUpdateInstallerSecurityTest' :app:assembleDirectRelease --no-daemon --max-workers=2
+          ./gradlew :app:testDirectDebugUnitTest --tests 'com.antigravity.mobile.data.service.AppUpdateParserTest' --tests 'com.antigravity.mobile.data.service.AppUpdateInstallerSecurityTest' :app:assembleDirectRelease --no-daemon --max-workers=1 -Pkotlin.compiler.execution.strategy=in-process
 
       - name: Cleanup Temporary Keystore and Firebase Config
         if: always()

@@ -44,6 +44,7 @@
 - 继承合并阶段验证：`go test ./internal/e2ee` 通过；19 份 Web i18n JSON/gzip 一致性通过。`go test ./cmd/gateway ./internal/proxy` 失败项仍在，详见本次发布说明；不得声称全量测试通过或无改动重复运行已成功用例。Cockpit 集成测试曾进入停止本机 Antigravity 的路径，后续需先隔离测试环境再执行。
 - 本次发布流程增加草稿选项，Android 仅增加更新解析器及安装包安全校验定向单测；Windows Release 改为独立 MCG 安装包。发布前先核对新 APK 包名、版本码、签名和 checksums，再将草稿设为正式最新版。源码快照提交使用 `[skip ci]`，避免未经同意触发全仓回归；手动发布流程单独执行。
 - 发布准备发现根目录 `google-services (2).json` 已在旧开发提交及自有仓库 1.3.8 快照中受版本控制。本次取消跟踪并扩展忽略规则，本地文件保留；未重写远端历史，旧提交仍含该 Firebase 客户端配置。
+- 1.3.9 首次 GitHub Actions 草稿构建中，Windows/Linux/macOS 均通过；Android Kotlin 编译在 CI runner 上因并行 Gradle/Kotlin daemon 内存压力 OOM，未生成 APK，发布任务按条件跳过，远端仍停留在 1.3.8。工作流已改为单 worker、Kotlin 编译器进程内运行后再定向重试；不能把首次失败归因于测试断言。
 
 ## 历史同步（2026-12-18）
 - 本次上游合并提交为 `c0a77a36`，目标 `upstream/main` 提交 `f1af782bb7441dae609bc6f3533438ad1e968ca1`，上游标签 `v1.3.7-beta.4`。Android `versionName=1.3.7-beta.4`、`versionCode=95`，MCG 默认版本为 `1.3.7-beta.4`；本地功能未自行递增版本。
