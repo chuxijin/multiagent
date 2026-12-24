@@ -12,18 +12,28 @@ func formatFileSize(_ bytes: Int64) -> String {
 struct FileTypeBadge: View {
     let fileName: String
     var size: CGFloat = 36
-    
+
     var body: some View {
+        let iconName = FileIconResolver.resolveIcon(for: fileName)
+        let isWeChat = FileIconResolver.isWeChatChatArchive(fileName)
+        let isFullBleed = FileIconResolver.isFullBleedSquareIcon(iconName)
+        let accent = FileIconResolver.resolve(for: fileName).color
+        let cornerRadius = max(8, size * 0.24)
+
         Group {
-            if FileIconResolver.isWeChatChatArchive(fileName), UIImage(named: "file_icon_wechat") != nil {
+            if isWeChat, UIImage(named: "file_icon_wechat") != nil {
                 Image("file_icon_wechat")
                     .resizable()
                     .scaledToFill()
-            } else if let icon = FileIconResolver.resolveIcon(for: fileName), UIImage(named: icon) != nil {
+            } else if let icon = iconName, isFullBleed, UIImage(named: icon) != nil {
+                Image(icon)
+                    .resizable()
+                    .scaledToFill()
+            } else if let icon = iconName, UIImage(named: icon) != nil {
                 Image(icon)
                     .resizable()
                     .scaledToFit()
-                    .padding(size * 0.15)
+                    .padding(size * 0.20)
             } else {
                 Text(extLabel)
                     .font(.system(size: size * 0.28, weight: .bold))
@@ -33,10 +43,20 @@ struct FileTypeBadge: View {
             }
         }
         .frame(width: size, height: size)
-        .background(FileIconResolver.isWeChatChatArchive(fileName) ? Color(red: 0x07/255.0, green: 0xC1/255.0, blue: 0x60/255.0) : Color.indigo.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .background(
+            isWeChat
+                ? Color(red: 0x07/255.0, green: 0xC1/255.0, blue: 0x60/255.0)
+                : (iconName != nil && !isFullBleed ? accent.opacity(0.14) : Color.indigo.opacity(0.12))
+        )
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        .overlay {
+            if iconName != nil && !isFullBleed && !isWeChat {
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(accent.opacity(0.28), lineWidth: 0.6)
+            }
+        }
     }
-    
+
     private var extLabel: String {
         let ext = (fileName as NSString).pathExtension.uppercased()
         return ext.isEmpty ? "FILE" : String(ext.prefix(4))
@@ -48,9 +68,9 @@ struct DraftFileChipView: View {
     let file: DraftFile
     let onRemove: () -> Void
     let onRetry: () -> Void
-    
+
     private var isBusy: Bool { file.state == .compressing || file.state == .pending || file.state == .uploading }
-    
+
     var body: some View {
         ZStack(alignment: .topTrailing) {
             Button(action: {
@@ -106,7 +126,7 @@ struct DraftFileChipView: View {
             }
             .buttonStyle(.plain)
             .allowsHitTesting(file.state == .failed)
-            
+
             Button(action: onRemove) {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 16))
@@ -119,7 +139,7 @@ struct DraftFileChipView: View {
         .padding(.top, 4)
         .padding(.trailing, 4)
     }
-    
+
     private var subtitle: String {
         let sizeText = formatFileSize(file.size)
         let estTokens = file.resolvedEstimatedTokens
@@ -209,11 +229,11 @@ private struct IndeterminateUploadRing: View {
 struct MessageFileCardView: View {
     let file: AttachmentRules.ParsedFile
     let onTap: () -> Void
-    
+
     private var typeLabel: String {
         FileIconResolver.isWeChatChatArchive(file.name) ? String(localized: "微信聊天记录") : file.ext.uppercased()
     }
-    
+
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 10) {

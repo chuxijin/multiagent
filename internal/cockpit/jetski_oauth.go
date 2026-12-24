@@ -32,6 +32,7 @@ import (
 // to safe, actionable diagnostics without leaking internal paths, tokens, or emails.
 var (
 	ErrSwitchVerificationMismatch = errors.New("antigravity still signed in as previous account")
+	ErrSwitchReauthRequired       = errors.New("antigravity requires manual sign-in on the host")
 	ErrSwitchKeychainWriteFailed  = errors.New("failed to update system credential store")
 	ErrSwitchOAuthUnavailable     = errors.New("account oauth credentials unavailable")
 )
@@ -51,6 +52,7 @@ type jetskiOAuthFile struct {
 		RefreshToken string `json:"refresh_token"`
 		Expiry       string `json:"expiry"`
 		ExpiresIn    int64  `json:"expires_in,omitempty"`
+		Scope        string `json:"scope,omitempty"`
 	} `json:"token"`
 	AuthMethod   string `json:"auth_method"`
 	IDToken      string `json:"id_token,omitempty"`
@@ -59,14 +61,17 @@ type jetskiOAuthFile struct {
 }
 
 type parsedOAuth struct {
-	AccessToken  string
-	RefreshToken string
-	IDToken      string
-	Email        string
-	Expiry       time.Time
-	ExpiresIn    int64
-	IsGCPToS     *bool
-	Unified      bool
+	AccessToken            string
+	RefreshToken           string
+	IDToken                string
+	Email                  string
+	Expiry                 time.Time
+	ExpiresIn              int64
+	IsGCPToS               *bool
+	AuthMethod             string
+	Scope                  string
+	Unified                bool
+	AuthMetadataIncomplete bool
 }
 
 // applyLanguageServerOAuth is the post-Cockpit hook. Tests replace it.
@@ -139,27 +144,47 @@ func applyJetskiOAuthAndRelaunch(accountID string) error {
 		time.Sleep(relaunchSettleDelay)
 	}
 
-	if err := writeJetskiOAuthFile(tok); err != nil {
-		slog.Warn("[Cockpit] jetski oauth write failed", "err", err)
-	}
-	if tok.Email != "" {
-		syncGeminiGoogleAccounts(tok.Email)
-	}
-	if err := writeGeminiKeychainFn(tok); err != nil {
-		return fmt.Errorf("%w: %v", ErrSwitchKeychainWriteFailed, err)
-	}
-	clearWindowsCredentialUserScope()
-	if want != "" {
-		syncAntigravityAppStorageOnboarding(want, tok.IsGCPToS)
-	}
+	// Guard against WS fallback self-sabotage: Cockpit Tools' request.get_accounts_with_tokens
+	// payload omits oauth_client_key, id_token, is_gcp_tos, granted_scopes, and unified.
+	// If Cockpit Tools just completed request.switch_account and created the Antigravity 2.41+
+	// unified session flag (~/.gemini/antigravity-unified-session), overwriting the legacy slot
+	// and deleting unified files/keychain would destroy the exact session Cockpit Tools wrote.
+	if tok.AuthMetadataIncomplete && !tok.Unified && isAntigravityUnifiedSessionActive() {
+		if tok.Email != "" {
+			syncGeminiGoogleAccounts(tok.Email)
+		}
+		clearAntigravityCredentialUserScope()
+		if want != "" {
+			syncAntigravityAppStorageOnboarding(want, tok.IsGCPToS)
+		}
+		slog.Info(fmt.Sprintf("[Cockpit] preserving active Antigravity unified session for %s (WS token payload omits OAuth metadata); relaunching Antigravity", logx.MaskEmail(want)))
+	} else {
+		if err := writeJetskiOAuthFile(tok); err != nil {
+			slog.Warn("[Cockpit] jetski oauth write failed", "err", err)
+		}
+		if tok.Email != "" {
+			syncGeminiGoogleAccounts(tok.Email)
+		}
+		if err := writeGeminiKeychainFn(tok); err != nil {
+			return fmt.Errorf("%w: %v", ErrSwitchKeychainWriteFailed, err)
+		}
+		clearAntigravityCredentialUserScope()
+		if want != "" {
+			syncAntigravityAppStorageOnboarding(want, tok.IsGCPToS)
+		}
 
-	slog.Info(fmt.Sprintf("[Cockpit] wrote language-server oauth for %s; relaunching Antigravity.app with proxy", logx.MaskEmail(want)))
+		slog.Info(fmt.Sprintf("[Cockpit] wrote language-server oauth for %s (unified=%t, auth_method=%s); relaunching Antigravity with proxy", logx.MaskEmail(want), tok.Unified, effectiveAuthMethod(tok)))
+	}
 	if err := launchAntigravityFn(); err != nil {
 		return err
 	}
 	invalidateLanguageServerCache()
 	live, err := waitLiveUserEmailFn(30 * time.Second)
 	if err != nil {
+		if errors.Is(err, ErrSwitchReauthRequired) || errors.Is(err, ErrNoSignedInUser) {
+			invalidateLanguageServerCache()
+			return fmt.Errorf("%w: Antigravity relaunched unauthenticated for %s", ErrSwitchReauthRequired, logx.MaskEmail(want))
+		}
 		slog.Warn("[Cockpit] GetUserStatus timed out after keychain relaunch; live account verification pending", "want", logx.MaskEmail(want), "err", err)
 		invalidateLanguageServerCache()
 		return nil
@@ -321,11 +346,30 @@ func deleteUnifiedGeminiKeyringForOS(goos string) error {
 	}
 }
 
-// buildGeminiKeychainSecret encodes the Antigravity OAuth token into the go-keyring JSON envelope
-// matching Antigravity 2.x's codeassistclient.StoredToken schema (including id_token_email and
-// token.expires_in). When maxBytes > 0 (e.g. Windows CredWriteW 2560-byte cap), optional metadata
-// fields are progressively trimmed if needed so credential writes never fail on size limits.
+func effectiveAuthMethod(tok *parsedOAuth) string {
+	if tok != nil {
+		if m := strings.TrimSpace(tok.AuthMethod); m != "" {
+			return m
+		}
+	}
+	return "consumer"
+}
+
+// buildGeminiKeychainSecret encodes the Antigravity OAuth token for the current host OS.
 func buildGeminiKeychainSecret(tok *parsedOAuth, maxBytes int) (string, error) {
+	return buildGeminiKeychainSecretForOS(runtime.GOOS, tok, maxBytes)
+}
+
+// buildGeminiKeychainSecretForOS encodes the Antigravity OAuth token into the format expected
+// by zalando/go-keyring on the target OS:
+//   - macOS ("darwin"): wraps compact JSON in "go-keyring-base64:<base64>" (matching keyring_darwin.go).
+//   - Windows & Linux: emits raw compact UTF-8 JSON (matching keyring_windows.go and keyring_linux.go,
+//     which return CredentialBlob / Secret Service payloads verbatim without base64 decoding).
+//
+// When maxBytes > 0 (e.g. Windows CredWriteW 2560-byte cap), optional metadata fields are
+// progressively trimmed (id_token -> expires_in -> id_token_email) so credential writes stay
+// strictly within OS limits.
+func buildGeminiKeychainSecretForOS(goos string, tok *parsedOAuth, maxBytes int) (string, error) {
 	if tok == nil {
 		return "", fmt.Errorf("nil oauth token")
 	}
@@ -341,8 +385,11 @@ func buildGeminiKeychainSecret(tok *parsedOAuth, maxBytes int) (string, error) {
 	} else if tok.ExpiresIn > 0 {
 		expiresIn = tok.ExpiresIn
 	}
+	authMethod := effectiveAuthMethod(tok)
+	scope := strings.TrimSpace(tok.Scope)
+	idToken := strings.TrimSpace(tok.IDToken)
 
-	encode := func(includeEmail, includeExpiresIn bool) (string, error) {
+	encode := func(includeIDToken, includeEmail, includeExpiresIn bool) (string, error) {
 		tokenObj := map[string]any{
 			"access_token":  tok.AccessToken,
 			"token_type":    "Bearer",
@@ -352,9 +399,18 @@ func buildGeminiKeychainSecret(tok *parsedOAuth, maxBytes int) (string, error) {
 		if includeExpiresIn && expiresIn > 0 {
 			tokenObj["expires_in"] = expiresIn
 		}
+		if scope != "" {
+			tokenObj["scope"] = scope
+		}
 		env := map[string]any{
 			"token":       tokenObj,
-			"auth_method": "consumer",
+			"auth_method": authMethod,
+		}
+		if tok.Unified {
+			env["unified"] = true
+		}
+		if includeIDToken && idToken != "" {
+			env["id_token"] = idToken
 		}
 		if includeEmail && email != "" {
 			env["id_token_email"] = email
@@ -363,20 +419,28 @@ func buildGeminiKeychainSecret(tok *parsedOAuth, maxBytes int) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(raw), nil
+		if goos == "darwin" {
+			return "go-keyring-base64:" + base64.StdEncoding.EncodeToString(raw), nil
+		}
+		return string(raw), nil
 	}
 
-	secret, err := encode(true, true)
+	secret, err := encode(true, true, true)
 	if err != nil {
 		return "", err
 	}
 	if maxBytes > 0 && len(secret) > maxBytes {
-		if trimmed, tErr := encode(true, false); tErr == nil {
+		if trimmed, tErr := encode(false, true, true); tErr == nil {
 			secret = trimmed
 		}
 	}
 	if maxBytes > 0 && len(secret) > maxBytes {
-		if trimmed, tErr := encode(false, false); tErr == nil {
+		if trimmed, tErr := encode(false, true, false); tErr == nil {
+			secret = trimmed
+		}
+	}
+	if maxBytes > 0 && len(secret) > maxBytes {
+		if trimmed, tErr := encode(false, false, false); tErr == nil {
 			secret = trimmed
 		}
 	}
@@ -392,9 +456,53 @@ func writeGeminiKeychainOAuthForOS(goos string, tok *parsedOAuth) error {
 	if goos == "windows" {
 		maxBytes = windowsCredMaxBlobSize
 	}
-	secret, err := buildGeminiKeychainSecret(tok, maxBytes)
+	secret, err := buildGeminiKeychainSecretForOS(goos, tok, maxBytes)
 	if err != nil {
 		return err
+	}
+
+	if tok.Unified {
+		switch goos {
+		case "windows":
+			if err := winCredWriteFn(geminiUnifiedWinCredTarget, geminiUnifiedKeyringAccount, []byte(secret)); err != nil {
+				return fmt.Errorf("windows unified credential write: %w", err)
+			}
+			if flagPath := antigravityUnifiedSessionFlagPath(); flagPath != "" {
+				if err := markAntigravityUnifiedSessionFlag(flagPath); err != nil {
+					_ = deleteUnifiedGeminiKeyringForOS(goos)
+					return fmt.Errorf("mark unified session flag: %w", err)
+				}
+			}
+			slog.Info(fmt.Sprintf("[Cockpit] updated Windows Credential Manager gemini/antigravity-unified for %s", logx.MaskEmail(tok.Email)))
+			return nil
+
+		case "darwin":
+			if err := writeMacKeychainGenericPassword(geminiKeyringService, geminiUnifiedKeyringAccount, secret); err != nil {
+				return err
+			}
+			if flagPath := antigravityUnifiedSessionFlagPath(); flagPath != "" {
+				if err := markAntigravityUnifiedSessionFlag(flagPath); err != nil {
+					_ = deleteUnifiedGeminiKeyringForOS(goos)
+					return fmt.Errorf("mark unified session flag: %w", err)
+				}
+			}
+			slog.Info(fmt.Sprintf("[Cockpit] updated keychain gemini/antigravity-unified for %s", logx.MaskEmail(tok.Email)))
+			return nil
+
+		default:
+			if _, err := linuxSecretToolLookFn("secret-tool"); err == nil {
+				_ = writeLinuxSecretTool(geminiKeyringService, geminiUnifiedKeyringAccount, []byte(secret))
+				_ = linuxSecretToolExecFn(5*time.Second, secret, "secret-tool", "store", "--label=antigravity-unified", "service", geminiKeyringService, "account", geminiUnifiedKeyringAccount)
+				slog.Info(fmt.Sprintf("[Cockpit] updated secret-tool gemini/antigravity-unified for %s", logx.MaskEmail(tok.Email)))
+			}
+			if flagPath := antigravityUnifiedSessionFlagPath(); flagPath != "" {
+				if err := markAntigravityUnifiedSessionFlag(flagPath); err != nil {
+					_ = deleteUnifiedGeminiKeyringForOS(goos)
+					return fmt.Errorf("mark unified session flag: %w", err)
+				}
+			}
+			return nil
+		}
 	}
 
 	switch goos {
@@ -494,8 +602,16 @@ func launchAntigravityWithCockpitProxy() error {
 
 	opts := LoadDesktopLaunchOptions()
 	opts.Background = false
+	if preferred := getSwitchRelaunchAppPath(); preferred != "" {
+		opts.PreferredAppPath = preferred
+	}
+	if extraArgs := getSwitchRelaunchExtraArgs(); len(extraArgs) > 0 {
+		opts.ExtraArgs = extraArgs
+	}
 	if opts.ProxyURL != "" {
-		slog.Info(fmt.Sprintf("[Cockpit] launching Antigravity with proxy %s", redactProxyURL(opts.ProxyURL)))
+		slog.Info(fmt.Sprintf("[Cockpit] launching Antigravity with proxy %s", redactProxyURL(opts.ProxyURL)), "extra_args", opts.ExtraArgs)
+	} else if len(opts.ExtraArgs) > 0 {
+		slog.Info("[Cockpit] launching Antigravity without global proxy", "extra_args", opts.ExtraArgs)
 	} else {
 		slog.Info("[Cockpit] launching Antigravity without global proxy")
 	}
@@ -503,6 +619,9 @@ func launchAntigravityWithCockpitProxy() error {
 }
 
 func resolveAccountEmail(accountID string) string {
+	if IsAccountBackendDisabled() {
+		return ""
+	}
 	if b := ActiveAccountBackend(); b != nil {
 		if resolved := b.ResolveAccountEmail(accountID); resolved != "" {
 			return resolved
@@ -659,12 +778,16 @@ func parseJetskiOAuth(raw string) (*parsedOAuth, error) {
 		return nil, fmt.Errorf("vscdb oauth missing access_token or id_token")
 	}
 	email, exp := jwtEmailAndExp(idToken)
+	authMeta := classifyCockpitTokenAuth("", idToken, nil, nil, false)
 	tok := &parsedOAuth{
 		AccessToken:  access,
 		RefreshToken: refresh,
 		IDToken:      idToken,
 		Email:        email,
 		Expiry:       exp,
+		AuthMethod:   authMeta.AuthMethod,
+		Scope:        authMeta.Scope,
+		Unified:      authMeta.Unified,
 	}
 	if tok.Expiry.IsZero() {
 		tok.Expiry = time.Now().Add(50 * time.Minute)
@@ -838,7 +961,7 @@ func writeJetskiOAuthFile(tok *parsedOAuth) error {
 		expiresIn = tok.ExpiresIn
 	}
 	doc := jetskiOAuthFile{
-		AuthMethod:   "consumer",
+		AuthMethod:   effectiveAuthMethod(tok),
 		IDToken:      tok.IDToken,
 		IDTokenEmail: email,
 		Unified:      tok.Unified,
@@ -848,6 +971,7 @@ func writeJetskiOAuthFile(tok *parsedOAuth) error {
 	doc.Token.RefreshToken = tok.RefreshToken
 	doc.Token.Expiry = tok.Expiry.In(time.Local).Format(time.RFC3339Nano)
 	doc.Token.ExpiresIn = expiresIn
+	doc.Token.Scope = strings.TrimSpace(tok.Scope)
 	raw, err := json.Marshal(doc)
 	if err != nil {
 		return err
@@ -988,16 +1112,34 @@ func syncAntigravityAppStorageOnboarding(email string, isGCPToS *bool) {
 	}
 }
 
+var (
+	reauthConfirmWindow      = 8 * time.Second
+	waitLiveUserPollInterval = 400 * time.Millisecond
+)
+
 func waitLiveUserEmail(d time.Duration) (string, error) {
 	deadline := time.Now().Add(d)
 	var lastErr error
+	var signedOutSince time.Time
 	for time.Now().Before(deadline) {
 		email, err := liveUserEmail()
 		if err == nil && strings.TrimSpace(email) != "" {
 			return email, nil
 		}
+		if errors.Is(err, ErrNoSignedInUser) {
+			if signedOutSince.IsZero() {
+				signedOutSince = time.Now()
+			} else if time.Since(signedOutSince) >= reauthConfirmWindow {
+				return "", ErrSwitchReauthRequired
+			}
+		} else {
+			signedOutSince = time.Time{}
+		}
 		lastErr = err
-		time.Sleep(400 * time.Millisecond)
+		time.Sleep(waitLiveUserPollInterval)
+	}
+	if errors.Is(lastErr, ErrNoSignedInUser) {
+		return "", ErrSwitchReauthRequired
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("timed out waiting for GetUserStatus")
@@ -1066,7 +1208,11 @@ func queryLiveUserEmail(port int, csrf string) (string, error) {
 		if err := json.Unmarshal(body, &data); err != nil {
 			return "", err
 		}
-		return strings.TrimSpace(data.UserStatus.Email), nil
+		email := strings.TrimSpace(data.UserStatus.Email)
+		if email == "" {
+			return "", ErrNoSignedInUser
+		}
+		return email, nil
 	}
 	return "", lastErr
 }
@@ -1079,18 +1225,35 @@ func liveUserEmail() (string, error) {
 
 	tried := make(map[int]bool, 8)
 	var lastErr error
+	sawSignedOut := false
+	signedOutPort := 0
+	signedOutCSRF := ""
 
-	// 1. Try recently verified HTTPS endpoint cache first; immediately invalidate on any failure
-	// so a restarted or non-HTTPS port never stalls waitLiveUserEmail() for 5 seconds.
+	recordSignedOut := func(port int, csrf string) {
+		sawSignedOut = true
+		if signedOutPort == 0 {
+			signedOutPort = port
+			signedOutCSRF = csrf
+		}
+	}
+
+	// 1. Try recently verified HTTPS endpoint cache first; immediately invalidate on transport/HTTP
+	// errors so a restarted or non-HTTPS port never stalls waitLiveUserEmail() for 5 seconds.
+	// If the cached port is alive and reports ErrNoSignedInUser, still probe daemon candidates in
+	// case a newly launched LS already took over, without triggering expensive process scans.
 	if cPort > 0 && now.Before(cUntil) {
 		tried[cPort] = true
 		email, err := queryLiveUserEmailFn(cPort, cCSRF)
-		if err == nil {
+		if err == nil && strings.TrimSpace(email) != "" {
 			return email, nil
 		}
-		lastErr = err
-		invalidateLanguageServerCache()
-		failAt = time.Time{}
+		if errors.Is(err, ErrNoSignedInUser) {
+			recordSignedOut(cPort, cCSRF)
+		} else {
+			lastErr = err
+			invalidateLanguageServerCache()
+			failAt = time.Time{}
+		}
 	}
 
 	// 2. Probe live daemon discovery candidates ({hub,ls}_*.json; dead PIDs already filtered).
@@ -1101,11 +1264,22 @@ func liveUserEmail() (string, error) {
 		}
 		tried[port] = true
 		email, err := queryLiveUserEmailFn(port, cand.CSRFToken)
-		if err == nil {
+		if err == nil && strings.TrimSpace(email) != "" {
 			cacheFoundLS(port, cand.CSRFToken)
 			return email, nil
 		}
-		lastErr = err
+		if errors.Is(err, ErrNoSignedInUser) {
+			recordSignedOut(port, cand.CSRFToken)
+		} else {
+			lastErr = err
+		}
+	}
+
+	if sawSignedOut {
+		if signedOutPort > 0 {
+			cacheFoundLS(signedOutPort, signedOutCSRF)
+		}
+		return "", ErrNoSignedInUser
 	}
 
 	// Strict --profile / MGY_STRICT_DATA_DIR isolation must never fall back to unscoped OS process scanning.
@@ -1139,11 +1313,22 @@ func liveUserEmail() (string, error) {
 		}
 		tried[cand.Port] = true
 		email, qErr := queryLiveUserEmailFn(cand.Port, cand.CSRF)
-		if qErr == nil {
+		if qErr == nil && strings.TrimSpace(email) != "" {
 			cacheFoundLS(cand.Port, cand.CSRF)
 			return email, nil
 		}
-		lastErr = qErr
+		if errors.Is(qErr, ErrNoSignedInUser) {
+			recordSignedOut(cand.Port, cand.CSRF)
+		} else {
+			lastErr = qErr
+		}
+	}
+
+	if sawSignedOut {
+		if signedOutPort > 0 {
+			cacheFoundLS(signedOutPort, signedOutCSRF)
+		}
+		return "", ErrNoSignedInUser
 	}
 
 	recordLSFailScan()

@@ -11,6 +11,11 @@ on:
         type: boolean
         required: false
         default: false
+      draft:
+        description: 'Keep the release private until its APK and checksums have been verified'
+        type: boolean
+        required: false
+        default: false
       build_ios_ipa:
         description: 'Build unsigned iOS IPA (for local sideload testing only)'
         type: choice
@@ -20,6 +25,11 @@ on:
           - auto
           - 'true'
           - 'false'
+      relay_image_only:
+        description: 'Only build and push the mgy-relay GHCR Docker image (skip app binaries & GitHub Release)'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -41,6 +51,7 @@ jobs:
       release_name: ${{ steps.meta.outputs.release_name }}
       make_latest: ${{ steps.meta.outputs.make_latest }}
       build_ios_ipa: ${{ steps.meta.outputs.build_ios_ipa }}
+      relay_image_only: ${{ steps.meta.outputs.relay_image_only }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -53,6 +64,7 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_BUILD_IOS_IPA: ${{ inputs.build_ios_ipa }}
+          INPUT_RELAY_IMAGE_ONLY: ${{ inputs.relay_image_only }}
         run: |
           set -euo pipefail
           if [ "$REF_TYPE" = "tag" ] && [ -n "$REF_NAME" ]; then
@@ -91,6 +103,12 @@ jobs:
             *)     BUILD_IOS_IPA="$IS_PRERELEASE" ;;
           esac
 
+          RELAY_IMAGE_ONLY="false"
+          if [ "${INPUT_RELAY_IMAGE_ONLY:-false}" = "true" ]; then
+            RELAY_IMAGE_ONLY="true"
+            BUILD_IOS_IPA="false"
+          fi
+
           {
             echo "version_tag=${VERSION_TAG}"
             echo "version_num=${VERSION_NUM}"
@@ -99,9 +117,10 @@ jobs:
             echo "release_name=${RELEASE_NAME}"
             echo "make_latest=${MAKE_LATEST}"
             echo "build_ios_ipa=${BUILD_IOS_IPA}"
+            echo "relay_image_only=${RELAY_IMAGE_ONLY}"
           } >> "$GITHUB_OUTPUT"
 
-          echo "✅ Resolved release track: version_tag=${VERSION_TAG}, release_tag=${RELEASE_TAG}, is_prerelease=${IS_PRERELEASE}, make_latest=${MAKE_LATEST}, build_ios_ipa=${BUILD_IOS_IPA}"
+          echo "✅ Resolved release track: version_tag=${VERSION_TAG}, release_tag=${RELEASE_TAG}, is_prerelease=${IS_PRERELEASE}, make_latest=${MAKE_LATEST}, build_ios_ipa=${BUILD_IOS_IPA}, relay_image_only=${RELAY_IMAGE_ONLY}"
 
       - name: Verify Source Version Sync
         env:
@@ -147,6 +166,7 @@ jobs:
   build-android:
     name: Build Android APK
     needs: [resolve-meta]
+    if: needs.resolve-meta.outputs.relay_image_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -202,7 +222,7 @@ jobs:
             gradle wrapper
           fi
           chmod +x gradlew
-          ./gradlew assembleDirectRelease --no-daemon
+          ./gradlew :app:testDirectDebugUnitTest --tests 'com.antigravity.mobile.data.service.AppUpdateParserTest' --tests 'com.antigravity.mobile.data.service.AppUpdateInstallerSecurityTest' :app:assembleDirectRelease --no-daemon --max-workers=2
 
       - name: Cleanup Temporary Keystore and Firebase Config
         if: always()
@@ -256,7 +276,7 @@ jobs:
   build-ios:
     name: Build iOS Unsigned IPA (Beta Channel)
     needs: [resolve-meta]
-    if: needs.resolve-meta.outputs.build_ios_ipa == 'true'
+    if: needs.resolve-meta.outputs.relay_image_only != 'true' && needs.resolve-meta.outputs.build_ios_ipa == 'true'
     runs-on: macos-latest
     steps:
       - name: Checkout Repository
@@ -345,6 +365,7 @@ jobs:
   build-macos:
     name: Build macOS Universal Binary
     needs: [resolve-meta]
+    if: needs.resolve-meta.outputs.relay_image_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -398,7 +419,8 @@ jobs:
   build-windows:
     name: Build Windows Binaries
     needs: [resolve-meta]
-    runs-on: ubuntu-latest
+    if: needs.resolve-meta.outputs.relay_image_only != 'true'
+    runs-on: windows-latest
     steps:
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -408,24 +430,18 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Install zip
-        run: sudo apt-get update && sudo apt-get install -y zip
-
-      - name: Build Windows Binaries
+      - name: Package Windows MCG
+        shell: pwsh
         env:
           VERSION_NUM: ${{ needs.resolve-meta.outputs.version_num }}
         run: |
-          mkdir -p dist/amd64 dist/out
-
-          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -X 'main.Version=${VERSION_NUM}'" -o dist/amd64/mgy.exe ./cmd/gateway
-
-          (cd dist/amd64 && zip -q -9 ../out/multigravity-windows-amd64.zip mgy.exe)
+          ./scripts/package-mcg-windows.ps1 -Version $env:VERSION_NUM
 
       - name: Upload Windows Artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: windows-binaries
-          path: dist/out/multigravity-windows-*.zip
+          path: dist/Multiagent-Windows-x64.zip
 
   # ============================================================================
   # 3.5. 构建 Linux 二进制 (amd64 & arm64)
@@ -433,6 +449,7 @@ jobs:
   build-linux:
     name: Build Linux Binaries
     needs: [resolve-meta]
+    if: needs.resolve-meta.outputs.relay_image_only != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Repository
@@ -474,6 +491,7 @@ jobs:
       ${{
         !failure() && !cancelled() &&
         needs.resolve-meta.result == 'success' &&
+        needs.resolve-meta.outputs.relay_image_only != 'true' &&
         needs.build-android.result == 'success' &&
         needs.build-macos.result == 'success' &&
         needs.build-windows.result == 'success' &&
@@ -617,13 +635,13 @@ jobs:
           tag_name: ${{ needs.resolve-meta.outputs.release_tag }}
           name: ${{ needs.resolve-meta.outputs.release_name }}
           body_path: ${{ steps.notes.outputs.body_path }}
-          draft: false
+          draft: ${{ inputs.draft || false }}
           prerelease: ${{ needs.resolve-meta.outputs.is_prerelease }}
           generate_release_notes: ${{ steps.notes.outputs.generate_release_notes }}
-          make_latest: ${{ needs.resolve-meta.outputs.make_latest }}
+          make_latest: ${{ inputs.draft && 'false' || needs.resolve-meta.outputs.make_latest }}
 
       - name: Mark Rolling Beta Release Superseded by New Stable
-        if: needs.resolve-meta.outputs.is_prerelease != 'true'
+        if: needs.resolve-meta.outputs.is_prerelease != 'true' && !inputs.draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION_TAG: ${{ needs.resolve-meta.outputs.version_tag }}

@@ -34,7 +34,7 @@ import kotlin.coroutines.resumeWithException
 /**
  * Hardware-accelerated MP4 (H.264 + AAC) video compressor powered by AndroidX Media3 Transformer.
  * Computes a target video bitrate from the video's duration and the active channel's size cap
- * (64 MB on relay, 200 MB on direct connection), scaling resolution down when needed.
+ * (128 MB on relay, 200 MB on direct connection), scaling resolution down when needed.
  */
 object VideoCompressor {
 

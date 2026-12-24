@@ -2195,6 +2195,12 @@ func mapOpenCodeMessages(item map[string]any) []CascadeMessageItem {
 		}
 		content, _ := item["content"].([]any)
 		isError, errorText := openCodeMessageError(item)
+		// OpenCode may retain an error/finish marker on an assistant message even
+		// when the message contains usable visible text (for example, a tool
+		// failure followed by the assistant's explanation). A visible answer must
+		// stay an assistant message; otherwise mobile renders the whole answer as
+		// the red execution-error card.
+		hasVisibleText := false
 		var mapped []CascadeMessageItem
 		var textParts, thinkingParts []string
 		var toolDetails []ToolDetailItem
@@ -2208,7 +2214,7 @@ func mapOpenCodeMessages(item map[string]any) []CascadeMessageItem {
 		}
 		flushText := func() {
 			text := strings.Join(textParts, "\n")
-			if text == "" && isError {
+			if text == "" && isError && !hasVisibleText {
 				text = errorText
 			}
 			if text == "" {
@@ -2217,7 +2223,7 @@ func mapOpenCodeMessages(item map[string]any) []CascadeMessageItem {
 			mapped = append(mapped, CascadeMessageItem{
 				ID: messagePartID(), Type: "agent", Role: "assistant", Text: text, Content: text,
 				Timestamp: timestamp, Model: modelID,
-				Status: openCodeErrorStatus(isError),
+				Status: openCodeErrorStatus(isError && !hasVisibleText),
 			})
 			textParts = nil
 		}
@@ -2239,6 +2245,7 @@ func mapOpenCodeMessages(item map[string]any) []CascadeMessageItem {
 			switch part["type"] {
 			case "text":
 				if text, _ := part["text"].(string); text != "" {
+					hasVisibleText = true
 					textParts = append(textParts, text)
 				}
 			case "reasoning":
@@ -2270,6 +2277,13 @@ func mapOpenCodeMessages(item map[string]any) []CascadeMessageItem {
 					status = "error"
 				}
 				kind := openCodeToolKind(name, command)
+				// OpenCode's edit tool commonly returns a structured "Success"
+				// acknowledgement. It is an operation acknowledgement, not terminal
+				// output; keeping it makes the mobile edit row look like a terminal
+				// card and exposes raw JSON in the expanded view.
+				if kind == "edit" {
+					output = ""
+				}
 				detailTitle := strings.TrimSpace(title)
 				if detailTitle == "" && strings.TrimSpace(command) == "" {
 					detailTitle = name
@@ -2392,18 +2406,61 @@ func openCodeToolText(value any) string {
 		text = typed
 	case nil:
 		return ""
-	default:
-		encoded, err := json.Marshal(typed)
-		if err != nil {
-			return ""
+	case []any:
+		parts := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if part := openCodeToolTextStructured(item); strings.TrimSpace(part) != "" {
+				parts = append(parts, strings.TrimSpace(part))
+			}
 		}
-		text = string(encoded)
+		if len(parts) > 0 {
+			text = strings.Join(parts, "\n")
+		} else {
+			encoded, err := json.Marshal(typed)
+			if err != nil {
+				return ""
+			}
+			text = string(encoded)
+		}
+	default:
+		if structured := openCodeToolTextStructured(typed); structured != "" {
+			text = structured
+		} else {
+			encoded, err := json.Marshal(typed)
+			if err != nil {
+				return ""
+			}
+			text = string(encoded)
+		}
 	}
 	const maxOutput = 6000
 	if len(text) > maxOutput {
 		text = text[:maxOutput] + "…"
 	}
 	return text
+}
+
+func openCodeToolTextStructured(value any) string {
+	obj, ok := value.(map[string]any)
+	if !ok {
+		if raw, ok := value.(string); ok {
+			return raw
+		}
+		return ""
+	}
+	for _, key := range []string{"text", "message", "stdout", "stderr"} {
+		if text, ok := obj[key].(string); ok && strings.TrimSpace(text) != "" {
+			return text
+		}
+	}
+	for _, key := range []string{"content", "output", "result"} {
+		if nested, exists := obj[key]; exists {
+			if text := openCodeToolText(nested); strings.TrimSpace(text) != "" {
+				return text
+			}
+		}
+	}
+	return ""
 }
 
 func (p *Proxy) handleOpenCodeGetAllTrajectories(w http.ResponseWriter, r *http.Request, client *opencode.Client) {

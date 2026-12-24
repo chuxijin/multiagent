@@ -557,6 +557,7 @@ func TestMapOpenCodeEditToolToMobileActivity(t *testing.T) {
 			"state": map[string]any{
 				"status":   "completed",
 				"input":    map[string]any{"filePath": `C:\work\src\GatewaySwitcher.kt`},
+				"output":   []any{map[string]any{"text": "Success. Updated the file.", "type": "text"}},
 				"metadata": map[string]any{"additions": float64(20), "removals": float64(0)},
 			},
 		}},
@@ -566,7 +567,7 @@ func TestMapOpenCodeEditToolToMobileActivity(t *testing.T) {
 	}
 	detail := messages[0].ToolDetails[0]
 	if detail.Kind != "edit" || detail.FileName != "GatewaySwitcher.kt" || detail.Status != "done" ||
-		detail.Additions != 20 || detail.Deletions != 0 || !detail.HasDiffStats {
+		detail.Additions != 20 || detail.Deletions != 0 || !detail.HasDiffStats || detail.Output != "" {
 		t.Fatalf("OpenCode edit activity detail=%#v", detail)
 	}
 
@@ -584,6 +585,29 @@ func TestMapOpenCodeEditToolToMobileActivity(t *testing.T) {
 	})
 	if len(patchMessages) != 1 || len(patchMessages[0].ToolDetails) != 1 || patchMessages[0].ToolDetails[0].Kind != "edit" || patchMessages[0].ToolDetails[0].FileName != "EngineRoute.kt" {
 		t.Fatalf("OpenCode patch activity was not mapped to an edited file: %#v", patchMessages)
+	}
+}
+
+func TestMapOpenCodeAssistantTextWithErrorMarkerStaysVisible(t *testing.T) {
+	messages := mapOpenCodeMessages(map[string]any{
+		"id":    "msg_explained_error",
+		"type":  "assistant",
+		"error": map[string]any{"name": "ToolError", "message": "tool failed"},
+		"content": []any{
+			map[string]any{"type": "text", "text": "我会继续说明处理结果。"},
+		},
+	})
+	if len(messages) != 1 || messages[0].Status == "error" || messages[0].Text != "我会继续说明处理结果。" {
+		t.Fatalf("visible OpenCode assistant text was mapped as an error: %#v", messages)
+	}
+}
+
+func TestOpenCodeToolTextExtractsStructuredTextBlocks(t *testing.T) {
+	got := openCodeToolText([]any{
+		map[string]any{"text": "Success. Updated the file.", "type": "text"},
+	})
+	if got != "Success. Updated the file." {
+		t.Fatalf("structured OpenCode tool output=%q", got)
 	}
 }
 

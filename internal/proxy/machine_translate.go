@@ -3,6 +3,9 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"antigravity-mobile/internal/i18n"
 )
 
 type machineOrigin struct {
@@ -192,8 +197,8 @@ func (req machineRequest) send(ctx context.Context, endpoint string, payload any
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if req.mode == engineOpenAIMT {
-			return fmt.Errorf("%s", redactCustomAIAssistError(err, req.key))
+		if detail := redactCustomAIAssistError(err, req.key); detail != "" {
+			return fmt.Errorf("%s", detail)
 		}
 		return errors.New("translation request failed")
 	}
@@ -212,6 +217,7 @@ func (req machineRequest) send(ctx context.Context, endpoint string, payload any
 				temperatureRejected: isOpenAITemperatureRejectionResponse(errRaw) || isOpenAITemperatureUnsupportedError(snippet),
 			}
 		}
+		_, _ = io.CopyN(io.Discard, resp.Body, 4096)
 		return machineStatus(resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -233,7 +239,7 @@ func (req machineRequest) checkLibre(ctx context.Context) error {
 			supported := state.languages[req.target]
 			state.languagesMu.Unlock()
 			if !supported {
-				return fmt.Errorf("LibreTranslate instance does not support %s", req.target)
+				return mtUnsupportedLangError{provider: "LibreTranslate", lang: req.target}
 			}
 			return nil
 		}
@@ -301,7 +307,7 @@ func (req machineRequest) checkLibre(ctx context.Context) error {
 		supported := parsed[req.target]
 		state.languagesMu.Unlock()
 		if !supported {
-			return fmt.Errorf("LibreTranslate instance does not support %s", req.target)
+			return mtUnsupportedLangError{provider: "LibreTranslate", lang: req.target}
 		}
 		return nil
 	}
@@ -338,17 +344,17 @@ func (req machineRequest) batch(ctx context.Context, texts []string) ([]string, 
 		for idx, row := range rows {
 			row = bytes.TrimSpace(row)
 			if len(row) == 0 {
-				return nil, errors.New("invalid translation response")
+				return nil, errInvalidTranslationResp
 			}
 			if row[0] == '[' {
 				var pair []json.RawMessage
 				if json.Unmarshal(row, &pair) != nil || len(pair) == 0 {
-					return nil, errors.New("invalid translation response")
+					return nil, errInvalidTranslationResp
 				}
 				row = bytes.TrimSpace(pair[0])
 			}
 			if len(row) == 0 || row[0] != '"' || json.Unmarshal(row, &out[idx]) != nil {
-				return nil, errors.New("invalid translation response")
+				return nil, errInvalidTranslationResp
 			}
 		}
 	case engineDeepL:
@@ -381,13 +387,86 @@ func (req machineRequest) batch(ctx context.Context, texts []string) ([]string, 
 		return response.TranslatedText, nil
 	case engineDeepLX:
 		return req.deepLX(ctx, texts)
+	case engineYoudao:
+		return req.youdao(ctx, texts)
 	case engineOpenAIMT:
 		return req.openAIMTBatch(ctx, texts)
 	}
 	return out, nil
 }
 
-var errMachineCount = errors.New("translation response count mismatch")
+var (
+	errMachineCount           = errors.New("translation response count mismatch")
+	errInvalidTranslationResp = errors.New("invalid translation response")
+	errYoudaoCredsRequired    = errors.New("Youdao Translate requires AppKey and AppSecret")
+)
+
+type mtUnsupportedLangError struct {
+	provider string
+	lang     string
+}
+
+func (e mtUnsupportedLangError) Error() string {
+	return fmt.Sprintf("%s does not support %s", e.provider, e.lang)
+}
+
+type youdaoCodeError struct {
+	code string
+}
+
+func (e youdaoCodeError) Error() string {
+	switch e.code {
+	case "101":
+		return "Youdao API error 101: missing required parameters"
+	case "102":
+		return "Youdao API error 102: unsupported language"
+	case "103":
+		return "Youdao API error 103: input text too long"
+	case "108":
+		return "Youdao API HTTP 401: invalid AppKey (error 108)"
+	case "110":
+		return "Youdao API HTTP 403: text translation service not bound to this application (error 110)"
+	case "202":
+		return "Youdao API HTTP 401: signature verification failed — check AppKey and AppSecret (error 202)"
+	case "206":
+		return "Youdao API error 206: invalid timestamp — check system clock"
+	case "207":
+		return "Youdao API error 207: replay request rejected"
+	case "401":
+		return "Youdao API HTTP 403: insufficient account balance (error 401)"
+	case "411", "412":
+		return fmt.Sprintf("Youdao API HTTP 429: rate limit exceeded (error %s)", e.code)
+	default:
+		return fmt.Sprintf("Youdao API error %s", e.code)
+	}
+}
+
+func (e youdaoCodeError) Localize(uiLang string) string {
+	switch e.code {
+	case "101":
+		return i18n.CatFor(uiLang, "api.mt.youdao_101")
+	case "102":
+		return i18n.CatFor(uiLang, "api.mt.youdao_102")
+	case "103":
+		return i18n.CatFor(uiLang, "api.mt.youdao_103")
+	case "108":
+		return i18n.CatFor(uiLang, "api.mt.youdao_108")
+	case "110":
+		return i18n.CatFor(uiLang, "api.mt.youdao_110")
+	case "202":
+		return i18n.CatFor(uiLang, "api.mt.youdao_202")
+	case "206":
+		return i18n.CatFor(uiLang, "api.mt.youdao_206")
+	case "207":
+		return i18n.CatFor(uiLang, "api.mt.youdao_207")
+	case "401":
+		return i18n.CatFor(uiLang, "api.mt.youdao_401")
+	case "411", "412":
+		return i18n.CatKVFor(uiLang, "api.mt.youdao_411", "code", e.code)
+	default:
+		return i18n.CatKVFor(uiLang, "api.mt.youdao_generic", "code", e.code)
+	}
+}
 
 func (req machineRequest) deepLX(ctx context.Context, texts []string) ([]string, error) {
 	rows, err := req.deepLXBatch(ctx, texts)
@@ -469,6 +548,137 @@ func (req machineRequest) deepLXBatch(ctx context.Context, texts []string) ([]st
 	}
 	group.Wait()
 	return out, firstErr
+}
+
+func youdaoTruncate(q string) string {
+	runes := []rune(q)
+	if len(runes) <= 20 {
+		return q
+	}
+	return string(runes[:10]) + strconv.Itoa(len(runes)) + string(runes[len(runes)-10:])
+}
+
+func youdaoSignV3(appKey, input, salt, curtime, appSecret string) string {
+	sum := sha256.Sum256([]byte(appKey + input + salt + curtime + appSecret))
+	return hex.EncodeToString(sum[:])
+}
+
+func youdaoRandomSalt() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err == nil {
+		return hex.EncodeToString(buf[:])
+	}
+	return strconv.FormatInt(time.Now().UnixNano(), 16)
+}
+
+func youdaoAPIError(code string) error {
+	return youdaoCodeError{code: strings.TrimSpace(code)}
+}
+
+func (req machineRequest) youdao(ctx context.Context, texts []string) ([]string, error) {
+	appKey, appSecret, ok := parseYoudaoCredentials(req.key)
+	if !ok {
+		return nil, errYoudaoCredsRequired
+	}
+	base := strings.TrimRight(strings.TrimSpace(req.base), "/")
+	if strings.HasSuffix(strings.ToLower(base), "/v2/api") {
+		return req.youdaoBatchV2(ctx, base, appKey, appSecret, texts)
+	}
+	endpoint := strings.TrimSuffix(base, "/api") + "/api"
+	out := make([]string, len(texts))
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var group sync.WaitGroup
+	var next atomic.Int32
+	var firstErr error
+	var once sync.Once
+	for range min(2, len(texts)) {
+		group.Go(func() {
+			for ctx.Err() == nil {
+				idx := int(next.Add(1)) - 1
+				if idx >= len(texts) {
+					return
+				}
+				q := texts[idx]
+				salt := youdaoRandomSalt()
+				curtime := strconv.FormatInt(time.Now().Unix(), 10)
+				form := url.Values{}
+				form.Set("q", q)
+				form.Set("from", "auto")
+				form.Set("to", req.target)
+				form.Set("appKey", appKey)
+				form.Set("salt", salt)
+				form.Set("signType", "v3")
+				form.Set("curtime", curtime)
+				form.Set("sign", youdaoSignV3(appKey, youdaoTruncate(q), salt, curtime, appSecret))
+
+				var resp struct {
+					ErrorCode   string   `json:"errorCode"`
+					Translation []string `json:"translation"`
+				}
+				err := req.send(ctx, endpoint, form, &resp)
+				if err != nil {
+					once.Do(func() { firstErr = err; cancel() })
+					return
+				}
+				if resp.ErrorCode != "0" {
+					if resp.ErrorCode == "411" || resp.ErrorCode == "412" {
+						req.origin.coolDown(time.Now().Add(30 * time.Second))
+					}
+					apiErr := youdaoAPIError(resp.ErrorCode)
+					once.Do(func() { firstErr = apiErr; cancel() })
+					return
+				}
+				if len(resp.Translation) == 0 {
+					continue
+				}
+				out[idx] = strings.TrimSpace(strings.Join(resp.Translation, " "))
+			}
+		})
+	}
+	group.Wait()
+	return out, firstErr
+}
+
+func (req machineRequest) youdaoBatchV2(ctx context.Context, endpoint, appKey, appSecret string, texts []string) ([]string, error) {
+	salt := youdaoRandomSalt()
+	curtime := strconv.FormatInt(time.Now().Unix(), 10)
+	joined := strings.Join(texts, "")
+	form := url.Values{}
+	for _, q := range texts {
+		form.Add("q", q)
+	}
+	form.Set("from", "auto")
+	form.Set("to", req.target)
+	form.Set("appKey", appKey)
+	form.Set("salt", salt)
+	form.Set("signType", "v3")
+	form.Set("curtime", curtime)
+	form.Set("sign", youdaoSignV3(appKey, youdaoTruncate(joined), salt, curtime, appSecret))
+
+	var resp struct {
+		ErrorCode        string `json:"errorCode"`
+		TranslateResults []struct {
+			Translation string `json:"translation"`
+		} `json:"translateResults"`
+	}
+	if err := req.send(ctx, endpoint, form, &resp); err != nil {
+		return nil, err
+	}
+	if resp.ErrorCode != "0" {
+		if resp.ErrorCode == "411" || resp.ErrorCode == "412" {
+			req.origin.coolDown(time.Now().Add(30 * time.Second))
+		}
+		return nil, youdaoAPIError(resp.ErrorCode)
+	}
+	if len(resp.TranslateResults) != len(texts) {
+		return nil, errMachineCount
+	}
+	out := make([]string, len(texts))
+	for i, row := range resp.TranslateResults {
+		out[i] = strings.TrimSpace(row.Translation)
+	}
+	return out, nil
 }
 
 func buildOpenAIMTUserContent(text, targetLang, targetLangName, protocol string) string {
@@ -570,6 +780,11 @@ func (p *Proxy) translateMachine(ctx context.Context, snap translationSnapshot, 
 	if snap.mode == engineDeepL && snap.key == "" {
 		return out, errors.New("DeepL requires an API key")
 	}
+	if snap.mode == engineYoudao {
+		if _, _, ok := parseYoudaoCredentials(snap.key); !ok {
+			return out, errors.New("Youdao Translate requires AppKey and AppSecret")
+		}
+	}
 	if snap.mode == engineOpenAIMT && snap.base == "" {
 		return out, errors.New("OpenAI-Compatible MT requires a Base URL")
 	}
@@ -581,8 +796,10 @@ func (p *Proxy) translateMachine(ctx context.Context, snap translationSnapshot, 
 	}
 	key := normalizeAIAssistOriginKey(snap.mode, snap.base)
 	limit := 3
-	if isFreeMachine(snap.mode) {
-		key = snap.mode
+	if isFreeMachine(snap.mode) || snap.mode == engineYoudao {
+		if isFreeMachine(snap.mode) {
+			key = snap.mode
+		}
 		limit = 2
 	}
 	state, _ := p.machineOrigins.LoadOrStore(key, &machineOrigin{sem: make(chan struct{}, limit)})
@@ -591,7 +808,7 @@ func (p *Proxy) translateMachine(ctx context.Context, snap translationSnapshot, 
 	maxUnits := 10000
 	if snap.mode == engineDeepLX {
 		maxUnits = 1500
-	} else if snap.mode == engineOpenAIMT {
+	} else if snap.mode == engineOpenAIMT || snap.mode == engineYoudao {
 		maxUnits = 4000
 	}
 	type machineLinePlan struct {

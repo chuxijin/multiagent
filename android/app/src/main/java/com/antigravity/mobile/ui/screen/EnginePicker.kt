@@ -203,7 +203,9 @@ internal fun EnginePicker(
                                                         ?: EngineRoute.desktopVersions(profile.id)
                                                     engineVersions = versions
                                                     val status = versions.engines[option.id]
-                                                    if (status?.connected != true && status?.launchSupported == true) {
+                                                    if ((option.id == "codex" || status?.connected != true) &&
+                                                        status?.launchSupported == true
+                                                    ) {
                                                         EngineRoute.launchDesktop(profile.id, option.id)
                                                         engineVersions = EngineRoute.desktopVersions(
                                                             profile.id,

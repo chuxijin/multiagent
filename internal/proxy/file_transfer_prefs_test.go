@@ -23,7 +23,7 @@ func TestFileTransferPrefsAndStreamingDownloadLimits(t *testing.T) {
 
 	p := &Proxy{}
 
-	// 1. Default limits: MaxPreviewMB=20, MaxDownloadMB=0 (unlimited on LAN), MaxUploadMB=200 (Relay hard-capped at 64 MiB)
+	// 1. Default limits: MaxPreviewMB=20, MaxDownloadMB=0 (unlimited on LAN), MaxUploadMB=200 (Relay hard-capped at 128 MiB)
 	getRec := httptest.NewRequest(http.MethodGet, "/gateway/file-limits", nil)
 	w1 := httptest.NewRecorder()
 	p.HandleFileLimits(w1, getRec)
@@ -146,20 +146,20 @@ func TestFileTransferPrefsAndStreamingDownloadLimits(t *testing.T) {
 		t.Fatalf("expected 10MB cap for text JSON preview even when MaxPreviewMB=50, got err=%v", err)
 	}
 
-	// 7. Verify dual-channel contract: LAN honors user limit (>64 MiB allowed when configured),
-	//    while Relay always enforces 64 MiB hard ceiling (even with Range headers) and honors tighter user caps (<64 MiB).
-	hugePath := filepath.Join(inboxDir, "huge70mb.mp4")
+	// 7. Verify dual-channel contract: LAN honors user limit (>128 MiB allowed when configured),
+	//    while Relay always enforces 128 MiB hard ceiling (even with Range headers) and honors tighter user caps (<128 MiB).
+	hugePath := filepath.Join(inboxDir, "huge150mb.mp4")
 	hf, err := os.Create(hugePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := hf.Truncate(70 << 20); err != nil {
+	if err := hf.Truncate(150 << 20); err != nil {
 		_ = hf.Close()
 		t.Fatal(err)
 	}
 	_ = hf.Close()
 
-	// 7a. LAN with MaxDownloadMB=200 allows a 70 MiB Range request (not capped by relay 64 MiB)
+	// 7a. LAN with MaxDownloadMB=200 allows a 150 MiB Range request (not capped by relay 128 MiB)
 	_, _ = p.ApplyFileTransferPrefsPatch(FileTransferPrefsPatch{MaxPreviewMB: intPtr(20), MaxDownloadMB: intPtr(200)})
 	wLan := httptest.NewRecorder()
 	reqLan := httptest.NewRequest(http.MethodGet, "/api/v1/files/raw?uri="+hugePath+"&download=1", nil)
@@ -169,14 +169,14 @@ func TestFileTransferPrefsAndStreamingDownloadLimits(t *testing.T) {
 		t.Fatalf("LAN 70MiB Range with MaxDownloadMB=200: got %d (%s), want 206", wLan.Code, wLan.Body.String())
 	}
 
-	// 7b. Relay with MaxDownloadMB=200 rejects 70 MiB file even with small Range header
+	// 7b. Relay with MaxDownloadMB=200 rejects 150 MiB file even with small Range header
 	wRelay := httptest.NewRecorder()
 	reqRelay := httptest.NewRequest(http.MethodGet, "/api/v1/files/raw?uri="+hugePath+"&download=1&lang=en", nil)
 	reqRelay = reqRelay.WithContext(e2ee.WithRelayTransport(reqRelay.Context()))
 	reqRelay.Header.Set("Range", "bytes=0-15")
 	p.HandleFileRaw(wRelay, reqRelay)
 	if wRelay.Code != http.StatusRequestEntityTooLarge || wRelay.Header().Get("X-Mgy-Error") != "relay_response_too_large" {
-		t.Fatalf("Relay 70MiB Range: got %d / %q (%s), want 413 relay_response_too_large",
+		t.Fatalf("Relay 150MiB Range: got %d / %q (%s), want 413 relay_response_too_large",
 			wRelay.Code, wRelay.Header().Get("X-Mgy-Error"), wRelay.Body.String())
 	}
 

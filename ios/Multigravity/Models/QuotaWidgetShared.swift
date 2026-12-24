@@ -15,7 +15,7 @@ nonisolated public enum QuotaWidgetConstants {
            !configured.contains("$(") {
             return configured
         }
-        return "group.com.ghsaimo.antigravity"
+        return "group.com.chuxijin.multiagent"
     }()
     public static let bundleIDBase: String = resolveBundleIDBase(
         bundleIdentifier: Bundle.main.bundleIdentifier,
@@ -26,8 +26,8 @@ nonisolated public enum QuotaWidgetConstants {
     public static let sharedKeychainAccount = "endpoint_secrets_v1"
     public static let widgetKind = "QuotaStatusWidget"
     public static let agentWidgetKind = "AgentStatusWidget"
-    public static let deepLinkURL = URL(string: "antigravity://quota")!
-    public static let conversationsDeepLinkURL = URL(string: "antigravity://conversations")!
+    public static let deepLinkURL = URL(string: "multiagent://quota")!
+    public static let conversationsDeepLinkURL = URL(string: "multiagent://conversations")!
     public static let snapshotFileName = "quota_widget_snapshot.json"
     public static let conversationsSnapshotFileName = "agent_conversations_widget_snapshot.json"
     public static let configFileName = "quota_widget_config.json"
@@ -65,12 +65,12 @@ nonisolated public enum QuotaWidgetConstants {
                 return stripped
             }
         }
-        return "com.ghsaimo.antigravity"
+        return "com.chuxijin.multiagent"
     }
 
     public static func cascadeDeepLinkURL(id: String) -> URL {
         let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
-        return URL(string: "antigravity://cascade/\(encoded)") ?? conversationsDeepLinkURL
+        return URL(string: "multiagent://cascade/\(encoded)") ?? conversationsDeepLinkURL
     }
 }
 

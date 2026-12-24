@@ -1,25 +1,50 @@
 package com.antigravity.mobile.data.model
 
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.descriptors.PrimitiveKind
+import kotlinx.serialization.descriptors.PrimitiveSerialDescriptor
 import kotlinx.serialization.descriptors.SerialDescriptor
 import kotlinx.serialization.descriptors.buildClassSerialDescriptor
+import kotlinx.serialization.descriptors.nullable
 import kotlinx.serialization.encoding.Decoder
 import kotlinx.serialization.encoding.Encoder
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonDecoder
 import kotlinx.serialization.json.JsonEncoder
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.net.URI
 
 // region 1. BrowserViewerService (Remote Live Frame & Touch Takeover)
+
+@Serializable
+data class DevPreviewPortInfo(
+    val port: Int = 0,
+    val url: String = "",
+    val previewPath: String = "",
+    val title: String = "",
+    val framework: String = "Dev Server",
+    val hmrLikely: Boolean = false
+) {
+    val displayHost: String get() = "localhost:$port"
+}
+
+@Serializable
+data class DevPreviewPortsResponse(
+    val ok: Boolean = false,
+    val ports: List<DevPreviewPortInfo> = emptyList(),
+    val allowedSummary: String? = null
+)
 
 @Serializable
 data class BrowserViewerTab(
@@ -39,10 +64,42 @@ data class BrowserViewerTab(
             ?: tabId
 }
 
+/**
+ * Proto3 JSON encodes 64-bit integers (`int64`) as JSON strings, while mock/legacy
+ * gateways may emit JSON numbers. Accept both seamlessly without crashing decoding.
+ */
+@OptIn(ExperimentalSerializationApi::class)
+object FlexibleLongSerializer : KSerializer<Long?> {
+    override val descriptor: SerialDescriptor =
+        PrimitiveSerialDescriptor("FlexibleLong", PrimitiveKind.STRING).nullable
+
+    override fun deserialize(decoder: Decoder): Long? {
+        val jsonDecoder = decoder as? JsonDecoder
+            ?: return if (decoder.decodeNotNullMark()) {
+                runCatching { decoder.decodeLong() }.getOrNull()
+            } else {
+                decoder.decodeNull()
+            }
+        val elem = jsonDecoder.decodeJsonElement() as? JsonPrimitive ?: return null
+        if (elem is JsonNull) return null
+        elem.longOrNull?.let { return it }
+        return elem.contentOrNull?.trim()?.toLongOrNull()
+    }
+
+    override fun serialize(encoder: Encoder, value: Long?) {
+        if (value != null) {
+            encoder.encodeLong(value)
+        } else {
+            encoder.encodeNull()
+        }
+    }
+}
+
 @Serializable
 data class BrowserTabsResponse(
     val ok: Boolean = false,
     val hasBrowserHost: Boolean = false,
+    val needsConversation: Boolean = false,
     val tabs: List<BrowserViewerTab> = emptyList(),
     val error: String? = null
 )
@@ -52,6 +109,7 @@ data class BrowserOpenViewResponse(
     val ok: Boolean = false,
     val sessionId: String? = null,
     val streamId: String? = null,
+    @Serializable(with = FlexibleLongSerializer::class)
     val expiresUnixMs: Long? = null,
     val tab: BrowserViewerTab? = null,
     val error: String? = null
@@ -72,6 +130,7 @@ data class BrowserFrameResponse(
 data class BrowserTakeoverResponse(
     val ok: Boolean = false,
     val controlToken: String? = null,
+    @Serializable(with = FlexibleLongSerializer::class)
     val controlExpiresUnixMs: Long? = null,
     val tab: BrowserViewerTab? = null,
     val error: String? = null

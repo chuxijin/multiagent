@@ -108,6 +108,9 @@ internal suspend fun ApiClient.downloadFileConditionalImpl(
                         header("Authorization", "Bearer $token")
                     }
                 }
+                if (onProgress != null) {
+                    tag(E2eeDownloadProgressTag::class.java, E2eeDownloadProgressTag(onProgress))
+                }
             }
             .build()
 
@@ -623,7 +626,7 @@ internal suspend fun ApiClient.fetchAIAssistStatusImpl() : Result<AIAssistStatus
     val url = "$baseUrl/gateway/ai-assist/prefs"
     try {
         val req = buildAuthorizedRequest(url)
-            .header("X-MGY-AI-Assist-Capabilities", "translation-providers-v1,translation-providers-v2")
+            .header("X-MGY-AI-Assist-Capabilities", "translation-providers-v1,translation-providers-v2,translation-providers-v3")
             .header("Accept-Language", DeviceTitleTargetLanguage.current().bcp47Tag)
             .get()
             .build()
@@ -667,7 +670,7 @@ internal suspend fun ApiClient.patchAIAssistPrefsImpl(
     val url = "$baseUrl/gateway/ai-assist/prefs"
     try {
         val req = buildAuthorizedRequest(url)
-            .header("X-MGY-AI-Assist-Capabilities", "translation-providers-v1,translation-providers-v2")
+            .header("X-MGY-AI-Assist-Capabilities", "translation-providers-v1,translation-providers-v2,translation-providers-v3")
             .header("Accept-Language", DeviceTitleTargetLanguage.current().bcp47Tag)
             .post(patch.toString().toRequestBody(jsonMediaType))
             .build()
@@ -706,7 +709,7 @@ internal suspend fun ApiClient.fetchAIAssistRemoteModelsImpl(
             }
         }
         val req = buildAuthorizedRequest(url)
-            .header("X-MGY-AI-Assist-Capabilities", "translation-providers-v1,translation-providers-v2")
+            .header("X-MGY-AI-Assist-Capabilities", "translation-providers-v1,translation-providers-v2,translation-providers-v3")
             .header("Accept-Language", DeviceTitleTargetLanguage.current().bcp47Tag)
             .post(payload.toString().toRequestBody(jsonMediaType))
             .build()

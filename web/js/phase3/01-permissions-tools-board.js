@@ -712,17 +712,30 @@
           <div class="ios-sheet-card p3-sidecar-card">
             <div class="sheet-grabber"></div>
             <div class="sheet-header">
-              <div style="width:48px"></div>
+              <div class="p3-sidecar-header-left">
+                <button id="btn-dev-preview-pick" class="sheet-header-btn p3-el-pick-btn hidden" type="button" title="${escapeHtml(typeof t === "function" ? t("选择网页元素") : "选择网页元素")}" aria-label="${escapeHtml(typeof t === "function" ? t("选择网页元素") : "选择网页元素")}">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>
+                </button>
+              </div>
               <h2 class="sheet-title" id="sidecar-web-title">Sidecar 界面</h2>
               <button id="btn-sidecar-web-close" class="sheet-header-btn primary" type="button">关闭</button>
             </div>
-            <iframe id="sidecar-web-frame" class="p3-sidecar-frame" src="about:blank"></iframe>
+            <div class="p3-sidecar-frame-wrap">
+              <iframe id="sidecar-web-frame" class="p3-sidecar-frame" src="about:blank"></iframe>
+              <div id="p3-el-picker-bar" class="p3-el-picker-bar hidden"></div>
+            </div>
           </div>`;
         document.body.appendChild(sc);
         sc.addEventListener("click", (e) => {
           if (e.target === sc) this.closeSidecarSheet();
         });
         document.getElementById("btn-sidecar-web-close")?.addEventListener("click", () => this.closeSidecarSheet());
+        document.getElementById("btn-dev-preview-pick")?.addEventListener("click", () => this.toggleDevPreviewElementPicker());
+        document.getElementById("sidecar-web-frame")?.addEventListener("load", () => {
+          if (this._elPicker?.active && this._elPicker?.isDevPreview) {
+            this._attachDevPreviewPickerToFrame();
+          }
+        });
       }
       if (!document.getElementById("sheet-subagent-detail")) {
         const sd = document.createElement("div");
@@ -1618,6 +1631,7 @@
         }
 
         if (this.toolsTab === "tasks") {
+          const tr = (s) => (typeof t === "function" ? t(s) : s);
           const [bgRes, termRes] = await Promise.all([
             fetch("/gateway/tasks/background").catch(() => null),
             fetch("/gateway/terminals").catch(() => null),
@@ -1627,10 +1641,43 @@
           const bgTasks = Array.isArray(bgData.tasks) ? bgData.tasks : [];
           this.terminals = Array.isArray(termData.terminals) ? termData.terminals : [];
 
+          const extraPorts = typeof this.extractDevPortsFromTexts === "function"
+            ? this.extractDevPortsFromTexts(bgTasks.map((tk) => `${tk.commandLine || ""} ${tk.title || ""}`))
+            : [];
+          const devPortsQuery = extraPorts.length > 0
+            ? `/gateway/dev-preview/ports?extraPorts=${encodeURIComponent(extraPorts.join(","))}${forceRefresh ? "&refresh=1" : ""}`
+            : `/gateway/dev-preview/ports${forceRefresh ? "?refresh=1" : ""}`;
+          const devPortsRes = await fetch(devPortsQuery).catch(() => null);
+          const devPortsData = devPortsRes ? await devPortsRes.json().catch(() => ({})) : {};
+          const devPorts = Array.isArray(devPortsData.ports) ? devPortsData.ports : [];
+
           body.innerHTML = `
             <div class="p3-section-header">
-              <span>交互式终端 (${this.terminals.length})</span>
-              <button type="button" class="p3-mini-btn primary" id="btn-term-create">+ 新建终端</button>
+              <span>${escapeHtml(tr("本地预览"))}</span>
+              <button type="button" class="p3-mini-btn" id="btn-devprev-refresh">${escapeHtml(tr("刷新"))}</button>
+            </div>
+            <div class="p3-list">
+              ${devPorts.map((dp) => `<div class="p3-row">
+                <div class="p3-row-main">
+                  <div class="p3-row-title" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                    <span class="monospaced">localhost:${escapeHtml(String(dp.port))}</span>
+                    ${dp.hmrLikely ? `<span class="p3-badge ok">HMR</span>` : ""}
+                  </div>
+                  <div class="p3-row-sub">${escapeHtml(dp.framework || tr("开发服务器"))} · ${escapeHtml(dp.title || `localhost:${dp.port}`)}</div>
+                </div>
+                <div class="p3-row-actions">
+                  <button type="button" class="p3-mini-btn primary" data-devprev-port="${escapeHtml(String(dp.port))}" data-devprev-title="${escapeHtml(dp.title || "")}">${escapeHtml(tr("预览"))}</button>
+                </div>
+              </div>`).join("")}
+              <div class="p3-row" style="gap:8px;">
+                <input type="text" inputmode="numeric" id="p3-devprev-port-input" class="p3-input monospaced" placeholder="${escapeHtml(tr("输入本地端口，如 3000 / 5173"))}" style="flex:1;min-width:0;" />
+                <button type="button" id="btn-devprev-port-open" class="p3-mini-btn primary">${escapeHtml(tr("打开"))}</button>
+              </div>
+            </div>
+            <div class="p3-row-sub" style="margin:6px 2px 14px;opacity:0.8;">${escapeHtml(tr("仅代理电脑端白名单 localhost 开发端口（经既有 E2EE 隧道加密）。"))}</div>
+            <div class="p3-section-header">
+              <span>${escapeHtml(tr("交互式终端"))} (${this.terminals.length})</span>
+              <button type="button" class="p3-mini-btn primary" id="btn-term-create">+ ${escapeHtml(tr("新建终端"))}</button>
             </div>
             <div id="p3-terminals-list" class="p3-list">
               ${this.terminals.map((t) => {
@@ -1677,6 +1724,37 @@
                 </div>
               </div>`).join("") || `<div class="p3-empty">暂无后台任务</div>`}
             </div>`;
+
+          document.getElementById("btn-devprev-refresh")?.addEventListener("click", () => {
+            this.renderToolsTab(true);
+          });
+          body.querySelectorAll("[data-devprev-port]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const port = btn.getAttribute("data-devprev-port");
+              const title = btn.getAttribute("data-devprev-title") || "";
+              if (!port) return;
+              this.closeToolsBoard();
+              this.openDevPreviewSheet(port, title);
+            });
+          });
+          const submitManualPort = () => {
+            const inp = document.getElementById("p3-devprev-port-input");
+            const raw = (inp?.value || "").trim();
+            if (!/^\d{4,5}$/.test(raw) || !this.isAllowedDevPreviewPort(Number(raw))) {
+              showToast?.(tr("请输入有效的白名单开发端口（如 3000、5173、8080）"), 2600);
+              return;
+            }
+            if (inp) inp.value = "";
+            this.closeToolsBoard();
+            this.openDevPreviewSheet(raw, `localhost:${raw}`);
+          };
+          document.getElementById("btn-devprev-port-open")?.addEventListener("click", submitManualPort);
+          document.getElementById("p3-devprev-port-input")?.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              submitManualPort();
+            }
+          });
 
           document.getElementById("btn-term-create")?.addEventListener("click", async () => {
             const r = await fetch("/gateway/terminal/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });

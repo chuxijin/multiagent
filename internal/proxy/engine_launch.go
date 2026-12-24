@@ -53,7 +53,9 @@ func (p *Proxy) handleEngineLaunch(w http.ResponseWriter, r *http.Request) {
 		writeJSONResponse(w, http.StatusNotFound, engineLaunchResponse{Engine: engine, Error: "desktop application is not installed"})
 		return
 	}
-	if engineConnected(engine) {
+	// Codex's app-server can remain connected after its desktop window exits.
+	// A launch request from mobile must still reopen the desktop application.
+	if engine != "codex" && engineConnected(engine) {
 		writeJSONResponse(w, http.StatusOK, engineLaunchResponse{
 			Engine: engine, Connected: true, Message: "desktop engine is already connected",
 		})

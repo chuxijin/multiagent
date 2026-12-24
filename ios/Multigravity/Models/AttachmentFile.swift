@@ -133,7 +133,7 @@ public nonisolated struct AttachmentRef: Codable, Sendable {
 public enum AttachmentRules {
     public static let maxFileBytes: Int64 = 50 * 1024 * 1024
     public static let maxMediaFileBytes: Int64 = 200 * 1024 * 1024
-    public static let maxRelayMediaFileBytes: Int64 = 64 * 1024 * 1024
+    public static let maxRelayMediaFileBytes: Int64 = 128 * 1024 * 1024
     public static let maxFilesPerMessage = 24
     public static let maxTotalBytes: Int64 = 100 * 1024 * 1024
     public static let maxMediaTotalBytes: Int64 = 400 * 1024 * 1024

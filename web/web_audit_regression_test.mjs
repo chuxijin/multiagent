@@ -2554,3 +2554,188 @@ test("PHASE2-BUG-05/07/10/11/12: nested <details>, narration fallback, guest_sha
   assert.equal(uploadSignals[0].aborted, true, "removing an uploading attachment must abort its in-flight fetch");
   assert.equal(coreToasts.length, 0, "user-cancelled upload abort must not show error toast");
 });
+
+test("E2EE decrypt rate-limit respects Retry-After cooldown across RPC + WS and 1008 e2ee_open_decrypt_failed clears stale creds", async () => {
+  const e2eeSrc = readWeb("js", "e2ee.js");
+  const rawKey = webcrypto.getRandomValues(new Uint8Array(32));
+  const keyB64 = Buffer.from(rawKey).toString("base64");
+  const storage = new Map([
+    ["agy_e2ee_device_id", "dev-rl"],
+    ["agy_e2ee_key_b64", keyB64],
+    ["agy_e2ee_bearer", "tok-rl"],
+  ]);
+  const sessionStore = new Map();
+  let rpcNetworkCalls = 0;
+  let wsNetworkDials = 0;
+  const wsInstances = [];
+
+  class MockNativeWS extends EventTarget {
+    constructor(url) {
+      super();
+      wsNetworkDials++;
+      this.url = url;
+      this.readyState = 0;
+      wsInstances.push(this);
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  MockNativeWS.CONNECTING = 0;
+  MockNativeWS.OPEN = 1;
+  MockNativeWS.CLOSING = 2;
+  MockNativeWS.CLOSED = 3;
+
+  class MockCloseEvent extends Event {
+    constructor(type, init = {}) {
+      super(type);
+      Object.assign(this, init);
+    }
+  }
+
+  const sandbox = {
+    console, URL, URLSearchParams, Request, Response, Headers, Blob, Uint8Array, ArrayBuffer, DataView,
+    TextEncoder, TextDecoder, ReadableStream, Event, EventTarget, MessageEvent, CloseEvent: MockCloseEvent, Promise, Map, Set,
+    setTimeout, clearTimeout,
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    crypto: webcrypto,
+    location: new URL("https://r-deadbeef.tw2.multigravity.app/"),
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+      setItem: (k, v) => sessionStore.set(k, String(v)),
+      removeItem: (k) => sessionStore.delete(k),
+    },
+    navigator: { language: "en-US" },
+    document: { cookie: "" },
+    WebSocket: MockNativeWS,
+    fetch: async (input) => {
+      if (input === "/api/v1/e2ee/rpc") {
+        rpcNetworkCalls++;
+        return new Response(JSON.stringify({ error: "e2ee_decrypt_rate_limited" }), {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json",
+            "X-Mgy-Error": "e2ee_decrypt_rate_limited",
+            "Retry-After": "45",
+          },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(e2eeSrc, sandbox, { filename: "web/js/e2ee.js#decrypt-rl" });
+
+  // 1. First RPC hits network, gets 429 e2ee_decrypt_rate_limited (Retry-After: 45)
+  const r1 = await sandbox.fetch("/gateway/status");
+  assert.equal(r1.status, 429);
+  assert.equal(rpcNetworkCalls, 1);
+
+  // 2. Immediate second RPC MUST fail fast locally with synthetic 429 without hitting network
+  const r2 = await sandbox.fetch("/gateway/status");
+  assert.equal(r2.status, 429);
+  assert.equal(r2.headers.get("X-Mgy-Error"), "e2ee_decrypt_rate_limited");
+  assert.ok(parseInt(r2.headers.get("Retry-After"), 10) >= 1);
+  assert.equal(rpcNetworkCalls, 1, "RPC during active Retry-After cooldown must not hit network");
+
+  // 3. Opening a WebSocket during active cooldown must fail locally with 4429 e2ee_decrypt_rate_limited:<sec> without dialing network
+  const wsCooldown = new sandbox.WebSocket("wss://r-deadbeef.tw2.multigravity.app/gateway/events");
+  const cooldownClose = await new Promise((resolve) => { wsCooldown.onclose = resolve; });
+  assert.equal(cooldownClose.code, 4429);
+  assert.match(cooldownClose.reason, /^e2ee_decrypt_rate_limited:\d+$/);
+  assert.equal(wsNetworkDials, 0, "WS during active decrypt cooldown must not open network socket");
+
+  // 4. Rotating to a fresh deviceId bypasses old cooldown; server closing 1008 e2ee_open_decrypt_failed clears stored creds
+  storage.set("agy_e2ee_device_id", "dev-fresh");
+  const wsFresh = new sandbox.WebSocket("wss://r-deadbeef.tw2.multigravity.app/gateway/events");
+  assert.equal(wsNetworkDials, 1);
+  const rawSock = wsInstances[0];
+  rawSock.dispatchEvent(new MockCloseEvent("close", { code: 1008, reason: "e2ee_open_decrypt_failed", wasClean: true }));
+  assert.equal(storage.has("agy_e2ee_device_id"), false, "1008 e2ee_open_decrypt_failed must clear stale stored creds");
+  assert.equal(wsFresh.readyState, MockNativeWS.CLOSED);
+});
+
+test("AUDIT-WEB-L10N-RTL-2026: Dev Preview height, CI RTL/sys-dark/lang-switch, Auto-Compact, Quote split, Share theme, BrowserViewer OAuth & SW cache invariants", () => {
+  const indexHtml = readWeb("index.html");
+  const shareHtml = readWeb("share.html");
+  const swSrc = readWeb("sw.js");
+  const bootSrc = readWeb("js", "boot.js");
+  const i18nSrc = readWeb("js", "i18n.js");
+  const coreSrc = readWeb("js", "core.js");
+  const chatSrc = readWeb("js", "chat.js");
+  const slashSrc = readWeb("js", "slash.js");
+  const tiSrc = readWeb("js", "shared", "text_interactions.js");
+  const phase3Src = readWeb("js", "phase3.js");
+  const phase4Src = readWeb("js", "phase4.js");
+  const initSrc = readWeb("js", "init.js");
+  const workflowsSrc = readWeb("js", "workflows.js");
+  const styleCss = readWeb("style.css");
+
+  // 1. Dev Preview sheet explicit height & RTL logical margin
+  assert.match(styleCss, /\.ios-sheet-card\.p3-sidecar-card\s*\{[^}]*height:\s*88dvh;/s);
+  assert.match(styleCss, /\.p3-el-picker-clear\s*\{[^}]*margin-inline-start:\s*auto;/s);
+
+  // 2. CI Card RTL logical positioning + System-Dark failed/completed CTA + live language switch + localized step duration
+  assert.match(styleCss, /\.ci-gear-menu\s*\{[^}]*inset-inline-end:\s*0;/s);
+  assert.match(styleCss, /\.ci-gear-menu-item\s*\{[^}]*text-align:\s*start;/s);
+  assert.ok(styleCss.includes(':root:not([data-theme="light"]) .ci-cta-btn.is-failed'), "CI failed CTA must adapt in system-dark");
+  assert.ok(styleCss.includes(':root:not([data-theme="light"]) .ci-status-text-failure'), "CI failure status text must adapt in system-dark");
+  assert.ok(styleCss.includes(':root:not([data-theme="light"]) .ci-step-row.is-failure .ci-step-name'), "CI failed step name must adapt in system-dark");
+  assert.ok(chatSrc.includes('window.addEventListener("mgy:languagechange"'), "CI card must subscribe to mgy:languagechange");
+  assert.ok(!chatSrc.includes('return `${m}m ${rem}s`;'), "CI step duration must not hardcode English m/s suffixes");
+  assert.ok(chatSrc.includes('"1 行 · {chars} 字"'), "Long user prompt meta must handle singular 1-line label");
+
+  // 3. Auto-Compact Off label + 350K option + Quiet Hours LTR time input + Youdao RTL placeholder
+  assert.ok(indexHtml.includes('<option value="off">已关闭</option>'), "Auto-Compact off option must use 已关闭");
+  assert.ok(indexHtml.includes('<option value="350000">350K</option>'), "Auto-Compact custom tokens must include 350K");
+  assert.match(styleCss, /\.ios-cell input\[type="time"\]\.ai-engine-select\s*\{[^}]*direction:\s*ltr;/s);
+  assert.ok(styleCss.includes('html[dir="rtl"] #settings-ai-app-id::placeholder'), "Youdao AppKey placeholder must have RTL override");
+
+  // 4. Quote vs Mention split + Dev Preview localized Element Picker quote
+  assert.ok(tiSrc.includes('_t("引用回复")'), "text_interactions quote button must use 引用回复");
+  assert.ok(slashSrc.includes('tr("引用回复")'), "slash quote header must use 引用回复");
+  assert.ok(phase3Src.includes('_t("[网页元素]")') && phase3Src.includes('_t("元素:")') && phase3Src.includes('_t("样式:")'));
+
+  // 5. Share page explicit data-theme light/dark support
+  assert.ok(shareHtml.includes(':root[data-theme="light"]'), "share.html must honor explicit data-theme=light");
+  assert.ok(shareHtml.includes(':root:not([data-theme="dark"])'), "share.html prefers-color-scheme light must respect data-theme=dark");
+
+  // 6. BrowserViewer OAuth cascadeId guard, multi-tab wrap, RTL dir=auto, aligned builtin browser copy
+  assert.ok(phase4Src.includes('canUseBuiltinBrowser'), "openOAuthHybrid must gate built-in browser takeover on active cascadeId");
+  assert.ok(phase4Src.includes('id="p4-bv-tabs" class="p4-bv-tabs hidden" dir="auto"'), "BrowserViewer tabs select must declare dir=auto");
+  assert.ok(!phase3Src.includes('本地预览与宿主机浏览器'), "Tasks header must not use legacy host browser copy");
+  assert.ok(!phase3Src.includes('本地预览与内置浏览器'), "Tasks header must only show local preview");
+  assert.ok(!phase3Src.includes('btn-host-browser-takeover') && !phase3Src.includes('Antigravity 内置浏览器'), "Tasks tab must not render built-in browser entry");
+  assert.ok(!tiSrc.includes('在宿主机浏览器中接管查看'), "Link popover must use aligned builtin browser copy");
+  assert.match(styleCss, /\.p4-bv-actions\s+\.p3-mini-btn\s*\{[^}]*white-space:\s*nowrap;/s);
+
+  // 7. zh-Hant typo & RTL arrow fix + voice audio toast + workflows slate backward compat
+  assert.ok(!initSrc.includes("宿主持閘道"), "zh-Hant gateway typo must be fixed");
+  assert.ok(initSrc.includes("تهيئة المحرك الرئيسي لمساعد AI ←"), "Arabic arrow must point left");
+  assert.ok(initSrc.includes("הגדרת המנוע הראשי של עוזר AI ←"), "Hebrew arrow must point left");
+  assert.ok(chatSrc.includes('t("无法初始化音频设备")'), "voice audio error toast must be localized");
+  assert.ok(!workflowsSrc.includes('label: "紫色"'), "workflows catalog must replace 紫色 label");
+  assert.ok(workflowsSrc.includes('colorKey === "purple" ? "slate" : colorKey'), "workflows must preserve purple backward compatibility");
+
+  // 8. SW cache & PACK_VERSION bump parity
+  const swCacheVer = Number((swSrc.match(/const CACHE_NAME = "antigravity-mobile-v(\d+)";/) || [])[1] || 0);
+  assert.ok(swCacheVer >= 237, `expected SW CACHE_NAME >= v237, got v${swCacheVer}`);
+  const packVer = (i18nSrc.match(/const PACK_VERSION = "(\d+)";/) || [])[1];
+  assert.ok(Number(packVer) >= 34, `expected PACK_VERSION >= 34, got ${packVer}`);
+  assert.ok(bootSrc.includes(`.json?v=${packVer}"`), "boot.js preload version must match PACK_VERSION");
+  for (const assetPath of ["/style.css", "/js/boot.js", "/js/i18n.js", "/js/shared/text_interactions.js", "/js/core.js", "/js/chat.js", "/js/slash.js", "/js/phase3.js", "/js/init.js"]) {
+    const htmlVer = (indexHtml.match(new RegExp(`${assetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\?v=(\\d+)`)) || [])[1];
+    assert.ok(htmlVer && swSrc.includes(`${assetPath}?v=${htmlVer}`), `sw.js must match index.html version for ${assetPath}?v=${htmlVer}`);
+  }
+  const p4Ver = (coreSrc.match(/\/js\/phase4\.js\?v=(\d+)/) || [])[1];
+  const wfVer = (coreSrc.match(/\/js\/workflows\.js\?v=(\d+)/) || [])[1];
+  assert.ok(p4Ver && swSrc.includes(`/js/phase4.js?v=${p4Ver}`), "sw.js must match core.js phase4.js version");
+  assert.ok(wfVer && swSrc.includes(`/js/workflows.js?v=${wfVer}`), "sw.js must match core.js workflows.js version");
+});

@@ -1152,9 +1152,15 @@ class ApiClient(
         @kotlinx.serialization.SerialName("desktop_presence_supported") val desktopPresenceSupported: Boolean? = null,
         @kotlinx.serialization.SerialName("desktop_foreground_supported") val desktopForegroundSupported: Boolean? = null,
         @kotlinx.serialization.SerialName("mute_app_push_when_external_active") val muteAppPushWhenExternalActive: Boolean = false,
+        @kotlinx.serialization.SerialName("quiet_hours_enabled") val quietHoursEnabled: Boolean = false,
+        @kotlinx.serialization.SerialName("quiet_hours_start") val quietHoursStart: String = "23:00",
+        @kotlinx.serialization.SerialName("quiet_hours_end") val quietHoursEnd: String = "08:00",
+        @kotlinx.serialization.SerialName("quiet_hours_allow") val quietHoursAllow: String = "high_risk_only",
+        @kotlinx.serialization.SerialName("quiet_hours_tz") val quietHoursTZ: String = "",
         @kotlinx.serialization.Transient val supportsDesktopActiveMute: Boolean = false,
         @kotlinx.serialization.Transient val supportsDesktopApprovalDelay: Boolean = false,
-        @kotlinx.serialization.Transient val supportsMuteAppPushWhenExternalActive: Boolean = false
+        @kotlinx.serialization.Transient val supportsMuteAppPushWhenExternalActive: Boolean = false,
+        @kotlinx.serialization.Transient val supportsQuietHours: Boolean = false
     ) {
         companion object {
             internal fun decodeFromJson(bodyStr: String, json: Json = JsonConfig.instance): AlertPreferencesPayload {
@@ -1163,10 +1169,19 @@ class ApiClient(
                 val hasMute = "desktop_active_mute" in obj
                 val hasDelay = "desktop_approval_delay_seconds" in obj
                 val hasExternalMute = "mute_app_push_when_external_active" in obj
+                val hasQuietHours = "quiet_hours_enabled" in obj
                 return base.copy(
                     supportsDesktopActiveMute = hasMute,
                     supportsDesktopApprovalDelay = hasDelay,
                     supportsMuteAppPushWhenExternalActive = hasExternalMute,
+                    supportsQuietHours = hasQuietHours,
+                    quietHoursStart = base.quietHoursStart.ifBlank { "23:00" },
+                    quietHoursEnd = base.quietHoursEnd.ifBlank { "08:00" },
+                    quietHoursAllow = when (base.quietHoursAllow.trim().lowercase()) {
+                        "approvals" -> "approvals"
+                        "none" -> "none"
+                        else -> "high_risk_only"
+                    },
                     desktopPresenceSupported = base.desktopPresenceSupported ?: hasMute,
                     desktopForegroundSupported = base.desktopForegroundSupported ?: hasDelay
                 )
@@ -1272,6 +1287,7 @@ class ApiClient(
     suspend fun runLinkDiagnosticProbe() : List<DiagnosticHopResult> = runLinkDiagnosticProbeImpl()
     suspend fun probeUpstreamLaunchCapability() : UpstreamLaunchCapability = probeUpstreamLaunchCapabilityImpl()
     suspend fun launchUpstreamAndWait(targetHint: String?, onStatusUpdate: (String) -> Unit) : UpstreamLaunchOutcome = launchUpstreamAndWaitImpl(targetHint, onStatusUpdate)
+    suspend fun stopUpstreamAndWait(targetHint: String?, onStatusUpdate: (String) -> Unit) : UpstreamStopOutcome = stopUpstreamAndWaitImpl(targetHint, onStatusUpdate)
     suspend fun fetchGatewayDiagnosticLogs(lines: Int = 120) : GatewayDiagnosticLogsResult = fetchGatewayDiagnosticLogsImpl(lines)
     suspend fun uploadClientDiagnosticReports(reports: List<ClientDiagnosticReport>) : Boolean = uploadClientDiagnosticReportsImpl(reports)
     // endregion
@@ -1291,6 +1307,7 @@ class ApiClient(
     suspend fun dispatchManagedQueue(cascadeId: String, scope: String, itemId: String? = null, clientMessageId: String? = null, dispatchClientMessageId: String? = null) : Result<ManagedQueueDispatchResult?> = dispatchManagedQueueImpl(cascadeId, scope, itemId, clientMessageId, dispatchClientMessageId)
     suspend fun deleteAgentMessage(cascadeId: String, messageId: String, supersedesClientMessageId: String? = null) : Result<Unit> = deleteAgentMessageImpl(cascadeId, messageId, supersedesClientMessageId)
     suspend fun cancelInvocation(cascadeId: String, killBackgroundTasks: Boolean? = null) : Result<Unit> = cancelInvocationImpl(cascadeId, killBackgroundTasks)
+    suspend fun triggerAutoCompact(cascadeId: String, source: String = "android_notif_compact") : Result<Unit> = triggerAutoCompactImpl(cascadeId, source)
     suspend fun stopSubagent(conversationId: String) : Result<Unit> = stopSubagentImpl(conversationId)
     suspend fun stopTask(cascadeId: String, taskId: String, stepIndex: Int = 0) : Result<Unit> = stopTaskImpl(cascadeId, taskId, stepIndex)
     suspend fun submitInteraction(cascadeId: String, trajectoryId: String = "", stepIndex: Int = 0, type: String = "", optionId: String? = null, scope: Int = 1, allow: Boolean = true, writeInResponse: String = "", skipped: Boolean = false, target: String? = null, questionResponses: List<QuestionResponse>? = null, expectedStepIndex: Int? = null, source: String? = null, requestId: String? = null) : Result<Unit> = submitInteractionImpl(cascadeId, trajectoryId, stepIndex, type, optionId, scope, allow, writeInResponse, skipped, target, questionResponses, expectedStepIndex, source, requestId)
@@ -1382,6 +1399,7 @@ class ApiClient(
     suspend fun dismissProceed(cascadeId: String, totalSteps: Int = 0) : Result<Unit> = dismissProceedImpl(cascadeId, totalSteps)
     suspend fun dismissProceed(cascadeId: String, totalSteps: Int = 0, context: GatewayRequestContext) : Result<Unit> = dismissProceedImpl(cascadeId, totalSteps, context)
     suspend fun cancelInvocation(cascadeId: String, killBackgroundTasks: Boolean? = null, context: GatewayRequestContext) : Result<Unit> = cancelInvocationImpl(cascadeId, killBackgroundTasks, context)
+    suspend fun triggerAutoCompact(cascadeId: String, source: String = "android_notif_compact", context: GatewayRequestContext) : Result<Unit> = triggerAutoCompactImpl(cascadeId, source, context)
     // endregion
 
     // region Delegates -> ApiClientAttachmentsAndDrafts.kt

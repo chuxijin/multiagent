@@ -41,7 +41,7 @@ import (
 const (
 	defaultMaxUploadMB        = 50
 	defaultMaxMediaUploadMB   = 200 // Antigravity 2.33.0 supports audio/video uploads up to 200 MB (direct connection)
-	defaultRelayMaxUploadMB   = 64  // Relay pool (E2EE) hard ceiling per file to protect relay & mobile RAM
+	defaultRelayMaxUploadMB   = 128 // Relay pool (E2EE) hard ceiling per file to protect relay & mobile RAM
 	defaultInboxQuotaMB       = 4096
 	defaultInboxTTLDays       = 30
 	defaultOrphanGraceTTL     = 24 * time.Hour
@@ -176,12 +176,12 @@ func AttachmentInboxDir() (string, error) {
 
 // Attachment describes an uploaded file.
 type Attachment struct {
-	ID     string `json:"id"`
-	Path   string `json:"path"`
-	Name   string `json:"name"`
-	Size   int64  `json:"size"`
-	Mime   string `json:"mime"`
-	SHA256 string `json:"sha256"`
+	ID              string `json:"id"`
+	Path            string `json:"path"`
+	Name            string `json:"name"`
+	Size            int64  `json:"size"`
+	Mime            string `json:"mime"`
+	SHA256          string `json:"sha256"`
 	Kind            string `json:"kind"`
 	EstimatedTokens int64  `json:"estimatedTokens,omitempty"`
 	// Line is the exact "- <path> (ext, size)" line the gateway appends to the message text.
@@ -279,7 +279,7 @@ func EffectiveMaxUploadMB() int {
 
 // DirectAttachmentRouteMaxBytes returns the HTTP body ceiling for direct (non-relay)
 // POST /api/v1/attachments uploads so large files up to the configured upload limit are
-// streamed to disk instead of truncated by the global 64 MiB RPC middleware.
+// streamed to disk instead of truncated by the global 128 MiB RPC middleware.
 func DirectAttachmentRouteMaxBytes() int64 {
 	effCap := int64(EffectiveMaxUploadMB()) * 1024 * 1024
 	relayFloor := int64(defaultRelayMaxUploadMB) * 1024 * 1024
@@ -752,28 +752,7 @@ func attachmentHeaderForLang(lang string) string {
 	if strings.TrimSpace(lang) == "" {
 		return attachmentHeader
 	}
-	return i18n.T20For(i18n.ResolveLang(lang),
-		attachmentHeader,
-		"📎 附件（已上傳至本機，可直接讀取）：",
-		"📎 Attachments (uploaded locally, ready to read):",
-		"📎 添付ファイル（ローカルにアップロード済み・読み取り可能）：",
-		"📎 Ekler (yerel olarak yüklendi, okunmaya hazır):",
-		"📎 Tệp đính kèm (đã tải lên máy cục bộ, sẵn sàng đọc):",
-		"📎 첨부 파일 (로컬에 업로드됨, 바로 읽기 가능):",
-		"📎 Anexos (enviados localmente, prontos para leitura):",
-		"📎 Вложения (загружены локально, готовы к чтению):",
-		"📎 Adjuntos (subidos localmente, listos para leer):",
-		"📎 Anhänge (lokal hochgeladen, bereit zum Lesen):",
-		"📎 Pièces jointes (importées localement, prêtes à lire) :",
-		"📎 Lampiran (diunggah secara lokal, siap dibaca):",
-		"📎 ไฟล์แนบ (อัปโหลดไว้ในเครื่องแล้ว พร้อมอ่าน):",
-		"📎 Allegati (caricati localmente, pronti per la lettura):",
-		"📎 Załączniki (przesłane lokalnie, gotowe do odczytu):",
-		"📎 المرفقات (تم رفعها محلياً وجاهزة للقراءة):",
-		"📎 Вкладення (завантажено локально, готові до читання):",
-		"📎 קבצים מצורפים (הועלו מקומית ומוכנים לקריאה):",
-		"📎 Lampiran (dimuat naik secara tempatan, sedia dibaca):",
-	)
+	return i18n.CatFor(i18n.ResolveLang(lang), "proxy.attachments.attachments_uploaded_locally_ready_t")
 }
 
 // findLastAttachmentHeader locates the byte range [start, end) of the rightmost attachment block

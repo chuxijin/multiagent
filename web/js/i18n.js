@@ -33,7 +33,7 @@
   }
 })(typeof window !== "undefined" ? window : this, function () {
   const STORAGE_KEY = "antigravity_language";
-  const PACK_VERSION = "30";
+  const PACK_VERSION = "35";
 
   const LOCALE_CONFIG = {
     "zh-CN": { manifest: "/manifest.json", cookie: "zh", hasPack: false },
@@ -708,7 +708,7 @@
     if (dict && Object.prototype.hasOwnProperty.call(dict, text)) {
       return dict[text];
     }
-    if (dict && Object.prototype.hasOwnProperty.call(dict, trimmed)) {
+    if (trimmed !== text && dict && Object.prototype.hasOwnProperty.call(dict, trimmed)) {
       const repl = dict[trimmed];
       return text.replace(trimmed, () => repl);
     }

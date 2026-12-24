@@ -24,7 +24,7 @@ No MultiAgent release artifacts are published yet. Existing builds and the bundl
 go build ./cmd/gateway
 ```
 
-The gateway runtime uses the independent `mcg` executable, `~/.multiagent` data directory, and port `58910` in the packaged Windows setup. Configure an independent profile and port before running additional gateway instances.
+The packaged Windows runtime uses the independent `mcg` executable, `~/.multiagent` data directory, and port `58910`. The upstream Multigravity instance uses `mgy`, `~/.multigravity`, and port `58900`; they have separate configuration, pairing state, and logs. See [`MCODEX_HANDOFF.md`](MCODEX_HANDOFF.md) for the deployment rules when both instances run on one computer.
 
 ### Android
 

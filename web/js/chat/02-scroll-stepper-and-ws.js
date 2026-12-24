@@ -1140,7 +1140,7 @@ async function connectStreamWs(cascadeId, opts = {}) {
           syncActiveModel(alignedModel);
         }
 
-        const isRunning = data.status === "CASCADE_RUN_STATUS_RUNNING" || hasActiveRunningTasks(data.runningTasks);
+        const isRunning = data.status === "CASCADE_RUN_STATUS_RUNNING" || data.status === "CASCADE_RUN_STATUS_BUSY" || hasActiveRunningTasks(data.runningTasks);
         const hasPending = Boolean((data.pendingInteraction && !data.interactionDismissed) || (data.canProceed && !data.proceedDismissed && !isRunning));
 
         if (data.contextMeter && typeof updateContextMeterUI === "function") {
@@ -1209,6 +1209,7 @@ async function connectStreamWs(cascadeId, opts = {}) {
         }
 
         RunningTasksManager.syncFromServer(data.runningTasks);
+        if (window.CIRunsManager?.syncFromServer) window.CIRunsManager.syncFromServer(cascadeId, data.ciRuns || []);
         SubagentManager.sync(data);
         if (LocalQueueManager.queue.length > 0) LocalQueueManager.render();
         if (typeof SwarmManager !== "undefined") SwarmManager.sync(data);
@@ -1237,8 +1238,21 @@ async function connectStreamWs(cascadeId, opts = {}) {
     ws.onclose = (ev) => {
       if (activeWs !== ws) return;
       activeWs = null;
-      if (ev && ev.code === 4401) {
-        // Explicit E2EE unauthenticated fail-closed: stop any polling/reconnect timers.
+      const closeReason = String(ev?.reason || "").trim().toLowerCase();
+      const isAuthStop =
+        ev &&
+        (ev.code === 4401 ||
+          ev.code === 4001 ||
+          ev.code === 4003 ||
+          (ev.code === 1008 &&
+            (closeReason === "e2ee_open_decrypt_failed" ||
+              closeReason === "e2ee_decrypt_failed" ||
+              closeReason === "device_revoked" ||
+              closeReason === "devices_cleared" ||
+              closeReason === "invalid_auth" ||
+              closeReason === "missing_auth")));
+      if (isAuthStop) {
+        // Explicit E2EE unauthenticated / key-mismatch fail-closed: stop any polling/reconnect timers.
         if (pollTimer) {
           clearInterval(pollTimer);
           pollTimer = null;
@@ -1250,8 +1264,20 @@ async function connectStreamWs(cascadeId, opts = {}) {
         return;
       }
       if (activeCascadeId === cascadeId) {
-        fallbackToHttpPolling(cascadeId);
-        const delay = Math.min(1000 * Math.pow(1.5, wsReconnectAttempts), 15000);
+        let minDelayMs = 0;
+        const isDecryptRateLimited =
+          ev && ev.code === 4429 && closeReason.startsWith("e2ee_decrypt_rate_limited:");
+        if (isDecryptRateLimited) {
+          const parsedSec = parseInt(closeReason.slice("e2ee_decrypt_rate_limited:".length), 10);
+          minDelayMs = Math.min(Math.max(Number.isFinite(parsedSec) && parsedSec > 0 ? parsedSec : 60, 1), 120) * 1000;
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
+        } else {
+          fallbackToHttpPolling(cascadeId);
+        }
+        const delay = Math.max(Math.min(1000 * Math.pow(1.5, wsReconnectAttempts), 15000), minDelayMs);
         wsReconnectAttempts++;
         if (wsReconnectTimer) {
           clearTimeout(wsReconnectTimer);
@@ -1300,7 +1326,7 @@ function startFallbackPoll(cascadeId) {
     if (activeCascadeId !== cascadeId || document.visibilityState !== "visible") return;
     if (bgPollInFlight) return;
     const summary = currentTrajectories[cascadeId];
-    const running = summary?.status === "CASCADE_RUN_STATUS_RUNNING" || hasActiveRunningTasks(summary?.runningTasks);
+    const running = summary?.status === "CASCADE_RUN_STATUS_RUNNING" || summary?.status === "CASCADE_RUN_STATUS_BUSY" || hasActiveRunningTasks(summary?.runningTasks);
     if (!running && Date.now() - lastPollAt < 10000) return;
     lastPollAt = Date.now();
     bgPollInFlight = true;
@@ -1355,7 +1381,7 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
     const summary = currentTrajectories[cascadeId];
     // The list summary can be stale while the stream is down; the trajectory carries the live status.
     if (summary && data.status) summary.status = data.status;
-    const isRunning = summary?.status === "CASCADE_RUN_STATUS_RUNNING" || hasActiveRunningTasks(summary?.runningTasks);
+    const isRunning = summary?.status === "CASCADE_RUN_STATUS_RUNNING" || summary?.status === "CASCADE_RUN_STATUS_BUSY" || hasActiveRunningTasks(summary?.runningTasks);
     const wsUri = traj.workspaceUris?.[0] || "";
 
     const dynamicTitle = formatConversationTitle(traj.annotations, traj.summary, "");
@@ -1417,6 +1443,7 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
               LocalQueueManager.syncFromServer(null, info.messages);
             }
             RunningTasksManager.syncFromServer(info.runningTasks);
+            if (window.CIRunsManager?.syncFromServer) window.CIRunsManager.syncFromServer(cascadeId, info.ciRuns || []);
             SubagentManager.sync(info);
             if (window.Phase3?.syncStreamData) window.Phase3.syncStreamData(info);
             window.V233?.syncBranchState?.(cascadeId, info);
@@ -1435,8 +1462,9 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
             currentCanProceed = !!info.canProceed && !liveRunning;
             currentProceedArtifactUri = info.proceedArtifactUri || null;
             updateProceedButton(currentCanProceed);
-            updatePendingInteraction(info.pendingInteraction || null, liveRunning);
-            const hasAction = !!(info.pendingInteraction || currentCanProceed);
+            const activePending = (info.pendingInteraction && !info.interactionDismissed) ? info.pendingInteraction : null;
+            updatePendingInteraction(activePending, liveRunning);
+            const hasAction = !!(activePending || currentCanProceed);
             updateChatControls(liveRunning, wsUri, hasAction);
             if (currentTrajectories[cascadeId]) {
               currentTrajectories[cascadeId].needsInput = hasAction;
@@ -1453,7 +1481,7 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
       pollTimer = null;
     }
   } catch (err) {
-    if (err?.name === "AbortError" || activeCascadeId !== cascadeId) {
+    if (err?.name === "AbortError" || activeCascadeId !== cascadeId || reqSeq !== loadChatSeq) {
       return;
     }
     if (streamEl.querySelector(".message-row")) {

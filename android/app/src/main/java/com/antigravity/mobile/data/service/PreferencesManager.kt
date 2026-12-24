@@ -288,6 +288,9 @@ class PreferencesManager internal constructor(
     internal val _themeModeFlow = MutableStateFlow(themeMode)
     val themeModeFlow: StateFlow<String> = _themeModeFlow.asStateFlow()
 
+    internal val _userBubbleStyleFlow = MutableStateFlow(userBubbleStyle)
+    val userBubbleStyleFlow: StateFlow<String> = _userBubbleStyleFlow.asStateFlow()
+
     internal val _gatewayPlatformFlow = MutableStateFlow(gatewayPlatform)
     val gatewayPlatformFlow: StateFlow<String?> = _gatewayPlatformFlow.asStateFlow()
 
@@ -845,6 +848,16 @@ class PreferencesManager internal constructor(
             com.antigravity.mobile.widget.WidgetUpdater.onAppearanceOrPrefsChanged(appContext)
         }
 
+    var userBubbleStyle: String
+        get() = com.antigravity.mobile.ui.theme.UserBubbleStyle.fromId(
+            prefs.getString(KEY_USER_BUBBLE_STYLE, "indigo")
+        ).id
+        set(value) {
+            val normalized = com.antigravity.mobile.ui.theme.UserBubbleStyle.fromId(value).id
+            prefs.edit().putString(KEY_USER_BUBBLE_STYLE, normalized).apply()
+            _userBubbleStyleFlow.value = normalized
+        }
+
     var shareCardSkinId: String
         get() = prefs.getString(KEY_SHARE_CARD_SKIN_ID, "auto") ?: "auto"
         set(value) {
@@ -1168,9 +1181,47 @@ class PreferencesManager internal constructor(
     var lanServerUrl: String?
         get() = prefs.getString(KEY_LAN_URL, null)
         set(value) {
-            prefs.edit().putString(KEY_LAN_URL, normalizeUrl(value)).apply()
+            val normalized = normalizeUrl(value)
+            val editor = prefs.edit()
+            if (normalized.isNullOrBlank()) {
+                editor.remove(KEY_LAN_URL)
+                if (!isApplyingGatewayProfile) {
+                    editor.putBoolean(KEY_LAN_URL_PINNED, false)
+                }
+            } else {
+                editor.putString(KEY_LAN_URL, normalized)
+            }
+            editor.apply()
             notifyActiveProfileMutatedIfNeeded()
         }
+
+    var lanServerUrlPinned: Boolean
+        get() = !lanServerUrl.isNullOrBlank() && prefs.getBoolean(KEY_LAN_URL_PINNED, false)
+        set(value) {
+            val effective = value && !lanServerUrl.isNullOrBlank()
+            prefs.edit().putBoolean(KEY_LAN_URL_PINNED, effective).apply()
+            notifyActiveProfileMutatedIfNeeded()
+        }
+
+    /**
+     * Persists a user-entered LAN address from Settings, pinning it against automatic
+     * `/api/v1/auth/endpoints` or `X-Antigravity-Lan-URL` overwrites when non-empty,
+     * or clearing the pin when emptied.
+     */
+    fun setUserLanServerUrl(raw: String?) {
+        val clean = raw?.trim()?.trimEnd('/')
+        val normalized = if (clean.isNullOrBlank()) null else (normalizeUrl(clean) ?: clean)
+        val editor = prefs.edit()
+        if (normalized.isNullOrBlank()) {
+            editor.remove(KEY_LAN_URL)
+            editor.putBoolean(KEY_LAN_URL_PINNED, false)
+        } else {
+            editor.putString(KEY_LAN_URL, normalized)
+            editor.putBoolean(KEY_LAN_URL_PINNED, true)
+        }
+        editor.apply()
+        notifyActiveProfileMutatedIfNeeded()
+    }
 
     var relayServerUrl: String?
         get() = prefs.getString(KEY_RELAY_URL, null)
@@ -1739,6 +1790,7 @@ class PreferencesManager internal constructor(
         internal const val KEY_CONVERSATION_SORT_ORDER = "conversation_sort_order"
         internal const val KEY_FCM_PUSH_TOKEN = "fcm_push_token"
         internal const val KEY_LAN_URL = "lan_server_url"
+        internal const val KEY_LAN_URL_PINNED = "lan_server_url_pinned"
         internal const val KEY_RELAY_URL = "relay_server_url"
         internal const val KEY_CUSTOM_URL = "custom_server_url"
         internal const val KEY_LAST_VIEW_PREFIX = "ag_last_view_"
@@ -1767,6 +1819,7 @@ class PreferencesManager internal constructor(
         internal const val KEY_MAX_UPLOAD_MB = "max_upload_mb_v1"
         internal const val KEY_TABLET_SPLIT_LAYOUT_ENABLED = "tablet_split_layout_enabled"
         internal const val KEY_TABLET_DESKTOP_WORKBENCH_ENABLED = "tablet_desktop_workbench_enabled"
+        internal const val KEY_USER_BUBBLE_STYLE = "user_bubble_style"
         internal const val MAX_MEM_DRAFT_IMAGES_KB = 16 * 1024
         internal val SAFE_DRAFT_DIR_KEY_REGEX = Regex("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
         internal val DRAFT_IMG_INDEX_REGEX = Regex("^draft_(\\d+)\\.png$")

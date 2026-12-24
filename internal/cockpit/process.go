@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -328,7 +329,7 @@ func isDarwinAntigravityBundleCmd(cmd string, customAppPath string) bool {
 	lowerCmd := strings.ToLower(cmd)
 	customClean := ""
 	if customAppPath != "" {
-		customClean = filepath.Clean(strings.TrimSpace(customAppPath))
+		customClean = path.Clean(strings.TrimSpace(customAppPath))
 		if customClean != "" && !strings.HasSuffix(strings.ToLower(customClean), ".app") {
 			lowerCustom := strings.ToLower(customClean)
 			if lowerCmd == lowerCustom || strings.HasPrefix(lowerCmd, lowerCustom+" ") || strings.HasPrefix(lowerCmd, lowerCustom+"\t") {
@@ -353,12 +354,12 @@ func isDarwinAntigravityBundleCmd(cmd string, customAppPath string) bool {
 		strings.ContainsAny(bundlePath, `"'`) {
 		return false
 	}
-	bundleBase := strings.ToLower(filepath.Base(bundlePath))
+	bundleBase := strings.ToLower(path.Base(bundlePath))
 	if bundleBase == "antigravity.app" || bundleBase == "antigravity ide.app" {
 		return true
 	}
 	if customClean != "" && strings.HasSuffix(strings.ToLower(customClean), ".app") {
-		return strings.EqualFold(filepath.Clean(bundlePath), customClean)
+		return strings.EqualFold(path.Clean(bundlePath), customClean)
 	}
 	return false
 }
@@ -406,6 +407,215 @@ func parseDarwinAntigravityPIDs(psOutput string, selfPID int, customAppPath stri
 	return desktopPIDs, allPIDs
 }
 
+var (
+	switchRelaunchAppMu     sync.Mutex
+	switchRelaunchAppPath   string
+	switchRelaunchExtraArgs []string
+)
+
+func recordSwitchRelaunchAppPath(p string) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return
+	}
+	switchRelaunchAppMu.Lock()
+	if switchRelaunchAppPath == "" {
+		switchRelaunchAppPath = p
+	}
+	switchRelaunchAppMu.Unlock()
+}
+
+func getSwitchRelaunchAppPath() string {
+	switchRelaunchAppMu.Lock()
+	defer switchRelaunchAppMu.Unlock()
+	return switchRelaunchAppPath
+}
+
+func recordSwitchRelaunchExtraArgs(args []string) {
+	clean := inspector.SanitizeDesktopExtraArgs(args)
+	if len(clean) == 0 {
+		return
+	}
+	switchRelaunchAppMu.Lock()
+	if len(switchRelaunchExtraArgs) == 0 {
+		switchRelaunchExtraArgs = clean
+	}
+	switchRelaunchAppMu.Unlock()
+}
+
+func getSwitchRelaunchExtraArgs() []string {
+	switchRelaunchAppMu.Lock()
+	defer switchRelaunchAppMu.Unlock()
+	if len(switchRelaunchExtraArgs) == 0 {
+		return nil
+	}
+	return append([]string(nil), switchRelaunchExtraArgs...)
+}
+
+func clearSwitchRelaunchAppPath() {
+	switchRelaunchAppMu.Lock()
+	switchRelaunchAppPath = ""
+	switchRelaunchExtraArgs = nil
+	switchRelaunchAppMu.Unlock()
+}
+
+func extractDarwinDesktopBundlePath(psOutput string, selfPID int, customAppPath string) string {
+	fallback := ""
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || inspector.ShouldExcludeProcessCmdline(line) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, convErr := strconv.Atoi(fields[0])
+		if convErr != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		cmd := strings.TrimSpace(line[len(fields[0]):])
+		if !isDarwinAntigravityBundleCmd(cmd, customAppPath) {
+			continue
+		}
+		idx := strings.Index(strings.ToLower(cmd), ".app/contents/")
+		if idx <= 0 {
+			continue
+		}
+		bundle := path.Clean(cmd[:idx+4])
+		if !inspector.IsElectronSubprocessCmdline(cmd) {
+			return bundle
+		}
+		if fallback == "" {
+			fallback = bundle
+		}
+	}
+	return fallback
+}
+
+func extractDarwinDesktopExtraArgs(psOutput string, selfPID int, customAppPath string) []string {
+	for _, rawLine := range strings.Split(psOutput, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || inspector.ShouldExcludeProcessCmdline(line) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		pid, convErr := strconv.Atoi(fields[0])
+		if convErr != nil || pid <= 0 || pid == selfPID {
+			continue
+		}
+		cmd := strings.TrimSpace(line[len(fields[0]):])
+		if !isDarwinAntigravityBundleCmd(cmd, customAppPath) {
+			continue
+		}
+		if args := inspector.ExtractWhitelistedDesktopExtraArgs(cmd); len(args) > 0 {
+			return args
+		}
+	}
+	return nil
+}
+
+func extractWindowsDesktopExePath(jsonOut string, selfPID int, customAppPath string) string {
+	trimmed := strings.TrimSpace(jsonOut)
+	if trimmed == "" || trimmed == "null" {
+		return ""
+	}
+	var procs []winSwitchProcInfo
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &procs); err != nil {
+			return ""
+		}
+	} else if strings.HasPrefix(trimmed, "{") {
+		var single winSwitchProcInfo
+		if err := json.Unmarshal([]byte(trimmed), &single); err != nil {
+			return ""
+		}
+		procs = append(procs, single)
+	} else {
+		return ""
+	}
+	cleanCustom := ""
+	if customAppPath != "" {
+		cleanCustom = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(customAppPath), "/", `\`))
+	}
+	fallback := ""
+	for _, p := range procs {
+		if p.ProcessID <= 0 || p.ProcessID == selfPID {
+			continue
+		}
+		nameLower := strings.ToLower(strings.TrimSpace(p.Name))
+		if nameLower == "" || isWindowsIgnoredProcessName(nameLower) {
+			continue
+		}
+		cmdline := strings.TrimSpace(p.CommandLine)
+		if cmdline != "" && inspector.ShouldExcludeProcessCmdline(cmdline) {
+			continue
+		}
+		exeRaw := strings.TrimSpace(p.ExecutablePath)
+		if exeRaw == "" {
+			continue
+		}
+		exeNorm := strings.ToLower(strings.ReplaceAll(exeRaw, "/", `\`))
+		if isWindowsAntigravityDesktopName(nameLower) || (cleanCustom != "" && exeNorm == cleanCustom) {
+			if !inspector.IsElectronSubprocessCmdline(cmdline) {
+				return exeRaw
+			}
+			if fallback == "" {
+				fallback = exeRaw
+			}
+		}
+	}
+	return fallback
+}
+
+func extractWindowsDesktopExtraArgs(jsonOut string, selfPID int, customAppPath string) []string {
+	trimmed := strings.TrimSpace(jsonOut)
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var procs []winSwitchProcInfo
+	if strings.HasPrefix(trimmed, "[") {
+		if err := json.Unmarshal([]byte(trimmed), &procs); err != nil {
+			return nil
+		}
+	} else if strings.HasPrefix(trimmed, "{") {
+		var single winSwitchProcInfo
+		if err := json.Unmarshal([]byte(trimmed), &single); err != nil {
+			return nil
+		}
+		procs = append(procs, single)
+	} else {
+		return nil
+	}
+	cleanCustom := ""
+	if customAppPath != "" {
+		cleanCustom = strings.ToLower(strings.ReplaceAll(strings.TrimSpace(customAppPath), "/", `\`))
+	}
+	for _, p := range procs {
+		if p.ProcessID <= 0 || p.ProcessID == selfPID {
+			continue
+		}
+		nameLower := strings.ToLower(strings.TrimSpace(p.Name))
+		if nameLower == "" || isWindowsIgnoredProcessName(nameLower) {
+			continue
+		}
+		cmdline := strings.TrimSpace(p.CommandLine)
+		if cmdline == "" || inspector.ShouldExcludeProcessCmdline(cmdline) {
+			continue
+		}
+		exeNorm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.ExecutablePath), "/", `\`))
+		if isWindowsAntigravityDesktopName(nameLower) || (cleanCustom != "" && exeNorm == cleanCustom) {
+			if args := inspector.ExtractWhitelistedDesktopExtraArgs(cmdline); len(args) > 0 {
+				return args
+			}
+		}
+	}
+	return nil
+}
+
 func findDarwinAntigravityPIDs() (desktopPIDs []int, allPIDs []int) {
 	var out []byte
 	var err error
@@ -418,7 +628,14 @@ func findDarwinAntigravityPIDs() (desktopPIDs []int, allPIDs []int) {
 			return nil, nil
 		}
 	}
-	return parseDarwinAntigravityPIDs(string(out), os.Getpid(), configuredCustomDesktopAppPath())
+	customPath := configuredCustomDesktopAppPath()
+	if bundlePath := extractDarwinDesktopBundlePath(string(out), os.Getpid(), customPath); bundlePath != "" {
+		recordSwitchRelaunchAppPath(bundlePath)
+	}
+	if extraArgs := extractDarwinDesktopExtraArgs(string(out), os.Getpid(), customPath); len(extraArgs) > 0 {
+		recordSwitchRelaunchExtraArgs(extraArgs)
+	}
+	return parseDarwinAntigravityPIDs(string(out), os.Getpid(), customPath)
 }
 
 type winSwitchProcInfo struct {
@@ -578,6 +795,12 @@ func findWindowsAntigravityPIDs() (desktopPIDs []int, allPIDs []int) {
 		filter,
 	)
 	if out, err := runCmdTimeout(6*time.Second, "powershell.exe", "-NoProfile", "-NonInteractive", "-Command", psScript); err == nil {
+		if exePath := extractWindowsDesktopExePath(string(out), os.Getpid(), customPath); exePath != "" {
+			recordSwitchRelaunchAppPath(exePath)
+		}
+		if extraArgs := extractWindowsDesktopExtraArgs(string(out), os.Getpid(), customPath); len(extraArgs) > 0 {
+			recordSwitchRelaunchExtraArgs(extraArgs)
+		}
 		return parseWindowsAntigravityPIDs(string(out), os.Getpid(), customPath)
 	}
 	if out, err := runCmdTimeout(5*time.Second, "tasklist", "/fo", "csv", "/nh"); err == nil {

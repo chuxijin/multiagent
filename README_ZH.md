@@ -24,7 +24,7 @@ MultiAgent 是基于本仓库上游开源代码独立维护的社区分支，包
 go build ./cmd/gateway
 ```
 
-网关运行身份和默认端口仍沿用继承的 `mgy` 设置。与其他网关同时运行前，请先配置独立 profile 和端口。
+Windows 打包运行时使用独立的 `mcg` 可执行文件、`~/.multiagent` 数据目录和 `58910` 端口。`mgy` 是上游 Multigravity 的独立网关实例；它与本项目的 MCG 使用不同的可执行文件、数据目录、配对状态和端口。需要同时运行两个实例时，请保持这两套配置隔离；详细关系与部署规则见 [`MCODEX_HANDOFF.md`](MCODEX_HANDOFF.md)。
 
 ### Android
 

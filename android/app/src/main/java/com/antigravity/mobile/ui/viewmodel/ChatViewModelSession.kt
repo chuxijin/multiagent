@@ -996,6 +996,7 @@ internal fun ChatViewModel.initSession(
                         activePlan = payload.activePlan,
                         branchOrigin = payload.branchOrigin ?: if (payload.totalSteps > 0 || mergedMsgs.isNotEmpty()) null else _uiState.value.branchOrigin,
                         sideQuestions = payload.sideQuestions.orEmpty(),
+                        ciRuns = payload.ciRuns.orEmpty(),
                         isScheduledTask = payload.isScheduledTask || _uiState.value.isScheduledTask
                     )
 
@@ -1244,9 +1245,11 @@ internal fun ChatViewModel.handleAppForegrounded() {
             if (!switchedToLan) {
                 val lastProbe = cm.lastProbeTime.value
                 val probeStale = lastProbe == null || (System.currentTimeMillis() - lastProbe) > 15_000L
-                val lanKey = ConnectionManager.normalizedEndpointKey(p.lanServerUrl)
-                val activeKey = ConnectionManager.normalizedEndpointKey(p.gatewayBaseUrl)
-                val needsVpnLanCheck = cm.isVpnActive && !cm.isDirectWifi && lanKey != null && activeKey != lanKey
+                val hasDirectCandidate = ConnectionManager.normalizedEndpointKey(p.lanServerUrl) != null ||
+                    (!p.customServerUrl.isNullOrBlank() && ConnectionManager.isPrivateOrTailscaleHost(ConnectionManager.extractHost(p.customServerUrl!!)))
+                val activeIsPrivateDirect = !p.gatewayBaseUrl.isNullOrBlank() &&
+                    ConnectionManager.isPrivateOrTailscaleHost(ConnectionManager.extractHost(p.gatewayBaseUrl!!))
+                val needsVpnLanCheck = cm.isVpnActive && !cm.isDirectWifi && hasDirectCandidate && !activeIsPrivateDirect
                 val streamNotConnected = !isDraftCid && wsClient.connectionStatus.value != ConnectionStatus.CONNECTED
                 if (probeStale || needsVpnLanCheck || streamNotConnected) {
                     launch(Dispatchers.IO) {
@@ -1499,6 +1502,7 @@ internal fun ChatViewModel.ensureWebSocketObserving() {
                     activePlan = payload.activePlan,
                     branchOrigin = payload.branchOrigin ?: if (payload.totalSteps > 0 || msgs.isNotEmpty()) null else _uiState.value.branchOrigin,
                     sideQuestions = payload.sideQuestions.orEmpty(),
+                    ciRuns = payload.ciRuns.orEmpty(),
                     isScheduledTask = payload.isScheduledTask || _uiState.value.isScheduledTask
                 )
                 if (wasSyncVisible) {
@@ -1659,6 +1663,7 @@ internal fun ChatViewModel.refresh(onComplete: (() -> Unit)? = null) {
                             activePlan = payload.activePlan,
                             branchOrigin = payload.branchOrigin ?: if (payload.totalSteps > 0 || msgs.isNotEmpty()) null else _uiState.value.branchOrigin,
                             sideQuestions = payload.sideQuestions.orEmpty(),
+                            ciRuns = payload.ciRuns.orEmpty(),
                             isScheduledTask = payload.isScheduledTask || _uiState.value.isScheduledTask
                         )
                         if (wasSyncVisible) {

@@ -25,7 +25,8 @@ var errAPNsTokenUnregistered = errors.New("apns push token unregistered")
 // APNsRelayAlertRequest is the JSON contract accepted by /v1/push/alert on the Cloudflare APNs relay.
 type APNsRelayAlertRequest struct {
 	DeviceToken       string `json:"device_token"`
-	Env               string `json:"env"` // "production" | "sandbox"
+	Env               string `json:"env"`                    // "production" | "sandbox"
+	TopicSuffix       string `json:"topic_suffix,omitempty"` // "" (iOS) | ".watchkitapp" (watchOS)
 	Title             string `json:"title"`
 	Subtitle          string `json:"subtitle,omitempty"`
 	Body              string `json:"body"`
@@ -42,7 +43,8 @@ type APNsRelayAlertRequest struct {
 // APNsRelayBackgroundRequest is the JSON contract accepted by /v1/push/background on the Cloudflare APNs relay.
 type APNsRelayBackgroundRequest struct {
 	DeviceToken string `json:"device_token"`
-	Env         string `json:"env"` // "production" | "sandbox"
+	Env         string `json:"env"`                    // "production" | "sandbox"
+	TopicSuffix string `json:"topic_suffix,omitempty"` // "" (iOS) | ".watchkitapp" (watchOS)
 	Action      string `json:"action"`
 	CascadeID   string `json:"cascade_id,omitempty"`
 	GatewayID   string `json:"gateway_id,omitempty"`
@@ -227,6 +229,26 @@ func (c *APNsRelayClient) Send(ctx context.Context, payload PushPayload) error {
 		return c.sendBackground(ctx, targets, payload, cascadeID)
 	}
 
+	if skipSet := targetHashSet(payload.SkipTargetHashes); len(skipSet) > 0 {
+		filtered := make([]APNsAlertTarget, 0, len(targets))
+		skipped := 0
+		for _, t := range targets {
+			if _, skip := skipSet[HashPushTarget("apns", t.Token)]; skip {
+				skipped++
+				continue
+			}
+			filtered = append(filtered, t)
+		}
+		if skipped > 0 {
+			slog.Info("[APNs] ⏭️ Skipped duplicate Hub push for devices already delivered directly by node",
+				"skipped", skipped, "remaining", len(filtered), "cascade_id", shortID(cascadeID))
+		}
+		targets = filtered
+		if len(targets) == 0 {
+			return nil
+		}
+	}
+
 	interruption := "active"
 	if strings.EqualFold(payload.Level, "timeSensitive") || strings.EqualFold(payload.Level, "time-sensitive") {
 		interruption = "time-sensitive"
@@ -236,15 +258,9 @@ func (c *APNsRelayClient) Send(ctx context.Context, payload PushPayload) error {
 
 	collapseID := ""
 	if cascadeID != "" {
-		collapseID = "cascade-" + cascadeID
-		if len(collapseID) > 64 {
-			collapseID = collapseID[:64]
-		}
+		collapseID = sanitizeAPNsCollapseID("cascade-", cascadeID)
 	} else if payload.Category == "quota_alert" && strings.TrimSpace(payload.GatewayID) != "" {
-		collapseID = "quota-" + strings.TrimSpace(payload.GatewayID)
-		if len(collapseID) > 64 {
-			collapseID = collapseID[:64]
-		}
+		collapseID = sanitizeAPNsCollapseID("quota-", payload.GatewayID)
 	}
 
 	cleanTitle := truncateString(SanitizePushText(payload.Title), 80)
@@ -302,9 +318,27 @@ func (c *APNsRelayClient) Send(ctx context.Context, payload PushPayload) error {
 					threadID = "multigravity-" + gw
 				}
 			}
+			if !c.Redact() {
+				payloadSubtitle := ""
+				if payload.LocalizeSubtitle != nil && t.Lang != "" {
+					payloadSubtitle = strings.TrimSpace(payload.LocalizeSubtitle(t.Lang))
+				}
+				if payloadSubtitle == "" {
+					payloadSubtitle = strings.TrimSpace(payload.Subtitle)
+				}
+				if payloadSubtitle != "" {
+					cleanSub := SanitizePushText(payloadSubtitle)
+					if targetSubtitle != "" {
+						targetSubtitle = truncateString(targetSubtitle+" · "+cleanSub, 64)
+					} else {
+						targetSubtitle = truncateString(cleanSub, 64)
+					}
+				}
+			}
 			req := APNsRelayAlertRequest{
 				DeviceToken:       t.Token,
 				Env:               t.Env,
+				TopicSuffix:       t.TopicSuffix,
 				Title:             targetTitle,
 				Subtitle:          targetSubtitle,
 				Body:              targetBody,
@@ -331,6 +365,7 @@ func (c *APNsRelayClient) Send(ctx context.Context, payload PushPayload) error {
 				errCh <- fmt.Errorf("apns alert rejected (%d %s)", resp.Status, resp.Reason)
 				return
 			}
+			recordDeliveredTarget(ctx, HashPushTarget("apns", t.Token))
 			slog.Info(fmt.Sprintf("[APNs] 🚀 推送成功: %s", targetTitle), "device_id", t.DeviceID, "env", t.Env)
 		}(target)
 	}
@@ -362,10 +397,7 @@ func (c *APNsRelayClient) sendBackground(ctx context.Context, targets []APNsAler
 
 	collapseID := ""
 	if cascadeID != "" {
-		collapseID = "dismiss-" + cascadeID
-		if len(collapseID) > 64 {
-			collapseID = collapseID[:64]
-		}
+		collapseID = sanitizeAPNsCollapseID("dismiss-", cascadeID)
 	}
 
 	var (
@@ -391,6 +423,7 @@ func (c *APNsRelayClient) sendBackground(ctx context.Context, targets []APNsAler
 			req := APNsRelayBackgroundRequest{
 				DeviceToken: t.Token,
 				Env:         t.Env,
+				TopicSuffix: t.TopicSuffix,
 				Action:      action,
 				CascadeID:   cascadeID,
 				GatewayID:   strings.TrimSpace(payload.GatewayID),
@@ -752,7 +785,7 @@ func extractCascadeIDFromURL(rawURL string) string {
 func resolveAlertSound(target APNsAlertTarget, payload PushPayload) string {
 	var raw string
 	switch payload.Category {
-	case "antigravity_action", "antigravity_action_high", "antigravity_action_review", "antigravity_proceed":
+	case "antigravity_action", "antigravity_action_high", "antigravity_action_review", "antigravity_action_question", "antigravity_proceed":
 		raw = target.SoundAction
 		if raw == "" {
 			raw = payload.Sound
@@ -760,7 +793,7 @@ func resolveAlertSound(target APNsAlertTarget, payload PushPayload) string {
 		if raw == "" {
 			raw = "alarm"
 		}
-	case "antigravity_complete":
+	case "antigravity_complete", "antigravity_auto_compact":
 		raw = target.SoundComplete
 		if raw == "" {
 			raw = payload.Sound
@@ -768,7 +801,7 @@ func resolveAlertSound(target APNsAlertTarget, payload PushPayload) string {
 		if raw == "" {
 			raw = "glass"
 		}
-	case "antigravity_error", "cockpit_alert", "task_stall_alert", "cache_miss_alert":
+	case "antigravity_error", "antigravity_stall", "cockpit_alert", "task_stall_alert", "cache_miss_alert":
 		raw = target.SoundError
 		if raw == "" {
 			raw = payload.Sound

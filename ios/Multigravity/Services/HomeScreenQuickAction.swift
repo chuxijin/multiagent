@@ -1,15 +1,15 @@
 import Foundation
 import UIKit
 
-/// Static Home Screen Quick Actions declared in `Info.plist`, unified with `multigravity://` URL routing
+/// Static Home Screen Quick Actions declared in `Info.plist`, unified with `multiagent://` URL routing
 /// so Home Screen long-press, Shortcuts, Action Button, and Back Tap share one execution path.
 public enum HomeScreenQuickAction: String, CaseIterable, Sendable {
-    case newChat = "com.ghsaimo.antigravity.shortcut.new-chat"
-    case newWorkspace = "com.ghsaimo.antigravity.shortcut.new-workspace"
-    case camera = "com.ghsaimo.antigravity.shortcut.camera"
-    case scan = "com.ghsaimo.antigravity.shortcut.scan"
+    case newChat = "com.chuxijin.multiagent.shortcut.new-chat"
+    case newWorkspace = "com.chuxijin.multiagent.shortcut.new-workspace"
+    case camera = "com.chuxijin.multiagent.shortcut.camera"
+    case scan = "com.chuxijin.multiagent.shortcut.scan"
 
-    /// Canonical deep-link host (`multigravity://<urlHost>`).
+    /// Canonical deep-link host (`multiagent://<urlHost>`).
     public var urlHost: String {
         switch self {
         case .newChat: return "new-chat"
@@ -20,7 +20,7 @@ public enum HomeScreenQuickAction: String, CaseIterable, Sendable {
     }
 
     public var deepLinkURL: URL {
-        URL(string: "multigravity://\(urlHost)")!
+        URL(string: "multiagent://\(urlHost)")!
     }
 
     public init?(urlHost: String) {

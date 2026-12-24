@@ -65,19 +65,38 @@ public struct CockpitQuotaResponse: Codable, Sendable {
         public let preservedExistingCurrentAccount: Bool
     }
 
+    public func withAccountEpoch(_ newEpoch: UInt64) -> CockpitQuotaResponse {
+        CockpitQuotaResponse(
+            currentAccount: currentAccount,
+            accounts: accounts,
+            updatedAt: updatedAt,
+            source: source,
+            cockpitInstalled: cockpitInstalled,
+            cockpitHint: cockpitHint,
+            refreshStatus: refreshStatus,
+            cooldownRemainingSec: cooldownRemainingSec,
+            accountEpoch: newEpoch
+        )
+    }
+
     /// Merges an incoming `/api/v1/cockpit/quotas` (or `/refresh`) snapshot against the currently displayed one.
-    /// - Drops out-of-order responses from an older `accountEpoch`.
-    /// - When the incoming response has no displayable `currentAccount` under the same epoch (e.g. transient
-    ///   upstream language server timeout), preserves `existing.currentAccount` so the top quota bar does not blink out.
+    /// - Drops overlapping out-of-order responses from an older `accountEpoch` unless `allowEpochReset` is true
+    ///   (indicating the request was initiated strictly after `existing` was already applied, so a smaller
+    ///   `accountEpoch` proves the gateway restarted and reset its counter).
+    /// - When the incoming response has no displayable `currentAccount` under the same epoch (or transiently after
+    ///   a gateway restart), preserves `existing.currentAccount` so the top quota bar does not blink out while
+    ///   updating `accountEpoch` to the incoming baseline.
     /// - When `accountEpoch` advances (real account switch or explicit sign-out), allows clearing stale prior account data.
     public static func mergeIncoming(
         existing: CockpitQuotaResponse?,
-        incoming: CockpitQuotaResponse
+        incoming: CockpitQuotaResponse,
+        allowEpochReset: Bool = false
     ) -> MergeOutcome {
         let existingEpoch = existing?.accountEpoch ?? 0
         let incomingEpoch = incoming.accountEpoch ?? 0
+        let isEpochRegression = existingEpoch > 0 && incomingEpoch > 0 && incomingEpoch < existingEpoch
 
-        if let existing, existingEpoch > 0, incomingEpoch > 0, incomingEpoch < existingEpoch {
+        if let existing, isEpochRegression, !allowEpochReset {
             return MergeOutcome(
                 response: existing,
                 accepted: false,
@@ -637,15 +656,15 @@ public struct CockpitQuotaBucket: Codable, Sendable {
             case (.pl, "d"): localizedUnit = "d"
             case (.pl, "h"): localizedUnit = "h"
             case (.pl, "m"): localizedUnit = "m"
-            case (.ar, "d"): localizedUnit = "d"
-            case (.ar, "h"): localizedUnit = "h"
-            case (.ar, "m"): localizedUnit = "m"
+            case (.ar, "d"): localizedUnit = "ي"
+            case (.ar, "h"): localizedUnit = "س"
+            case (.ar, "m"): localizedUnit = "د"
             case (.uk, "d"): localizedUnit = "д"
             case (.uk, "h"): localizedUnit = "год"
             case (.uk, "m"): localizedUnit = "хв"
-            case (.he, "d"): localizedUnit = "d"
-            case (.he, "h"): localizedUnit = "h"
-            case (.he, "m"): localizedUnit = "m"
+            case (.he, "d"): localizedUnit = "י'"
+            case (.he, "h"): localizedUnit = "ש'"
+            case (.he, "m"): localizedUnit = "ד'"
             case (.ms, "d"): localizedUnit = "hr"
             case (.ms, "h"): localizedUnit = "j"
             case (.ms, "m"): localizedUnit = "m"
@@ -660,12 +679,17 @@ public struct CockpitQuotaBucket: Codable, Sendable {
     }
 
     private nonisolated static let compactDurationRegex = try? NSRegularExpression(
-        pattern: #"(?:<)?(\d+)\s*([dhm])\b"#
+        pattern: #"(?:<)?(\d+)\s*([dhm])(?![A-Za-z])"#
     )
     private nonisolated static let paceDateLock = NSLock()
+    private nonisolated(unsafe) static let paceIsoFracFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
     private nonisolated(unsafe) static let paceIsoFormatter: ISO8601DateFormatter = {
         let f = ISO8601DateFormatter()
-        f.formatOptions = [.withFullDate, .withTime, .withColonSeparatorInTime]
+        f.formatOptions = [.withInternetDateTime]
         return f
     }()
     private nonisolated static let paceFallbackFormatter: DateFormatter = {
@@ -678,11 +702,13 @@ public struct CockpitQuotaBucket: Codable, Sendable {
 
     public func calculateWeeklyPace(totalWindowHours: Double = 168.0) -> WeeklyPaceInfo? {
         guard let rt = resetTime?.trimmingCharacters(in: .whitespacesAndNewlines), !rt.isEmpty else { return nil }
-        let cleanRt = rt.components(separatedBy: ".").first ?? rt
         Self.paceDateLock.lock()
-        let parsedDate = Self.paceIsoFormatter.date(from: cleanRt)
-            ?? Self.paceIsoFormatter.date(from: cleanRt + "Z")
-            ?? Self.paceFallbackFormatter.date(from: cleanRt)
+        let parsedDate: Date? = {
+            if let d = Self.paceIsoFracFormatter.date(from: rt) { return d }
+            if let d = Self.paceIsoFormatter.date(from: rt) { return d }
+            let cleanRt = rt.components(separatedBy: ".").first ?? rt
+            return Self.paceFallbackFormatter.date(from: cleanRt)
+        }()
         Self.paceDateLock.unlock()
         if let date = parsedDate {
             return evaluatePace(date: date, totalWindowHours: totalWindowHours)
@@ -934,6 +960,26 @@ public struct AutoSwitchConfig: Codable, Sendable, Equatable {
     public var debounceSec: Int
     public var cooldownSec: Int
 
+    public init(
+        enabled: Bool = false,
+        targetBucket: String = "gemini_5h",
+        thresholdPercent: Double = 10,
+        waitUntilIdle: Bool = true,
+        strategy: String = "highest_quota",
+        candidates: [String] = [],
+        debounceSec: Int = 15,
+        cooldownSec: Int = 180
+    ) {
+        self.enabled = enabled
+        self.targetBucket = targetBucket
+        self.thresholdPercent = thresholdPercent
+        self.waitUntilIdle = waitUntilIdle
+        self.strategy = strategy
+        self.candidates = candidates
+        self.debounceSec = debounceSec
+        self.cooldownSec = cooldownSec
+    }
+
     enum CodingKeys: String, CodingKey {
         case enabled, strategy, candidates
         case targetBucket = "target_bucket"
@@ -941,6 +987,18 @@ public struct AutoSwitchConfig: Codable, Sendable, Equatable {
         case waitUntilIdle = "wait_until_idle"
         case debounceSec = "debounce_sec"
         case cooldownSec = "cooldown_sec"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+        self.targetBucket = try c.decodeIfPresent(String.self, forKey: .targetBucket) ?? "gemini_5h"
+        self.thresholdPercent = try c.decodeIfPresent(Double.self, forKey: .thresholdPercent) ?? 10
+        self.waitUntilIdle = try c.decodeIfPresent(Bool.self, forKey: .waitUntilIdle) ?? true
+        self.strategy = try c.decodeIfPresent(String.self, forKey: .strategy) ?? "highest_quota"
+        self.candidates = try c.decodeIfPresent([String].self, forKey: .candidates) ?? []
+        self.debounceSec = try c.decodeIfPresent(Int.self, forKey: .debounceSec) ?? 15
+        self.cooldownSec = try c.decodeIfPresent(Int.self, forKey: .cooldownSec) ?? 180
     }
 }
 
@@ -963,6 +1021,18 @@ public struct AutoSwitchStatus: Codable, Sendable, Equatable {
         case lastToRemainingPct = "last_to_remaining_pct"
         case lastSwitchNoticeId = "last_switch_notice_id"
     }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.state = try c.decodeIfPresent(String.self, forKey: .state) ?? "disabled"
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.lastCheckAt = try c.decodeIfPresent(Int64.self, forKey: .lastCheckAt)
+        self.lastSwitchAt = try c.decodeIfPresent(Int64.self, forKey: .lastSwitchAt)
+        self.lastFromEmail = try c.decodeIfPresent(String.self, forKey: .lastFromEmail)
+        self.lastToEmail = try c.decodeIfPresent(String.self, forKey: .lastToEmail)
+        self.lastToRemainingPct = try c.decodeIfPresent(Double.self, forKey: .lastToRemainingPct)
+        self.lastSwitchNoticeId = try c.decodeIfPresent(String.self, forKey: .lastSwitchNoticeId)
+    }
 }
 
 public struct AutoSwitchResponse: Codable, Sendable, Equatable {
@@ -973,6 +1043,13 @@ public struct AutoSwitchResponse: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case config, status
         case cockpitInstalled = "cockpit_installed"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.config = try c.decodeIfPresent(AutoSwitchConfig.self, forKey: .config) ?? AutoSwitchConfig()
+        self.status = try c.decode(AutoSwitchStatus.self, forKey: .status)
+        self.cockpitInstalled = try c.decodeIfPresent(Bool.self, forKey: .cockpitInstalled) ?? false
     }
 }
 
@@ -1234,6 +1311,7 @@ public struct ContextMeterItem: Codable, Sendable, Equatable {
     public let requestedModel: String?
     public let responseModel: String?
     public let lastActivityAt: String?
+    public let lastModelCallAt: String?
     public let sessionSteps: Int?
     public let sessionInputTokens: Int64?
     public let sessionOutputTokens: Int64?
@@ -1283,6 +1361,7 @@ public struct ContextMeterItem: Codable, Sendable, Equatable {
         requestedModel: String? = nil,
         responseModel: String? = nil,
         lastActivityAt: String? = nil,
+        lastModelCallAt: String? = nil,
         sessionSteps: Int? = nil,
         sessionInputTokens: Int64? = nil,
         sessionOutputTokens: Int64? = nil,
@@ -1331,6 +1410,7 @@ public struct ContextMeterItem: Codable, Sendable, Equatable {
         self.requestedModel = requestedModel
         self.responseModel = responseModel
         self.lastActivityAt = lastActivityAt
+        self.lastModelCallAt = lastModelCallAt
         self.sessionSteps = sessionSteps
         self.sessionInputTokens = sessionInputTokens
         self.sessionOutputTokens = sessionOutputTokens
@@ -1429,6 +1509,32 @@ public struct ContextMeterItem: Codable, Sendable, Equatable {
               let lastDate = Self.parseISO8601Date(raw) else { return nil }
         let minutes = Int(now.timeIntervalSince(lastDate) / 60.0)
         return minutes >= 15 ? minutes : nil
+    }
+
+    public enum PromptCacheWarmState: Equatable, Sendable {
+        case warm(remainingSeconds: Int)
+        case cooling(remainingSeconds: Int)
+        case cooled(elapsedSeconds: Int)
+    }
+
+    /// Computes live 5-minute prompt cache warm/TTL state from the last model call (or activity) timestamp.
+    public func promptCacheWarmState(
+        isRunning: Bool,
+        now: Date = Date(),
+        windowSeconds: Int = 300
+    ) -> PromptCacheWarmState? {
+        guard !isRunning, usedTokens > 0, windowSeconds > 0 else { return nil }
+        let raw = (lastModelCallAt?.isEmpty == false ? lastModelCallAt : lastActivityAt)
+        guard let raw, !raw.isEmpty, let lastDate = Self.parseISO8601Date(raw) else { return nil }
+        let elapsed = max(0, Int(now.timeIntervalSince(lastDate)))
+        let remaining = windowSeconds - elapsed
+        if remaining > 60 {
+            return .warm(remainingSeconds: remaining)
+        } else if remaining > 0 {
+            return .cooling(remainingSeconds: remaining)
+        } else {
+            return .cooled(elapsedSeconds: elapsed)
+        }
     }
 
     public func hasCacheWarning(

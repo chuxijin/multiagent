@@ -7,6 +7,7 @@ import android.net.Uri
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.RemoteInput
 import com.antigravity.mobile.MainActivity
 import com.antigravity.mobile.R
 import com.antigravity.mobile.ui.util.loc
@@ -140,8 +141,10 @@ class AntigravityMessagingService : FirebaseMessagingService() {
         val lowerCat = category.lowercase()
         val interactionType = data["interactionType"]?.trim()?.lowercase().orEmpty()
         val isHighRiskApproval = lowerCat == "antigravity_action_high"
-        val isReviewOnlyApproval = isReviewOnlyNotificationCategory(lowerCat, interactionType)
-        val isStandardApproval = !isReviewOnlyApproval &&
+        val isQuickReplyQuestion = isQuickReplyQuestionCategory(lowerCat)
+        val isAutoCompactSuggestion = isAutoCompactSuggestionCategory(lowerCat)
+        val isReviewOnlyApproval = !isQuickReplyQuestion && isReviewOnlyNotificationCategory(lowerCat, interactionType)
+        val isStandardApproval = !isReviewOnlyApproval && !isQuickReplyQuestion &&
             (lowerCat == "antigravity_action" || lowerCat == "antigravity_proceed")
 
         val publicNotif = NotificationCompat.Builder(applicationContext, channelId)
@@ -208,7 +211,26 @@ class AntigravityMessagingService : FirebaseMessagingService() {
             )
         }
         if (!cascadeId.isNullOrBlank()) {
-            if (isReviewOnlyApproval) {
+            if (isQuickReplyQuestion) {
+                // Single-question AskQuestion exposes an authenticated RemoteInput quick reply alongside "Review in App".
+                val remoteInput = RemoteInput.Builder(NotificationActionReceiver.KEY_TEXT_REPLY)
+                    .setLabel("输入回复内容...".loc)
+                    .build()
+                val replyIntent = NotificationActionReceiver.buildMutableReplyPendingIntent(
+                    applicationContext,
+                    cascadeId = cascadeId,
+                    alertNotifId = notifId,
+                    gatewayId = gatewayId,
+                    expectedStepIndex = expectedStepIndex
+                )
+                val replyAction = NotificationCompat.Action.Builder(0, "回复".loc, replyIntent)
+                    .addRemoteInput(remoteInput)
+                    .setAuthenticationRequired(true)
+                    .setAllowGeneratedReplies(false)
+                    .build()
+                builder.addAction(replyAction)
+                builder.addAction(0, "打开核验".loc, pendingIntent)
+            } else if (isReviewOnlyApproval) {
                 // Interactive questions / workflow reviews / elicitations must open the app;
                 // never attach background Allow/Reject actions to the notification banner.
                 builder.addAction(0, "打开核验".loc, pendingIntent)
@@ -255,6 +277,19 @@ class AntigravityMessagingService : FirebaseMessagingService() {
                         )
                     )
                 )
+            } else if (isAutoCompactSuggestion) {
+                builder.addAction(
+                    NotificationActionReceiver.buildAuthenticatedAction(
+                        title = "立即压缩".loc,
+                        pendingIntent = NotificationActionReceiver.buildPendingIntent(
+                            applicationContext,
+                            NotificationActionReceiver.ACTION_COMPACT_NOW,
+                            cascadeId,
+                            alertNotifId = notifId,
+                            gatewayId = gatewayId
+                        )
+                    )
+                )
             }
         }
 
@@ -279,6 +314,18 @@ class AntigravityMessagingService : FirebaseMessagingService() {
     companion object {
         private val ALLOWED_PUSH_DEEPLINK_SCHEMES = setOf("antigravity", "multigravity")
         private val ALLOWED_PUSH_DEEPLINK_HOSTS = setOf("cascade", "session", "quota", "conversations", "home")
+
+        /**
+         * Returns true when a push notification represents a single-question AskQuestion
+         * eligible for authenticated lock-screen RemoteInput quick reply.
+         */
+        internal fun isQuickReplyQuestionCategory(category: String?): Boolean {
+            return category?.trim()?.equals("antigravity_action_question", ignoreCase = true) == true
+        }
+
+        internal fun isAutoCompactSuggestionCategory(category: String?): Boolean {
+            return category?.trim()?.equals("antigravity_auto_compact", ignoreCase = true) == true
+        }
 
         /**
          * Returns true when a push notification represents an interaction that must be reviewed

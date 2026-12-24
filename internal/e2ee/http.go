@@ -50,26 +50,26 @@ func relayPayloadTooLargeMessage(r *http.Request) string {
 	lang := resolveE2EERequestLang(r)
 	return i18n.T20For(
 		lang,
-		"当前通过中继连接，单文件上限 64MB（局域网直连最高支持 200MB）",
-		"目前透過中繼連線，單檔案上限 64MB（區域網路直連最高支援 200MB）",
-		"Connected via relay: 64 MB per-file limit (up to 200 MB over direct LAN).",
-		"リレー経由で接続中です。1 ファイルの上限は 64MB です（LAN 直接接続時は最大 200MB）。",
-		"Aktarım üzerinden bağlı: dosya başına 64 MB sınırı (doğrudan LAN bağlantısında en fazla 200 MB).",
-		"Đang kết nối qua Relay: giới hạn 64 MB mỗi tệp (tối đa 200 MB qua mạng LAN trực tiếp).",
-		"릴레이 연결 중에는 파일당 64 MB 제한이 적용됩니다 (LAN 직접 연결 시 최대 200 MB).",
-		"Conectado via relay: limite de 64 MB por arquivo (até 200 MB via LAN direta).",
-		"Подключение через Relay: лимит 64 МБ на файл (до 200 МБ при прямом подключении по LAN).",
-		"Conectado por relay: límite de 64 MB por archivo (hasta 200 MB por LAN directa).",
-		"Über Relay verbunden: Limit von 64 MB pro Datei (bis zu 200 MB über direktes LAN).",
-		"Connecté via Relay : limite de 64 Mo par fichier (jusqu'à 200 Mo en LAN direct).",
-		"Terhubung melalui Relay: batas 64 MB per file (hingga 200 MB melalui LAN langsung).",
-		"เชื่อมต่อผ่าน Relay: จำกัดขนาดไฟล์ละ 64 MB (สูงสุด 200 MB เมื่อเชื่อมต่อ LAN โดยตรง)",
-		"Connesso tramite Relay: limite di 64 MB per file (fino a 200 MB su LAN diretta).",
-		"Połączono przez Relay: limit 64 MB na plik (do 200 MB w bezpośredniej sieci LAN).",
-		"متصل عبر Relay: الحد الأقصى 64 MB لكل ملف (حتى 200 MB عبر اتصال LAN المباشر).",
-		"Підключено через Relay: обмеження 64 МБ на файл (до 200 МБ через пряму LAN).",
-		"מחובר דרך Relay: מגבלת 64 MB לקובץ (עד 200 MB בחיבור LAN ישיר).",
-		"Disambungkan melalui Relay: had 64 MB setiap fail (sehingga 200 MB melalui LAN terus).",
+		"当前通过中继连接，单文件上限 128MB（局域网直连最高支持 200MB）",
+		"目前透過中繼連線，單檔案上限 128MB（區域網路直連最高支援 200MB）",
+		"Connected via relay: 128 MB per-file limit (up to 200 MB over direct LAN).",
+		"リレー経由で接続中です。1 ファイルの上限は 128MB です（LAN 直接接続時は最大 200MB）。",
+		"Aktarım üzerinden bağlı: dosya başına 128 MB sınırı (doğrudan LAN bağlantısında en fazla 200 MB).",
+		"Đang kết nối qua Relay: giới hạn 128 MB mỗi tệp (tối đa 200 MB qua mạng LAN trực tiếp).",
+		"릴레이 연결 중에는 파일당 128 MB 제한이 적용됩니다 (LAN 직접 연결 시 최대 200 MB).",
+		"Conectado via relay: limite de 128 MB por arquivo (até 200 MB via LAN direta).",
+		"Подключение через Relay: лимит 128 МБ на файл (до 200 МБ при прямом подключении по LAN).",
+		"Conectado por relay: límite de 128 MB por archivo (hasta 200 MB por LAN directa).",
+		"Über Relay verbunden: Limit von 128 MB pro Datei (bis zu 200 MB über direktes LAN).",
+		"Connecté via Relay : limite de 128 Mo par fichier (jusqu'à 200 Mo en LAN direct).",
+		"Terhubung melalui Relay: batas 128 MB per file (hingga 200 MB melalui LAN langsung).",
+		"เชื่อมต่อผ่าน Relay: จำกัดขนาดไฟล์ละ 128 MB (สูงสุด 200 MB เมื่อเชื่อมต่อ LAN โดยตรง)",
+		"Connesso tramite Relay: limite di 128 MB per file (fino a 200 MB su LAN diretta).",
+		"Połączono przez Relay: limit 128 MB na plik (do 200 MB w bezpośredniej sieci LAN).",
+		"متصل عبر Relay: الحد الأقصى 128 MB لكل ملف (حتى 200 MB عبر اتصال LAN المباشر).",
+		"Підключено через Relay: обмеження 128 МБ на файл (до 200 МБ через пряму LAN).",
+		"מחובר דרך Relay: מגבלת 128 MB לקובץ (עד 200 MB בחיבור LAN ישיר).",
+		"Disambungkan melalui Relay: had 128 MB setiap fail (sehingga 200 MB melalui LAN terus).",
 	)
 }
 
@@ -77,33 +77,33 @@ func buildRelayResponseTooLargeBody(r *http.Request) []byte {
 	lang := resolveE2EERequestLang(r)
 	msg := i18n.T20For(
 		lang,
-		"文件超过中继 64MB 限制：免费中继带宽由大家共享，为避免大文件占满通道影响消息响应，请切换局域网或 VPN 直连后预览或下载，感谢理解。",
-		"檔案超過中繼 64MB 限制：免費中繼頻寬由大家共享，為避免大檔案佔滿通道影響訊息回應，請切換區域網路或 VPN 直連後預覽或下載，感謝理解。",
-		"File exceeds the 64 MB relay limit. Free relay bandwidth is shared by all users—please switch to LAN or VPN direct connection to preview or download large files.",
-		"ファイルが中継の 64MB 上限を超えています。無料中継帯域は全ユーザーで共有されるため、大容量ファイルは LAN または VPN 直接接続でプレビュー・ダウンロードしてください。",
-		"Dosya 64 MB aktarım sınırını aşıyor. Ücretsiz aktarım bant genişliği tüm kullanıcılarla paylaşılır; büyük dosyalar için lütfen LAN veya VPN doğrudan bağlantısına geçin.",
-		"Tệp vượt quá giới hạn 64 MB của Relay. Băng thông Relay miễn phí được dùng chung — hãy chuyển sang kết nối LAN hoặc VPN trực tiếp để xem trước hoặc tải tệp lớn.",
-		"파일이 릴레이 64 MB 제한을 초과했어요. 무료 릴레이 대역폭은 모든 사용자가 함께 쓰므로 대용량 파일은 LAN 또는 VPN 직접 연결로 미리보거나 다운로드해 주세요.",
-		"O arquivo excede o limite de 64 MB do relay. A banda do relay gratuito é compartilhada — use conexão direta via LAN ou VPN para visualizar ou baixar arquivos grandes.",
-		"Файл превышает лимит Relay 64 МБ. Бесплатный канал Relay общий — для просмотра или загрузки крупных файлов переключитесь на прямое подключение по LAN или VPN.",
-		"El archivo supera el límite de 64 MB del relay. El ancho de banda gratuito es compartido: usa una conexión directa por LAN o VPN para previsualizar o descargar archivos grandes.",
+		"文件超过中继 128MB 限制：免费中继带宽由大家共享，为避免大文件占满通道影响消息响应，请切换局域网或 VPN 直连后预览或下载，感谢理解。",
+		"檔案超過中繼 128MB 限制：免費中繼頻寬由大家共享，為避免大檔案佔滿通道影響訊息回應，請切換區域網路或 VPN 直連後預覽或下載，感謝理解。",
+		"File exceeds the 128 MB relay limit. Free relay bandwidth is shared by all users—please switch to LAN or VPN direct connection to preview or download large files.",
+		"ファイルが中継の 128MB 上限を超えています。無料中継帯域は全ユーザーで共有されるため、大容量ファイルは LAN または VPN 直接接続でプレビュー・ダウンロードしてください。",
+		"Dosya 128 MB aktarım sınırını aşıyor. Ücretsiz aktarım bant genişliği tüm kullanıcılarla paylaşılır; büyük dosyalar için lütfen LAN veya VPN doğrudan bağlantısına geçin.",
+		"Tệp vượt quá giới hạn 128 MB của Relay. Băng thông Relay miễn phí được dùng chung — hãy chuyển sang kết nối LAN hoặc VPN trực tiếp để xem trước hoặc tải tệp lớn.",
+		"파일이 릴레이 128 MB 제한을 초과했어요. 무료 릴레이 대역폭은 모든 사용자가 함께 쓰므로 대용량 파일은 LAN 또는 VPN 직접 연결로 미리보거나 다운로드해 주세요.",
+		"O arquivo excede o limite de 128 MB do relay. A banda do relay gratuito é compartilhada — use conexão direta via LAN ou VPN para visualizar ou baixar arquivos grandes.",
+		"Файл превышает лимит Relay 128 МБ. Бесплатный канал Relay общий — для просмотра или загрузки крупных файлов переключитесь на прямое подключение по LAN или VPN.",
+		"El archivo supera el límite de 128 MB del relay. El ancho de banda gratuito es compartido: usa una conexión directa por LAN o VPN para previsualizar o descargar archivos grandes.",
 		"Die Datei überschreitet das 64-MB-Relay-Limit. Kostenlose Relay-Bandbreite wird geteilt — bitte für große Dateien auf eine direkte LAN- oder VPN-Verbindung wechseln.",
-		"Le fichier dépasse la limite de 64 Mo du Relay. La bande passante gratuite du Relay est partagée — passez en connexion directe LAN ou VPN pour prévisualiser ou télécharger des fichiers volumineux.",
-		"File melebihi batas Relay 64 MB. Bandwidth Relay gratis dipakai bersama — silakan beralih ke koneksi langsung LAN atau VPN untuk pratinjau atau mengunduh file besar.",
-		"ไฟล์มีขนาดเกินขีดจำกัด Relay 64 MB แบนด์วิดท์ Relay ฟรีใช้งานร่วมกัน โปรดสลับไปเชื่อมต่อ LAN หรือ VPN โดยตรงเพื่อดูตัวอย่างหรือดาวน์โหลดไฟล์ขนาดใหญ่",
-		"Il file supera il limite Relay di 64 MB. La banda gratuita del Relay è condivisa tra tutti gli utenti: passa a una connessione diretta LAN o VPN per visualizzare in anteprima o scaricare file di grandi dimensioni.",
-		"Plik przekracza limit 64 MB dla Relay. Darmowe pasmo Relay jest współdzielone — przełącz się na bezpośrednie połączenie LAN lub VPN, aby wyświetlić podgląd lub pobrać duże pliki.",
-		"يتجاوز الملف حد Relay البالغ 64 MB. نطاق Relay المجاني مشترك بين جميع المستخدمين — يرجى التبديل إلى LAN أو اتصال VPN مباشر لمعاينة الملفات الكبيرة أو تنزيلها.",
-		"Файл перевищує обмеження Relay у 64 МБ. Безкоштовна смуга Relay є спільною для всіх користувачів — перейдіть на пряме підключення LAN або VPN, щоб переглянути чи завантажити великі файли.",
-		"הקובץ חורג ממגבלת 64 MB של ה-Relay. רוחב הפס החינמי של ה-Relay משותף לכל המשתמשים — עברו לחיבור LAN או VPN ישיר כדי לצפות בתצוגה מקדימה או להוריד קבצים גדולים.",
-		"Fail melebihi had Relay 64 MB. Jalur lebar Relay percuma dikongsi oleh semua pengguna — sila tukar kepada sambungan terus LAN atau VPN untuk pratonton atau muat turun fail besar.",
+		"Le fichier dépasse la limite de 128 Mo du Relay. La bande passante gratuite du Relay est partagée — passez en connexion directe LAN ou VPN pour prévisualiser ou télécharger des fichiers volumineux.",
+		"File melebihi batas Relay 128 MB. Bandwidth Relay gratis dipakai bersama — silakan beralih ke koneksi langsung LAN atau VPN untuk pratinjau atau mengunduh file besar.",
+		"ไฟล์มีขนาดเกินขีดจำกัด Relay 128 MB แบนด์วิดท์ Relay ฟรีใช้งานร่วมกัน โปรดสลับไปเชื่อมต่อ LAN หรือ VPN โดยตรงเพื่อดูตัวอย่างหรือดาวน์โหลดไฟล์ขนาดใหญ่",
+		"Il file supera il limite Relay di 128 MB. La banda gratuita del Relay è condivisa tra tutti gli utenti: passa a una connessione diretta LAN o VPN per visualizzare in anteprima o scaricare file di grandi dimensioni.",
+		"Plik przekracza limit 128 MB dla Relay. Darmowe pasmo Relay jest współdzielone — przełącz się na bezpośrednie połączenie LAN lub VPN, aby wyświetlić podgląd lub pobrać duże pliki.",
+		"يتجاوز الملف حد Relay البالغ 128 MB. نطاق Relay المجاني مشترك بين جميع المستخدمين — يرجى التبديل إلى LAN أو اتصال VPN مباشر لمعاينة الملفات الكبيرة أو تنزيلها.",
+		"Файл перевищує обмеження Relay у 128 МБ. Безкоштовна смуга Relay є спільною для всіх користувачів — перейдіть на пряме підключення LAN або VPN, щоб переглянути чи завантажити великі файли.",
+		"הקובץ חורג ממגבלת 128 MB של ה-Relay. רוחב הפס החינמי של ה-Relay משותף לכל המשתמשים — עברו לחיבור LAN או VPN ישיר כדי לצפות בתצוגה מקדימה או להוריד קבצים גדולים.",
+		"Fail melebihi had Relay 128 MB. Jalur lebar Relay percuma dikongsi oleh semua pengguna — sila tukar kepada sambungan terus LAN atau VPN untuk pratonton atau muat turun fail besar.",
 	)
 	b, err := json.Marshal(map[string]string{
 		"error":   "relay_response_too_large",
 		"message": msg,
 	})
 	if err != nil {
-		return []byte(`{"error":"relay_response_too_large","message":"File exceeds the 64 MB relay limit."}`)
+		return []byte(`{"error":"relay_response_too_large","message":"File exceeds the 128 MB relay limit."}`)
 	}
 	return b
 }
@@ -132,15 +132,15 @@ const (
 	flateLevel       = 4 // fast speed + strong JSON compression (~4.5x-8x smaller than base64 JSON)
 	wsCompressedFlag = byte(0x80)
 
-	// MaxRelayPayloadBytes is the maximum plaintext upload/download payload size permitted over the relay pool (64 MiB).
-	MaxRelayPayloadBytes = 64 << 20
+	// MaxRelayPayloadBytes is the maximum plaintext upload/download payload size permitted over the relay pool (128 MiB).
+	MaxRelayPayloadBytes = 128 << 20
 	// RelayEnvelopeHeadroom reserves 64 KiB for binary v2 request metadata + AES-256-GCM nonce/tag
-	// so an exact 64 MiB file never trips the outer encrypted RPC ceiling.
+	// so an exact 128 MiB file never trips the outer encrypted RPC ceiling.
 	RelayEnvelopeHeadroom = 64 << 10
 	// MaxEncryptedRPCBytes is the outer encrypted HTTP body ceiling for POST /api/v1/e2ee/rpc.
 	MaxEncryptedRPCBytes = MaxRelayPayloadBytes + RelayEnvelopeHeadroom
 	// MaxRelayResponseBytes is the default in-memory OOM ceiling for buffered E2EE RPC responses.
-	MaxRelayResponseBytes = 64 << 20
+	MaxRelayResponseBytes = 128 << 20
 )
 
 var flateWriterPool = sync.Pool{
@@ -474,7 +474,7 @@ type Handler struct {
 	PairDispatcher   func(rawPairBody []byte, clientPubB64 string, outerReq *http.Request) (pairRespJSON []byte, deviceID string, status int, err error)
 	ReplayGuard      *ReplayGuard
 	StrictReplay     bool
-	MaxResponseBytes int // optional override for testing; defaults to MaxRelayResponseBytes (64 MiB)
+	MaxResponseBytes int // optional override for testing; defaults to MaxRelayResponseBytes (128 MiB)
 
 	// Optional pre-handshake and RPC resource budget overrides (0 = secure default; < 0 = disabled).
 	PairRateLimitPerIP       int   // default 12/min per IP (IPv6 /64 normalized)
@@ -749,8 +749,8 @@ func (h *Handler) HandleRPC(w http.ResponseWriter, r *http.Request) {
 		writeE2EEError(w, http.StatusUnauthorized, "unknown_e2ee_device")
 		return
 	}
-	if !h.allowDecryptAttempt(r, deviceID) {
-		w.Header().Set("Retry-After", "60")
+	if allowed, retryAfterSec := h.allowDecryptAttemptWithRetryAfter(r, deviceID); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 		writeE2EEError(w, http.StatusTooManyRequests, "e2ee_decrypt_rate_limited")
 		return
 	}
@@ -797,7 +797,7 @@ func (h *Handler) HandleRPC(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if h.rpcLargeBudget != nil && r.ContentLength < 0 {
 		// Unknown/chunked body length: read up to 1 MiB + 1 byte first so small RPCs pay zero budget overhead,
-		// and enforce the global large-body concurrency/byte budget before buffering the remaining up to 64 MiB.
+		// and enforce the global large-body concurrency/byte budget before buffering the remaining up to 128 MiB.
 		prefix, pErr := io.ReadAll(io.LimitReader(r.Body, largeRPCBodyThreshold+1))
 		if pErr != nil {
 			err = pErr
@@ -925,7 +925,7 @@ func (h *Handler) HandleRPC(w http.ResponseWriter, r *http.Request) {
 	// Preserve IsRelayTransport on innerCtx (so LAN-only guards like hub node pairing remain enforced),
 	// and explicitly mark the inner request as E2EE-decrypted so handlers like /desktop know it came
 	// through the authenticated AES-256-GCM envelope rather than plaintext relay HTTP.
-	// Read-only methods propagate outer client cancellation to avoid buffering 64 MiB responses after disconnect;
+	// Read-only methods propagate outer client cancellation to avoid buffering 128 MiB responses after disconnect;
 	// mutating methods stay detached from transient socket cancellation once accepted.
 	upperMethod := strings.ToUpper(innerMethod)
 	baseCtx := r.Context()

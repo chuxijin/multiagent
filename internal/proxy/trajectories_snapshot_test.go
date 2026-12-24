@@ -420,3 +420,65 @@ func TestFetchAllTrajectoriesEntries_FastPathLazilyParsesBodyOnlySnapshot(t *tes
 		t.Fatalf("expected lazily built parsed index with 1 entry, got %+v", idx)
 	}
 }
+
+func TestIsRawSummaryFresher_PromotesTerminalStatusOverStuckRunning(t *testing.T) {
+	tMod := "2026-12-22T15:00:00Z"
+	tOlder := "2026-12-22T14:59:59Z"
+	tViewNew := "2026-12-22T15:01:00Z"
+
+	stuckRunning := json.RawMessage(`{"summary":"Deploy","stepCount":12,"status":"CASCADE_RUN_STATUS_RUNNING","lastModifiedTime":"` + tMod + `","backgroundTaskCount":1,"notFullyIdle":true,"annotations":{"title":"Custom Deploy","lastUserViewTime":"` + tViewNew + `"}}`)
+
+	for _, terminalStatus := range []string{
+		"CASCADE_RUN_STATUS_IDLE",
+		"CASCADE_RUN_STATUS_COMPLETED",
+		"CASCADE_RUN_STATUS_FAILED",
+		"CASCADE_RUN_STATUS_CANCELED",
+		"CASCADE_RUN_STATUS_WAITING_FOR_USER",
+	} {
+		cand := json.RawMessage(`{"summary":"Deploy","stepCount":12,"status":"` + terminalStatus + `","lastModifiedTime":"` + tMod + `"}`)
+		if !isRawSummaryFresher(cand, stuckRunning) {
+			t.Fatalf("expected fresh %s summary at equal timestamp/stepCount to replace stuck RUNNING", terminalStatus)
+		}
+		merged := preserveRicherStreamFields(cand, stuckRunning)
+		if strings.Contains(string(merged), `"notFullyIdle"`) || strings.Contains(string(merged), `"backgroundTaskCount"`) {
+			t.Fatalf("must not carry stale RUNNING stream fields onto %s summary: %s", terminalStatus, string(merged))
+		}
+		if !strings.Contains(string(merged), `"Custom Deploy"`) || !strings.Contains(string(merged), tViewNew) {
+			t.Fatalf("expected custom title and fresher lastUserViewTime preserved on %s transition: %s", terminalStatus, string(merged))
+		}
+	}
+
+	// Empty status must not override RUNNING.
+	candEmptyStatus := json.RawMessage(`{"summary":"Deploy","stepCount":12,"lastModifiedTime":"` + tMod + `"}`)
+	if isRawSummaryFresher(candEmptyStatus, stuckRunning) {
+		t.Fatalf("candidate with empty status must not override RUNNING")
+	}
+
+	// Strictly older timestamp or lower stepCount must still be rejected.
+	candOlderTime := json.RawMessage(`{"summary":"Deploy","stepCount":12,"status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"` + tOlder + `"}`)
+	if isRawSummaryFresher(candOlderTime, stuckRunning) {
+		t.Fatalf("older IDLE candidate must not override newer RUNNING summary")
+	}
+	candLowerSteps := json.RawMessage(`{"summary":"Deploy","stepCount":11,"status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"` + tMod + `"}`)
+	if isRawSummaryFresher(candLowerSteps, stuckRunning) {
+		t.Fatalf("lower-step IDLE candidate must not override higher-step RUNNING summary")
+	}
+}
+
+func TestIsRawSummaryFresher_PromotesSummaryMatchingPatchedAnnotationTitle(t *testing.T) {
+	tMod := "2026-12-23T06:00:00Z"
+	// Existing cached summary had annotations.title patched locally from Desktop .pbtxt while
+	// summary still holds the stale initial user prompt.
+	existingPatched := json.RawMessage(`{"summary":"帮我排查一下本地网络代理分流规则为什么可以正常访问目标服务。","stepCount":2,"status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"` + tMod + `","annotations":{"title":"Proxy Routing Availability Check"}}`)
+	candCaughtUp := json.RawMessage(`{"summary":"Proxy Routing Availability Check","stepCount":2,"status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"` + tMod + `","annotations":{"title":"Proxy Routing Availability Check"}}`)
+	if !isRawSummaryFresher(candCaughtUp, existingPatched) {
+		t.Fatalf("expected GAT summary catching up to match patched annotations.title to be considered fresher")
+	}
+
+	// Genuine manual rename: candidate summary does NOT match existing annotations.title.
+	existingManual := json.RawMessage(`{"summary":"Auto Generated Summary","stepCount":2,"status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"` + tMod + `","annotations":{"title":"My Custom Title"}}`)
+	candDivergent := json.RawMessage(`{"summary":"Some Other Summary","stepCount":2,"status":"CASCADE_RUN_STATUS_IDLE","lastModifiedTime":"` + tMod + `","annotations":{"title":"My Custom Title"}}`)
+	if isRawSummaryFresher(candDivergent, existingManual) {
+		t.Fatalf("must not treat divergent equal-timestamp GAT summary as fresher over existing custom title")
+	}
+}

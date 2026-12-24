@@ -33,10 +33,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -45,6 +47,7 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -66,6 +69,7 @@ import kotlinx.coroutines.withContext
 
 @Composable
 fun BrowserViewerDialog(
+    cascadeId: String? = null,
     initialUrl: String? = null,
     initialTabId: String? = null,
     onDismiss: () -> Unit
@@ -74,6 +78,7 @@ fun BrowserViewerDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val api = ApiClient.defaultInstance
+    val effectiveCascadeId = remember(cascadeId) { sanitizeBrowserCascadeId(cascadeId) }
 
     var tabs by remember { mutableStateOf<List<BrowserViewerTab>>(emptyList()) }
     var activeTab by remember { mutableStateOf<BrowserViewerTab?>(null) }
@@ -88,10 +93,11 @@ fun BrowserViewerDialog(
     var isLoading by remember { mutableStateOf(true) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var emptyReasonMessage by remember { mutableStateOf<String?>(null) }
     var showTabMenu by remember { mutableStateOf(false) }
 
     suspend fun pullSingleFrame(sid: String, tid: String) {
-        api?.fetchBrowserFrame(sid, tid)?.onSuccess { resp ->
+        api?.fetchBrowserFrame(sid, tid, cascadeId = effectiveCascadeId)?.onSuccess { resp ->
             resp.tab?.let { t ->
                 activeTab = t
                 if (!t.url.isNullOrBlank() && urlInput.isBlank()) urlInput = t.url
@@ -124,11 +130,11 @@ fun BrowserViewerDialog(
         controlToken?.let { return it }
         val sid = sessionId ?: return null
         val tid = activeTab?.tabId ?: return null
-        val res = api?.takeoverBrowserTab(sid, tid, leaseSeconds = 90)?.getOrNull()
+        val res = api?.takeoverBrowserTab(sid, tid, cascadeId = effectiveCascadeId, leaseSeconds = 90)?.getOrNull()
         val tok = res?.controlToken?.takeIf { it.isNotBlank() }
         if (tok != null) {
             controlToken = tok
-            statusNotice = "已接管宿主浏览器控制权".loc
+            statusNotice = "已接管内置浏览器控制权".loc
         } else {
             errorMessage = res?.error ?: "接管浏览器失败".loc
         }
@@ -154,6 +160,7 @@ fun BrowserViewerDialog(
             tabId = tid,
             controlToken = tok,
             action = action,
+            cascadeId = effectiveCascadeId,
             url = url,
             inputKind = inputKind,
             xPx = xPx,
@@ -177,29 +184,60 @@ fun BrowserViewerDialog(
         }
         isLoading = true
         errorMessage = null
+        emptyReasonMessage = null
+        statusNotice = null
         val prevSid = sessionId
         val prevTid = activeTab?.tabId
+        if (!prevTid.isNullOrBlank() && targetTabId != null && targetTabId != prevTid) {
+            frameBitmap = null
+        }
         if (!prevSid.isNullOrBlank() && !prevTid.isNullOrBlank()) {
-            controlToken?.let { api.releaseBrowserControl(prevSid, prevTid, it) }
+            controlToken?.let { api.releaseBrowserControl(prevSid, prevTid, it, cascadeId = effectiveCascadeId) }
             api.closeBrowserView(prevSid, prevTid)
         }
         controlToken = null
         sessionId = null
 
-        val tabsRes = api.fetchBrowserTabs().getOrNull()
-        if (tabsRes != null) {
-            tabs = tabsRes.tabs
+        if (effectiveCascadeId == null) {
+            frameBitmap = null
+            emptyReasonMessage = "请先进入一个具体对话，再接管该对话的内置浏览器标签页".loc
+            isLoading = false
+            return
+        }
+
+        val tabsResult = api.fetchBrowserTabs(cascadeId = effectiveCascadeId)
+        val tabsRes = tabsResult.getOrElse { err ->
+            errorMessage = err.message ?: "无法打开远程浏览器视图".loc
+            isLoading = false
+            return
+        }
+        if (tabsRes.needsConversation) {
+            frameBitmap = null
+            emptyReasonMessage = "请先进入一个具体对话，再接管该对话的内置浏览器标签页".loc
+            isLoading = false
+            return
+        }
+        tabs = tabsRes.tabs
+        if (tabs.isEmpty()) {
+            frameBitmap = null
+            emptyReasonMessage = if (tabsRes.hasBrowserHost) {
+                "当前对话暂无可接管的内置浏览器标签页，请先让 Agent 在 Antigravity 内置浏览器中打开网页（不支持系统 Chrome/Safari）".loc
+            } else {
+                "桌面端尚未启用内置浏览器远程流（需保持 Antigravity 窗口开启，且账号已开通远程浏览器流功能）".loc
+            }
+            isLoading = false
+            return
         }
         val chosenId = targetTabId?.takeIf { it.isNotBlank() }
             ?: tabs.firstOrNull { it.active == true }?.tabId
             ?: tabs.firstOrNull()?.tabId
-        val openRes = api.openBrowserView(tabId = chosenId, leaseSeconds = 60).getOrElse { err ->
+        val openRes = api.openBrowserView(cascadeId = effectiveCascadeId, tabId = chosenId, leaseSeconds = 60).getOrElse { err ->
             errorMessage = err.message ?: "无法打开远程浏览器视图".loc
             isLoading = false
             return
         }
         if (!openRes.ok || openRes.sessionId.isNullOrBlank()) {
-            errorMessage = openRes.error ?: "宿主浏览器未启动或无可用标签页".loc
+            errorMessage = openRes.error ?: "内置浏览器未启动或无可用标签页".loc
             isLoading = false
             return
         }
@@ -244,7 +282,7 @@ fun BrowserViewerDialog(
                 com.antigravity.mobile.MultigravityApplication.appScope.launch {
                     kotlinx.coroutines.withTimeoutOrNull(5_000L) {
                         if (!tok.isNullOrBlank()) {
-                            runCatching { api?.releaseBrowserControl(sid, tid, tok) }
+                            runCatching { api?.releaseBrowserControl(sid, tid, tok, cascadeId = effectiveCascadeId) }
                         }
                         runCatching { api?.closeBrowserView(sid, tid) }
                     }
@@ -298,14 +336,19 @@ fun BrowserViewerDialog(
                     ) {
                         Icon(Icons.Default.Refresh, contentDescription = null, tint = colors.textSecondary, modifier = Modifier.size(18.dp))
                     }
-                    OutlinedTextField(
-                        value = urlInput,
-                        onValueChange = { urlInput = it },
-                        singleLine = true,
-                        placeholder = { Text("https://...", fontSize = 12.sp) },
-                        textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, fontFamily = FontFamily.Monospace),
-                        modifier = Modifier.weight(1f).height(46.dp)
-                    )
+                    val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+                    Box(modifier = Modifier.weight(1f)) {
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                            OutlinedTextField(
+                                value = urlInput,
+                                onValueChange = { urlInput = it },
+                                singleLine = true,
+                                placeholder = { Text("https://...", fontSize = 12.sp) },
+                                textStyle = LocalTextStyle.current.copy(fontSize = 12.sp, fontFamily = FontFamily.Monospace),
+                                modifier = Modifier.fillMaxWidth().height(46.dp)
+                            )
+                        }
+                    }
                     IconButton(
                         onClick = {
                             val target = urlInput.trim()
@@ -317,7 +360,12 @@ fun BrowserViewerDialog(
                         },
                         modifier = Modifier.size(34.dp)
                     ) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = "跳转".loc, tint = colors.accentIndigo)
+                        Icon(
+                            Icons.Default.PlayArrow,
+                            contentDescription = "跳转".loc,
+                            tint = colors.accentIndigo,
+                            modifier = Modifier.graphicsLayer { scaleX = if (isRtl) -1f else 1f }
+                        )
                     }
                     if (tabs.size > 1) {
                         Box {
@@ -359,7 +407,7 @@ fun BrowserViewerDialog(
                             text = errorMessage ?: statusNotice.orEmpty(),
                             fontSize = 11.5.sp,
                             color = if (errorMessage != null) colors.accentRed else colors.accentIndigo,
-                            maxLines = 2,
+                            maxLines = 4,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
@@ -377,12 +425,12 @@ fun BrowserViewerDialog(
                     if (isLoading && bmp == null) {
                         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             CircularProgressIndicator(color = colors.accentIndigo, modifier = Modifier.size(28.dp))
-                            Text("正在连接宿主浏览器画面...".loc, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                            Text("正在连接内置浏览器画面...".loc, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
                         }
                     } else if (bmp != null) {
                         Image(
                             bitmap = bmp,
-                            contentDescription = "宿主浏览器实时画面".loc,
+                            contentDescription = "内置浏览器实时画面".loc,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
@@ -415,10 +463,22 @@ fun BrowserViewerDialog(
                                 }
                         )
                     } else {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text(errorMessage ?: "暂无浏览器画面".loc, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
-                            OutlinedButton(onClick = { scope.launch { openTab(activeTab?.tabId) } }) {
-                                Text("重新连接".loc, color = Color.White)
+                        Column(
+                            modifier = Modifier.padding(horizontal = 24.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Text(
+                                text = emptyReasonMessage ?: errorMessage ?: "暂无浏览器画面".loc,
+                                color = Color.White.copy(alpha = 0.85f),
+                                fontSize = 13.sp,
+                                textAlign = TextAlign.Center,
+                                lineHeight = 19.sp
+                            )
+                            if (effectiveCascadeId != null) {
+                                OutlinedButton(onClick = { scope.launch { openTab(activeTab?.tabId) } }) {
+                                    Text("重新连接".loc, color = Color.White)
+                                }
                             }
                         }
                     }
@@ -446,7 +506,7 @@ fun BrowserViewerDialog(
                                         val tid = activeTab?.tabId
                                         val tok = controlToken
                                         if (sid != null && tid != null && tok != null) {
-                                            api?.releaseBrowserControl(sid, tid, tok)
+                                            api?.releaseBrowserControl(sid, tid, tok, cascadeId = effectiveCascadeId)
                                         }
                                         controlToken = null
                                         statusNotice = "已释放控制权".loc
@@ -589,6 +649,7 @@ fun OAuthHybridDialog(
     title: String,
     startResponse: OAuthStartResponse,
     mcpServerName: String? = null,
+    cascadeId: String? = null,
     onDismiss: () -> Unit,
     onCompleted: () -> Unit
 ) {
@@ -605,6 +666,7 @@ fun OAuthHybridDialog(
     var showHostBrowser by remember { mutableStateOf(false) }
 
     val authUrl = startResponse.authUrl.orEmpty()
+    val hasBrowserCascade = remember(cascadeId) { sanitizeBrowserCascadeId(cascadeId) != null }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -619,7 +681,11 @@ fun OAuthHybridDialog(
             ) {
                 if (startResponse.isLoopbackCallback) {
                     Text(
-                        text = "该认证使用电脑本机回调地址 (127.0.0.1 / localhost)。推荐直接在宿主浏览器接管完成登录，或在手机浏览器登录后将回调链接粘贴回此处转发给电脑端。".loc,
+                        text = if (hasBrowserCascade) {
+                            "该认证使用电脑本机回调地址 (127.0.0.1 / localhost)。推荐直接在内置浏览器接管完成登录，或在手机浏览器登录后将回调链接粘贴回此处转发给电脑端。".loc
+                        } else {
+                            "该认证使用电脑本机回调地址 (127.0.0.1 / localhost)。请在手机浏览器登录后，将回调链接粘贴回此处转发给电脑端。".loc
+                        },
                         fontSize = 12.5.sp,
                         color = colors.textSecondary,
                         lineHeight = 17.sp
@@ -634,25 +700,37 @@ fun OAuthHybridDialog(
 
                 val hasValidHttpAuthUrl = InAppBrowserUtils.isSafeBrowserUrl(authUrl)
                 if (hasValidHttpAuthUrl) {
-                    if (startResponse.isLoopbackCallback) {
+                    if (startResponse.isLoopbackCallback && hasBrowserCascade) {
                         Button(
                             onClick = { showHostBrowser = true },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp)
                         ) {
-                            Text("在宿主浏览器直接接管登录".loc, fontSize = 13.sp)
+                            Text("在内置浏览器直接接管登录".loc, fontSize = 13.sp)
                         }
-                    }
-                    OutlinedButton(
-                        onClick = {
-                            if (InAppBrowserUtils.isSafeBrowserUrl(authUrl)) {
-                                runCatching { uriHandler.openUri(authUrl.trim()) }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(10.dp)
-                    ) {
-                        Text("在手机系统浏览器打开".loc, fontSize = 13.sp)
+                        OutlinedButton(
+                            onClick = {
+                                if (InAppBrowserUtils.isSafeBrowserUrl(authUrl)) {
+                                    runCatching { uriHandler.openUri(authUrl.trim()) }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("在手机系统浏览器打开".loc, fontSize = 13.sp)
+                        }
+                    } else {
+                        Button(
+                            onClick = {
+                                if (InAppBrowserUtils.isSafeBrowserUrl(authUrl)) {
+                                    runCatching { uriHandler.openUri(authUrl.trim()) }
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Text("在手机系统浏览器打开".loc, fontSize = 13.sp)
+                        }
                     }
                 } else {
                     Text(
@@ -667,13 +745,15 @@ fun OAuthHybridDialog(
                 if (startResponse.isLoopbackCallback) {
                     HorizontalDivider(color = colors.border.copy(alpha = 0.5f))
                     Text("备用：粘贴回调 URL 转发至电脑".loc, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = colors.textSecondary)
-                    OutlinedTextField(
-                        value = callbackUrlInput,
-                        onValueChange = { callbackUrlInput = it },
-                        placeholder = { Text("http://127.0.0.1:.../callback?code=...", fontSize = 11.5.sp) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                        OutlinedTextField(
+                            value = callbackUrlInput,
+                            onValueChange = { callbackUrlInput = it },
+                            placeholder = { Text("http://127.0.0.1:.../callback?code=...", fontSize = 11.5.sp) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
                     FilledTonalButton(
                         enabled = !isSubmitting && callbackUrlInput.trim().startsWith("http"),
                         onClick = {
@@ -748,6 +828,7 @@ fun OAuthHybridDialog(
 
     if (showHostBrowser && authUrl.isNotBlank()) {
         BrowserViewerDialog(
+            cascadeId = cascadeId,
             initialUrl = authUrl,
             onDismiss = {
                 showHostBrowser = false

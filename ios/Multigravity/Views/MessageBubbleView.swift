@@ -38,6 +38,8 @@ public struct MessageBubbleView: View {
     @Environment(\.openURL) var openURL
     @Environment(\.isShareExport) var isShareExport
     @Environment(\.currentCascadeId) var currentCascadeId
+    @Environment(\.colorScheme) var colorScheme
+    @Environment(\.markdownAvailableWidth) var markdownAvailableWidth
     public let message: ChatMessage
     public let isActiveToolBatch: Bool
     public let isActivePlan: Bool
@@ -62,9 +64,12 @@ public struct MessageBubbleView: View {
     let onPreviewVideo: ((DraftVideoPreviewItem) -> Void)?
     let onPresentShareCard: ((BubbleShareCardPresentation) -> Void)?
     let onPresentTextSelection: ((BubbleTextSelectionPresentation) -> Void)?
+    let onQuoteSelection: ((String) -> Void)?
+    let onSideQuestionSelection: ((Int?, String) -> Void)?
     let onShareFromHere: ((ChatMessage) -> Void)?
     @State var isThinkingExpanded: Bool = false
     @State var isScheduledPromptExpanded: Bool = false
+    @State var isLongPromptExpanded: Bool = false
     @State var translatedInlineThinking: String? = nil
     @State var showOriginalInlineThinking: Bool = false
     
@@ -93,6 +98,8 @@ public struct MessageBubbleView: View {
         onPreviewVideo: ((DraftVideoPreviewItem) -> Void)? = nil,
         onPresentShareCard: ((BubbleShareCardPresentation) -> Void)? = nil,
         onPresentTextSelection: ((BubbleTextSelectionPresentation) -> Void)? = nil,
+        onQuoteSelection: ((String) -> Void)? = nil,
+        onSideQuestionSelection: ((Int?, String) -> Void)? = nil,
         onShareFromHere: ((ChatMessage) -> Void)? = nil
     ) {
         self.message = message
@@ -119,6 +126,8 @@ public struct MessageBubbleView: View {
         self.onPreviewVideo = onPreviewVideo
         self.onPresentShareCard = onPresentShareCard
         self.onPresentTextSelection = onPresentTextSelection
+        self.onQuoteSelection = onQuoteSelection
+        self.onSideQuestionSelection = onSideQuestionSelection
         self.onShareFromHere = onShareFromHere
     }
     
@@ -217,15 +226,19 @@ extension MessageBubbleView {
         return fallbackAgentImageURLs.compactMap { URL(string: $0) }.map { IdentifiableImage(url: $0) }
     }
     
+    func presentShareLongImage() {
+        let presentation = BubbleShareCardPresentation(
+            message: message,
+            context: makeShareContext?() ?? ShareCardContext(sessionTitle: "", modelName: nil, previousMessage: nil),
+            extraImages: shareCardImages
+        )
+        onPresentShareCard?(presentation)
+    }
+
     @ViewBuilder
     var shareLongImageButton: some View {
         Button {
-            let presentation = BubbleShareCardPresentation(
-                message: message,
-                context: makeShareContext?() ?? ShareCardContext(sessionTitle: "", modelName: nil, previousMessage: nil),
-                extraImages: shareCardImages
-            )
-            onPresentShareCard?(presentation)
+            presentShareLongImage()
         } label: {
             Label("分享长图", systemImage: "photo.badge.plus")
         }

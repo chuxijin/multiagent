@@ -1,10 +1,21 @@
 package com.antigravity.mobile.data.service
 
 import com.antigravity.mobile.data.model.AttachmentFile
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
+import okhttp3.ResponseBody
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.internal.http2.ErrorCode
+import okhttp3.internal.http2.StreamResetException
+import okio.Buffer
+import okio.BufferedSource
+import okio.Source
+import okio.Timeout
+import okio.buffer
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -19,7 +30,7 @@ import java.nio.ByteBuffer
 class AttachmentRelayAndE2eeTest {
 
     @Test
-    fun attachmentRules_direct200MB_vs_relay64MB() {
+    fun attachmentRules_direct200MB_vs_relay128MB() {
         val mb = 1024L * 1024L
         AttachmentRules.setConfiguredMaxUploadMB(AttachmentRules.DEFAULT_MAX_UPLOAD_MB)
         try {
@@ -38,31 +49,31 @@ class AttachmentRelayAndE2eeTest {
             assertEquals(200L * mb, directOver.maxBytes)
             assertEquals(false, directOver.isRelay)
 
-            // Relay pool: 64 MB allowed, 65 MB video triggers OversizedVideo(64MB, isRelay=true), 65 MB zip rejected
+            // Relay pool: 128 MB allowed, 129 MB video triggers OversizedVideo(128MB, isRelay=true), 129 MB zip rejected
             assertTrue(
-                AttachmentRules.checkFile("demo.mov", 64L * mb, emptyList(), isRelay = true)
+                AttachmentRules.checkFile("demo.mov", 128L * mb, emptyList(), isRelay = true)
                     is AttachmentRules.ValidationOutcome.Allowed
             )
-            val relayOver = AttachmentRules.checkFile("demo.mov", 65L * mb, emptyList(), isRelay = true)
+            val relayOver = AttachmentRules.checkFile("demo.mov", 129L * mb, emptyList(), isRelay = true)
             assertTrue(relayOver is AttachmentRules.ValidationOutcome.OversizedVideo)
             relayOver as AttachmentRules.ValidationOutcome.OversizedVideo
-            assertEquals(64L * mb, relayOver.maxBytes)
+            assertEquals(128L * mb, relayOver.maxBytes)
             assertEquals(true, relayOver.isRelay)
             assertTrue(
-                AttachmentRules.checkFile("wechat_chat.zip", 65L * mb, emptyList(), isRelay = true)
+                AttachmentRules.checkFile("wechat_chat.zip", 129L * mb, emptyList(), isRelay = true)
                     is AttachmentRules.ValidationOutcome.Rejected
             )
 
-            // Raising configuredMaxUploadMB to 1024 MB allows 800 MB archive on direct LAN, keeps Relay capped at 64 MB
+            // Raising configuredMaxUploadMB to 1024 MB allows 800 MB archive on direct LAN, keeps Relay capped at 128 MB
             AttachmentRules.setConfiguredMaxUploadMB(1024)
             assertTrue(
                 AttachmentRules.checkFile("wechat_chat.zip", 800L * mb, emptyList(), isRelay = false)
                     is AttachmentRules.ValidationOutcome.Allowed
             )
             assertEquals(1024L * mb, AttachmentRules.maxFileBytesFor("wechat_chat.zip", isRelay = false))
-            assertEquals(64L * mb, AttachmentRules.maxFileBytesFor("wechat_chat.zip", isRelay = true))
+            assertEquals(128L * mb, AttachmentRules.maxFileBytesFor("wechat_chat.zip", isRelay = true))
 
-            // Stricter configuredMaxUploadMB (32 MB < 64 MB) applies even over Relay
+            // Stricter configuredMaxUploadMB (32 MB < 128 MB) applies even over Relay
             AttachmentRules.setConfiguredMaxUploadMB(32)
             assertEquals(32L * mb, AttachmentRules.maxFileBytesFor("spec.pdf", isRelay = true))
             assertTrue(
@@ -366,5 +377,145 @@ class AttachmentRelayAndE2eeTest {
             "Short GET API requests keep read-timeout failover",
             RouteFailoverInterceptor.canSafelyFailover(normalGetReq, readTimeout)
         )
+    }
+
+    @Test
+    fun e2eeCrypto_tracksDecryptRateLimitCooldownAndWsAuthCloseReasons() {
+        E2eeCrypto.clearDecryptRateLimits()
+        try {
+            assertEquals(60L, E2eeCrypto.parseRetryAfterSeconds(null))
+            assertEquals(60L, E2eeCrypto.parseRetryAfterSeconds("invalid"))
+            assertEquals(42L, E2eeCrypto.parseRetryAfterSeconds("42"))
+            assertEquals(120L, E2eeCrypto.parseRetryAfterSeconds("999"))
+
+            assertTrue(E2eeCrypto.isDecryptRateLimitedResponse(429, "e2ee_decrypt_rate_limited", null))
+            assertTrue(E2eeCrypto.isDecryptRateLimitedResponse(429, null, """{"error":"e2ee_decrypt_rate_limited"}"""))
+            assertFalse(E2eeCrypto.isDecryptRateLimitedResponse(429, "tunnel_busy", null))
+            assertFalse(E2eeCrypto.isDecryptRateLimitedResponse(401, "e2ee_decrypt_rate_limited", null))
+
+            assertTrue(E2eeCrypto.isWsE2eeAuthCloseReason(1008, "e2ee_open_decrypt_failed"))
+            assertTrue(E2eeCrypto.isWsE2eeAuthCloseReason(1008, "e2ee_decrypt_failed"))
+            assertTrue(E2eeCrypto.isWsE2eeAuthCloseReason(1008, "device_revoked"))
+            assertTrue(E2eeCrypto.isWsE2eeAuthCloseReason(4001, ""))
+            assertFalse(E2eeCrypto.isWsE2eeAuthCloseReason(1008, "e2ee_replay_clock_skew:1700000000000"))
+            assertFalse(E2eeCrypto.isWsE2eeAuthCloseReason(1000, "e2ee_open_decrypt_failed"))
+
+            val t0 = 1_000_000L
+            E2eeCrypto.recordDecryptRateLimit("r-deadbeef.tw2.multigravity.app", "dev-1", 45L, nowMs = t0)
+            assertEquals(45_000L, E2eeCrypto.remainingDecryptRateLimitMs("r-deadbeef.tw2.multigravity.app", "dev-1", nowMs = t0))
+            assertEquals(15_000L, E2eeCrypto.remainingDecryptRateLimitMs("r-deadbeef.tw2.multigravity.app", "dev-1", nowMs = t0 + 30_000L))
+            assertEquals(0L, E2eeCrypto.remainingDecryptRateLimitMs("r-deadbeef.tw2.multigravity.app", "dev-2", nowMs = t0))
+            assertEquals(0L, E2eeCrypto.remainingDecryptRateLimitMs("r-deadbeef.tw2.multigravity.app", "dev-1", nowMs = t0 + 45_000L))
+
+            val synthReq = Request.Builder().url("https://r-deadbeef.tw2.multigravity.app/api/v1/conversations").build()
+            val synthResp = E2eeCrypto.buildSyntheticDecryptRateLimitResponse(synthReq, 24_200L)
+            assertEquals(429, synthResp.code)
+            assertEquals("e2ee_decrypt_rate_limited", synthResp.header("X-Mgy-Error"))
+            assertEquals("25", synthResp.header("Retry-After"))
+            synthResp.close()
+
+            E2eeCrypto.recordDecryptRateLimit("r-deadbeef.tw2.multigravity.app", "dev-1", 60L, nowMs = t0)
+            E2eeCrypto.resetForGatewaySwitch(emptyList())
+            assertEquals(0L, E2eeCrypto.remainingDecryptRateLimitMs("r-deadbeef.tw2.multigravity.app", "dev-1", nowMs = t0))
+        } finally {
+            E2eeCrypto.clearDecryptRateLimits()
+        }
+    }
+
+    @Test
+    fun readAndDecryptOuterResponse_propagatesTransportStreamResetAndTimeoutVerbatim() {
+        val key = ByteArray(32) { (it * 13 + 5).toByte() }
+        val aad = E2eeCrypto.frameAad("dev-stream-reset", "s2c")
+        val outerReq = Request.Builder()
+            .url("https://r-deadbeef.hk1.multigravity.app/api/v1/e2ee/rpc")
+            .build()
+
+        fun buildFailingResponse(error: IOException): Response {
+            val failingBody = object : ResponseBody() {
+                override fun contentType(): MediaType = "application/octet-stream".toMediaType()
+                override fun contentLength(): Long = 10L * 1024L * 1024L
+                override fun source(): BufferedSource = object : Source {
+                    override fun read(sink: Buffer, byteCount: Long): Long = throw error
+                    override fun timeout(): Timeout = Timeout.NONE
+                    override fun close() = Unit
+                }.buffer()
+            }
+            return Response.Builder()
+                .request(outerReq)
+                .protocol(Protocol.HTTP_2)
+                .code(200)
+                .message("OK")
+                .body(failingBody)
+                .build()
+        }
+
+        // 1. HTTP/2 StreamResetException must NOT be mislabeled as "E2EE response decrypt failed"
+        try {
+            E2eeTransportInterceptor.readAndDecryptOuterResponse(
+                outerResp = buildFailingResponse(StreamResetException(ErrorCode.INTERNAL_ERROR)),
+                key = key,
+                aad = aad,
+                downloadProgressTag = E2eeDownloadProgressTag { _, _, _ -> }
+            )
+            fail("Expected StreamResetException")
+        } catch (e: StreamResetException) {
+            assertEquals(ErrorCode.INTERNAL_ERROR, e.errorCode)
+            assertFalse(
+                "Transport reset must not be wrapped as decrypt failure: ${e.message}",
+                e.message.orEmpty().contains("decrypt failed", ignoreCase = true)
+            )
+        }
+
+        // 2. SocketTimeoutException must propagate verbatim so RouteFailoverInterceptor recognizes read timeouts
+        try {
+            E2eeTransportInterceptor.readAndDecryptOuterResponse(
+                outerResp = buildFailingResponse(java.net.SocketTimeoutException("timeout")),
+                key = key,
+                aad = aad
+            )
+            fail("Expected SocketTimeoutException")
+        } catch (e: java.net.SocketTimeoutException) {
+            assertEquals("timeout", e.message)
+        }
+
+        // 3. Corrupted ciphertext after a complete body read must still report "E2EE response decrypt failed"
+        val corruptResp = Response.Builder()
+            .request(outerReq)
+            .protocol(Protocol.HTTP_2)
+            .code(200)
+            .message("OK")
+            .body(ByteArray(64) { 0x5A }.toResponseBody("application/octet-stream".toMediaType()))
+            .build()
+        try {
+            E2eeTransportInterceptor.readAndDecryptOuterResponse(corruptResp, key, aad)
+            fail("Expected IOException for corrupt ciphertext")
+        } catch (e: IOException) {
+            assertTrue(
+                "Genuine decrypt error should keep decrypt prefix, got: ${e.message}",
+                e.message.orEmpty().startsWith("E2EE response decrypt failed:")
+            )
+        }
+
+        // 4. Valid encrypted payload emits monotonic progress (0..0.95) and decrypts identically
+        val plaintext = ByteArray(192 * 1024 + 91) { ((it * 17 + 3) and 0xFF).toByte() }
+        val cipherFrame = E2eeCrypto.encrypt(key, plaintext, aad)
+        val okResp = Response.Builder()
+            .request(outerReq)
+            .protocol(Protocol.HTTP_2)
+            .code(200)
+            .message("OK")
+            .body(cipherFrame.toResponseBody("application/octet-stream".toMediaType()))
+            .build()
+        val progressEvents = mutableListOf<Float>()
+        val decrypted = E2eeTransportInterceptor.readAndDecryptOuterResponse(
+            outerResp = okResp,
+            key = key,
+            aad = aad,
+            downloadProgressTag = E2eeDownloadProgressTag { p, _, _ -> progressEvents.add(p) }
+        )
+        assertArrayEquals(plaintext, decrypted)
+        assertTrue("Expected download progress callbacks", progressEvents.isNotEmpty())
+        assertTrue("Progress must stay <= 0.95f during wire read", progressEvents.all { it in 0f..0.95f })
+        assertTrue("Final wire progress should reach 0.95f", progressEvents.last() >= 0.94f)
     }
 }

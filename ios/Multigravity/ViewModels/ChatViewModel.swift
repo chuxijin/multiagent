@@ -117,6 +117,8 @@ public final class ChatViewModel {
     /// Stored turn count updated only when the count actually changes so toolbar / HUD observers
     /// (e.g. `ChatToolbarPrincipalView` inside `.toolbar`) do not re-evaluate on every streaming token.
     public internal(set) var turnsCount: Int = 0
+    @ObservationIgnored var latestTurnIndex: Int = 1
+    @ObservationIgnored var isSuppressingTurnCountSync: Bool = false
     
     /// messages / turnOutline / chapterTitles 每次赋值（含整体替换与原地修改）都会递增的版本号，
     /// 用作 turns / chapters 缓存键：O(1) 比较，且不会漏掉列表中间消息或同名章节标题的变化。
@@ -136,11 +138,23 @@ public final class ChatViewModel {
         public let prevTimestamp: String?
     }
 
+    public struct CIRunTimelinePlacement: Equatable {
+        public var leadingRuns: [CIRunItem] = []
+        public var byMessageId: [String: [CIRunItem]] = [:]
+    }
+
     @ObservationIgnored var _cachedSubagentGroupingRev: UInt64 = .max
     @ObservationIgnored var _cachedSubagentGrouping: (groupByHeadId: [String: [SubagentItem]], absorbedIds: Set<String>) = ([:], [])
     @ObservationIgnored var _cachedSideQuestionsRev: UInt64 = .max
     @ObservationIgnored var _cachedSideQuestionsInput: [SideQuestionCardItem] = []
     @ObservationIgnored var _cachedSideQuestionsMap: [String: [SideQuestionCardItem]] = [:]
+    @ObservationIgnored var _cachedCIRunsRev: UInt64 = .max
+    @ObservationIgnored var _cachedCIRunsInput: [CIRunItem] = []
+    @ObservationIgnored var _cachedCIRunsHidden: Set<String> = []
+    @ObservationIgnored var _cachedCIRunsHasMore: Bool = false
+    @ObservationIgnored var _cachedCIRunsIsSideBranch: Bool = false
+    @ObservationIgnored var _cachedCIRunsPlacement: CIRunTimelinePlacement = CIRunTimelinePlacement()
+    @ObservationIgnored var _firstSeenCIRunAnchorById: [String: String] = [:]
     @ObservationIgnored var _cachedTimestampDecorationsBySlice: [String: (key: String, map: [String: MessageTimestampDecoration])] = [:]
 
     static func computeStructuralSignature(for messages: [ChatMessage]) -> Int {
@@ -150,6 +164,7 @@ public final class ChatViewModel {
             hasher.combine(msg.id)
             hasher.combine(msg.effectiveStepIndex)
             hasher.combine(msg.timestamp)
+            hasher.combine(msg.startedAt)
             switch msg.sender {
             case .user: hasher.combine(1)
             case .agent: hasher.combine(2)
@@ -230,19 +245,187 @@ public final class ChatViewModel {
         return map
     }
 
-    func cachedTimestampDecorations(for slice: [ChatMessage], sliceKey: String) -> [String: MessageTimestampDecoration] {
-        guard !slice.isEmpty else { return [:] }
+    private static func timelineEpoch(for message: ChatMessage) -> Double? {
+        let raw = message.isToolBatch
+            ? (message.startedAt ?? message.timestamp)
+            : (message.timestamp ?? message.startedAt)
+        return MessageTimestampFormatter.parseDate(raw)?.timeIntervalSinceReferenceDate
+    }
+
+    private static func compareCIRunsChronologically(_ lhs: CIRunItem, _ rhs: CIRunItem) -> Bool {
+        let ta = MessageTimestampFormatter.parseDate(lhs.startedAt ?? lhs.updatedAt)?.timeIntervalSinceReferenceDate
+        let tb = MessageTimestampFormatter.parseDate(rhs.startedAt ?? rhs.updatedAt)?.timeIntervalSinceReferenceDate
+        if let ta, let tb, abs(ta - tb) > 0.001 {
+            return ta < tb
+        }
+        return lhs.runId < rhs.runId
+    }
+
+    func cachedCIRunsTimelinePlacement() -> CIRunTimelinePlacement {
+        let isSideBranch = branchOrigin?.isSideQuestion == true
+        let visibleRuns = ciRuns.filter { !hiddenCIRunKeys.contains($0.id) }
+        guard !visibleRuns.isEmpty, !messages.isEmpty else {
+            return CIRunTimelinePlacement()
+        }
+        if _cachedCIRunsRev == structuralMessagesRevision
+            && _cachedCIRunsInput == ciRuns
+            && _cachedCIRunsHidden == hiddenCIRunKeys
+            && _cachedCIRunsHasMore == hasMore
+            && _cachedCIRunsIsSideBranch == isSideBranch {
+            return _cachedCIRunsPlacement
+        }
+
+        // Map any absorbed consecutive-subagent message ID onto its visible group head row.
+        var visibleIdForMessageId: [String: String] = [:]
+        if !isSideBranch {
+            let grouping = cachedConsecutiveSubagentGrouping()
+            if !grouping.absorbedIds.isEmpty {
+                var currentHeadId: String? = nil
+                for msg in messages {
+                    if grouping.groupByHeadId[msg.id] != nil {
+                        currentHeadId = msg.id
+                    } else if grouping.absorbedIds.contains(msg.id), let headId = currentHeadId {
+                        visibleIdForMessageId[msg.id] = headId
+                    } else {
+                        currentHeadId = nil
+                    }
+                }
+            }
+        }
+        let resolveVisibleId: (String) -> String = { rawId in
+            visibleIdForMessageId[rawId] ?? rawId
+        }
+
+        let loadedIds = Set(messages.map(\.id))
+        let messageSteps: [Int?] = messages.map { msg in
+            if let si = msg.effectiveStepIndex { return si }
+            if let maxToolStep = msg.toolDetails?.compactMap(\.stepIndex).max() { return maxToolStep }
+            if let planStep = msg.stepPlan?.anchorStepIndex { return planStep }
+            return nil
+        }
+        let firstLoadedStep = messageSteps.compactMap { $0 }.min() ?? 0
+        let messageEpochs: [Double?] = messages.map(Self.timelineEpoch(for:))
+        let hasAnyMessageEpoch = messageEpochs.contains { $0 != nil }
+
+        var leading: [CIRunItem] = []
+        var byMessage: [String: [CIRunItem]] = [:]
+
+        for run in visibleRuns {
+            // 1. Explicit anchorMessageId present in loaded messages.
+            if let anchorId = run.anchorMessageId, !anchorId.isEmpty, loadedIds.contains(anchorId) {
+                byMessage[resolveVisibleId(anchorId), default: []].append(run)
+                continue
+            }
+            // 2. Explicit anchorStepIndex matched onto loaded messages.
+            if let anchorStep = run.anchorStepIndex {
+                if anchorStep >= firstLoadedStep {
+                    var matchedId: String? = nil
+                    for (idx, msg) in messages.enumerated() {
+                        if msg.effectiveStepIndex == anchorStep
+                            || (msg.toolDetails?.contains(where: { $0.stepIndex == anchorStep }) == true) {
+                            matchedId = msg.id
+                            break
+                        }
+                        if let ms = messageSteps[idx], ms <= anchorStep {
+                            matchedId = msg.id
+                        }
+                    }
+                    if let matchedId {
+                        byMessage[resolveVisibleId(matchedId), default: []].append(run)
+                        continue
+                    }
+                } else {
+                    if !hasMore || run.isActive {
+                        leading.append(run)
+                    }
+                    continue
+                }
+            }
+            // 3. Chronological placement by run.startedAt (or updatedAt) against message timestamps.
+            if hasAnyMessageEpoch,
+               let runEpoch = MessageTimestampFormatter.parseDate(run.startedAt ?? run.updatedAt)?.timeIntervalSinceReferenceDate {
+                var matchedId: String? = nil
+                for (idx, epoch) in messageEpochs.enumerated() {
+                    if let epoch, epoch <= runEpoch {
+                        matchedId = messages[idx].id
+                    }
+                }
+                if let matchedId {
+                    byMessage[resolveVisibleId(matchedId), default: []].append(run)
+                    continue
+                }
+                // Run started before the earliest timestamped message in the loaded slice.
+                if !hasMore || run.isActive {
+                    leading.append(run)
+                }
+                continue
+            }
+            // 4. Fallback when neither explicit anchor nor timestamps exist: pin to the message
+            //    that was at the tail when this CI card first appeared so newer bubbles render below it.
+            if let stickyId = _firstSeenCIRunAnchorById[run.id], loadedIds.contains(stickyId) {
+                byMessage[resolveVisibleId(stickyId), default: []].append(run)
+            } else if let lastId = messages.last?.id {
+                _firstSeenCIRunAnchorById[run.id] = lastId
+                byMessage[resolveVisibleId(lastId), default: []].append(run)
+            }
+        }
+
+        leading.sort(by: Self.compareCIRunsChronologically)
+        for key in byMessage.keys {
+            byMessage[key]?.sort(by: Self.compareCIRunsChronologically)
+        }
+
+        let placement = CIRunTimelinePlacement(leadingRuns: leading, byMessageId: byMessage)
+        _cachedCIRunsRev = structuralMessagesRevision
+        _cachedCIRunsInput = ciRuns
+        _cachedCIRunsHidden = hiddenCIRunKeys
+        _cachedCIRunsHasMore = hasMore
+        _cachedCIRunsIsSideBranch = isSideBranch
+        _cachedCIRunsPlacement = placement
+        return placement
+    }
+
+    func cachedTimestampDecorations(
+        for fullSlice: [ChatMessage],
+        visibleSlice: ArraySlice<ChatMessage>? = nil,
+        sliceKey: String
+    ) -> [String: MessageTimestampDecoration] {
+        let target: ArraySlice<ChatMessage>
+        if let visibleSlice {
+            guard !visibleSlice.isEmpty else { return [:] }
+            target = visibleSlice
+        } else {
+            guard !fullSlice.isEmpty else { return [:] }
+            target = fullSlice[...]
+        }
         let now = Date()
         let dayBucket = Int(now.timeIntervalSince1970 / 3600.0)
-        let cacheKey = "\(structuralMessagesRevision)|\(slice.count)|\(slice.first?.id ?? "")|\(slice.last?.id ?? "")|\(dayBucket)"
+        let cacheKey = "\(structuralMessagesRevision)|\(fullSlice.count)|\(target.count)|\(target.first?.id ?? "")|\(target.last?.id ?? "")|\(dayBucket)"
         if let hit = _cachedTimestampDecorationsBySlice[sliceKey], hit.key == cacheKey {
             return hit.map
         }
-        var map: [String: MessageTimestampDecoration] = [:]
-        map.reserveCapacity(slice.count)
+
         var prevDate: Date? = nil
         var prevISO: String? = nil
-        for msg in slice {
+        if let firstTargetId = target.first?.id,
+           let firstFullIdx = fullSlice.lastIndex(where: { $0.id == firstTargetId }),
+           firstFullIdx > 0 {
+            var idx = firstFullIdx - 1
+            while idx >= 0 {
+                let candidate = fullSlice[idx]
+                if (candidate.isUser || candidate.isAgent),
+                   let date = MessageTimestampFormatter.parseDate(candidate.timestamp) {
+                    prevDate = date
+                    prevISO = candidate.timestamp
+                    break
+                }
+                idx -= 1
+            }
+        }
+
+        var map: [String: MessageTimestampDecoration] = [:]
+        map.reserveCapacity(target.count)
+        for msg in target {
             guard msg.isUser || msg.isAgent else { continue }
             guard let date = MessageTimestampFormatter.parseDate(msg.timestamp) else { continue }
             let divider = MessageTimestampFormatter.dividerLabel(for: date, previousDate: prevDate, now: now)
@@ -308,9 +491,14 @@ public final class ChatViewModel {
     }
 
     func syncTurnsCountIfNeeded() {
-        let count = computeCachedTurns().count
-        if turnsCount != count {
-            turnsCount = count
+        guard !isSuppressingTurnCountSync else { return }
+        let metrics = ConversationTurnBuilder.turnMetrics(
+            from: messages,
+            outline: turnOutline.isEmpty ? nil : turnOutline
+        )
+        latestTurnIndex = metrics.lastTurnIndex
+        if turnsCount != metrics.count {
+            turnsCount = metrics.count
         }
     }
 
@@ -792,6 +980,10 @@ public final class ChatViewModel {
     public var guestShareBannerNotice: String? = nil
     /// 非空说明当前会话本身就是子代理，界面只读。
     public var parentConversationId: String? = nil
+    public var rootBrowserCascadeId: String {
+        let parent = parentConversationId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return parent.isEmpty ? cascadeId : parent
+    }
     public var subagentRole: String? = nil
     public var subagentModel: String? = nil
     public var isSubagentSession: Bool { !(parentConversationId ?? "").isEmpty }
@@ -864,6 +1056,68 @@ public final class ChatViewModel {
     public var btwEntries: [BtwSideQuestionEntry] = []
     public var branchOrigin: SideQuestionOrigin? = nil
     public var sideQuestions: [SideQuestionCardItem] = []
+    public var ciRuns: [CIRunItem] = []
+    public var hiddenCIRunKeys: Set<String> = []
+
+    @MainActor
+    public func refreshCIRun(_ run: CIRunItem) async {
+        guard let baseURL = AppSettings.shared.gatewayURL else { return }
+        if let updated = try? await APIClient.shared.fetchGitHubActionsRuns(
+            cascadeId: cascadeId,
+            urls: run.url.isEmpty ? [] : [run.url],
+            refresh: true,
+            baseURL: baseURL
+        ) {
+            self.ciRuns = updated
+        }
+    }
+
+    @MainActor
+    public func toggleCIWatch(_ run: CIRunItem, enabled: Bool? = nil, autoWatchRepo: Bool? = nil) async {
+        guard let baseURL = AppSettings.shared.gatewayURL else { return }
+        if let res = try? await APIClient.shared.toggleGitHubActionsWatch(
+            run: run,
+            cascadeId: cascadeId,
+            enabled: enabled,
+            autoWatchRepo: autoWatchRepo,
+            baseURL: baseURL
+        ) {
+            self.ciRuns = self.ciRuns.map { item in
+                guard item.id == run.id else { return item }
+                return CIRunItem(
+                    host: item.host,
+                    owner: item.owner,
+                    repo: item.repo,
+                    runId: item.runId,
+                    runAttempt: item.runAttempt,
+                    workflowName: item.workflowName,
+                    displayTitle: item.displayTitle,
+                    event: item.event,
+                    headBranch: item.headBranch,
+                    headSha: item.headSha,
+                    url: item.url,
+                    status: item.status,
+                    conclusion: item.conclusion,
+                    startedAt: item.startedAt,
+                    updatedAt: item.updatedAt,
+                    primaryJobIndex: item.primaryJobIndex,
+                    completedJobs: item.completedJobs,
+                    totalJobs: item.totalJobs,
+                    jobs: item.jobs,
+                    watching: res.watching ?? item.watching,
+                    autoWatchRepo: res.autoWatchRepo ?? item.autoWatchRepo,
+                    source: item.source,
+                    anchorMessageId: item.anchorMessageId,
+                    anchorStepIndex: item.anchorStepIndex
+                )
+            }
+        }
+    }
+
+    @MainActor
+    public func hideCIRun(_ run: CIRunItem) {
+        hiddenCIRunKeys.insert(run.id)
+    }
     public var isStartingBtw: Bool = false
     public var isPromotingSideQuestion: Bool = false
     public var isSideQuestionSession: Bool { branchOrigin?.isSideQuestion == true }
@@ -978,12 +1232,33 @@ public final class ChatViewModel {
     @ObservationIgnored var deferredCachedPillTask: Task<Void, Never>? = nil
 
     static func isCancellationError(_ error: Error) -> Bool {
-        if Task.isCancelled || error is CancellationError { return true }
-        if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
-        let nsErr = error as NSError
-        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled { return true }
-        let desc = error.localizedDescription.lowercased()
-        return desc.contains("cancelled") || desc.contains("canceled") || desc.contains("已取消")
+        let isURLCancelled: Bool = {
+            if let urlErr = error as? URLError, urlErr.code == .cancelled { return true }
+            let nsErr = error as NSError
+            return nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+        }()
+        let isServerOrAppError: Bool
+        let rawNetworkMsg: String?
+        if let apiError = error as? APIError {
+            switch apiError {
+            case .networkError(let msg):
+                isServerOrAppError = false
+                rawNetworkMsg = msg
+            case .serverError, .upstreamNotConnected, .decodingError, .invalidURL:
+                isServerOrAppError = true
+                rawNetworkMsg = nil
+            }
+        } else {
+            isServerOrAppError = false
+            rawNetworkMsg = error.localizedDescription
+        }
+        return ConversationListSyncPolicy.isLocalCancellation(
+            taskCancelled: Task.isCancelled,
+            isCancellationErrorType: error is CancellationError,
+            isURLCancelledError: isURLCancelled,
+            isServerOrApplicationError: isServerOrAppError,
+            rawNetworkMessage: rawNetworkMsg
+        )
     }
 
     @MainActor

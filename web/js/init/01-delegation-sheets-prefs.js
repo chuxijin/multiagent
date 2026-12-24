@@ -467,6 +467,7 @@ function initApp() {
       .replace(/(authorization\s*[:=]\s*(?:bearer|basic)\s+|(?:bearer|basic)\s+)([A-Za-z0-9._\-+/=]{6,})/gi, "$1<redacted>")
       .replace(/(\b(?:set-cookie|cookie)\s*[:=]\s*["']?)([^\r\n;"]+)/gi, "$1<redacted>")
       .replace(/([?&](?:token|auth_token|access_token|refresh_token|device_token|relay_token|session_token|id_token|code|pair_code|invite_code|pk|secret|client_secret|hub_secret|key|api_key|apikey|auth|csrf|csrf_token|ticket|ws_ticket|jwt|sig|signature|x-amz-signature|x-amz-security-token|x-amz-credential)=)([^&\s"']+)/gi, "$1<redacted>")
+      .replace(/([#&]g=)([^&\s"']+)/gi, "$1<redacted>")
       .replace(/(\b(?:[a-z0-9_-]*_token|token|csrf|pair_code|pairing_code|invite_code|secret|hub_secret|client_secret|password|passwd|api_key|apikey|device_key|private_key|x-auth-token|x-admin-token|x-mgy-hub-token|x-codeium-csrf-token|x-amz-signature|x-amz-security-token|jwt|sig|signature|agy_dt|pk)["']?\s*[:=]\s*["']?)([^\s"&,;'\}\]]+)/gi, "$1<redacted>")
       .replace(/(--[a-z0-9_-]*(?:token|secret|password|passwd|api[_-]?key|csrf|auth)[a-z0-9_-]*(?:\s*=\s*|\s+))(?:"[^"]*"|'[^']*'|[^\s"',;\]\)\}]+)/gi, "$1<redacted>")
       .replace(/\bmgyr1\.[A-Za-z0-9._~+/=-]{6,}/g, "<redacted>")
@@ -893,6 +894,7 @@ function initApp() {
     closeSettingsSheet();
   });
   document.getElementById("btn-launch-upstream-settings")?.addEventListener("click", launchUpstreamFromSettings);
+  document.getElementById("btn-stop-upstream-settings")?.addEventListener("click", stopUpstreamFromSettings);
   document.getElementById("btn-rescan-gateway")?.addEventListener("click", rescanGateway);
   document.getElementById("btn-export-diag-logs")?.addEventListener("click", () => {
     triggerHaptic("light");
@@ -1193,7 +1195,7 @@ function initApp() {
     });
   }
 
-  // File Preview, Download & Upload Size Limits (synced with /gateway/file-limits, 64MB relay cap enforced server-side)
+  // File Preview, Download & Upload Size Limits (synced with /gateway/file-limits, 128MB relay cap enforced server-side)
   const maxPreviewSelect = document.getElementById("settings-max-preview-mb");
   const maxDownloadSelect = document.getElementById("settings-max-download-mb");
   const maxUploadSelect = document.getElementById("settings-max-upload-mb");

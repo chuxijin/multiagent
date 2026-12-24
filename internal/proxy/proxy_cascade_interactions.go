@@ -67,7 +67,7 @@ func (p *Proxy) handleJetboxWriteState(w http.ResponseWriter, r *http.Request, r
 	// Protect against OOM for excessively large state requests by limiting to 5MB
 	bodyBytes, cleanup, err := readBodyToPool(r.Body, 5*1024*1024)
 	if err != nil {
-		http.Error(w, `{"error":"failed to read request body"}`, http.StatusBadRequest)
+		writeAPIError(w, r, http.StatusBadRequest, "read_body_failed", "api.err.read_body_failed")
 		return
 	}
 	defer cleanup()
@@ -171,7 +171,7 @@ func (p *Proxy) handleJetboxWriteState(w http.ResponseWriter, r *http.Request, r
 
 func (p *Proxy) handleArtifactProxy(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		writeAPIError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "api.err.method_not_allowed")
 		return
 	}
 	cleanPath, ok := validateUpstreamProxySubpath(r.URL, "/static/artifacts/")
@@ -633,48 +633,6 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 		}
 
 		title := strings.TrimSpace(payload.Annotations.Title)
-		agHomeDir := p.resolveAntigravityHomeDir()
-		if title != "" && title != "未命名会话" {
-			for _, cid := range activeIDs {
-				if cid != "" {
-					setCachedCascadeTitle(cid, title)
-					writeAnnotationTitleInDir(agHomeDir, cid, title)
-					p.MarkConversationTitleUserEdited(cid, title)
-				}
-			}
-		}
-
-		if payload.Annotations.Pinned != nil {
-			for _, cid := range activeIDs {
-				if cid != "" {
-					writeAnnotationPinnedInDir(agHomeDir, cid, *payload.Annotations.Pinned)
-				}
-			}
-			p.SyncPinnedConversationFromAnnotation(activeIDs, *payload.Annotations.Pinned)
-			p.invalidateAllTrajectories()
-		}
-
-		if payload.Annotations.Archived != nil {
-			for _, cid := range activeIDs {
-				if cid != "" {
-					writeAnnotationArchivedInDir(agHomeDir, cid, *payload.Annotations.Archived)
-					if *payload.Annotations.Archived {
-						p.notifyCascadeAlertCleared(cid, "archived", "COMPLETED")
-					}
-				}
-			}
-			p.invalidateAllTrajectories()
-		}
-
-		if payload.Annotations.Starred != nil {
-			for _, cid := range activeIDs {
-				if cid != "" {
-					writeAnnotationStarredInDir(agHomeDir, cid, *payload.Annotations.Starred)
-				}
-			}
-			p.invalidateAllTrajectories()
-		}
-
 		var pendingPermPreset *string
 		if rawPermPreset != nil {
 			v := strings.TrimSpace(*rawPermPreset)
@@ -683,6 +641,9 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 
 		var effectiveReadViewTime time.Time
 		isTitleMutation := title != "" && title != "未命名会话"
+		isPinnedMutation := payload.Annotations.Pinned != nil
+		isArchivedMutation := payload.Annotations.Archived != nil
+		isStarredMutation := payload.Annotations.Starred != nil
 		isReadStateMutation := payload.Annotations.MarkedAsUnread != nil || strings.TrimSpace(payload.Annotations.LastUserViewTime) != ""
 		isProjectIDMutation := false
 		var canonicalProjectID string
@@ -774,7 +735,7 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 		fwdReq.URL.RawPath = ""
 		fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		fwdReq.ContentLength = int64(len(bodyBytes))
-		if pendingPermPreset != nil || isReadStateMutation || isTitleMutation || isProjectIDMutation {
+		if pendingPermPreset != nil || isReadStateMutation || isTitleMutation || isPinnedMutation || isArchivedMutation || isStarredMutation || isProjectIDMutation {
 			rw := newBufferedResponseWriter()
 			defer rw.release()
 			rp.ServeHTTP(rw, fwdReq)
@@ -789,7 +750,7 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 					upPreset := upstreamPresetForCanonicalMode(*pendingPermPreset)
 					for _, cid := range activeIDs {
 						if cid != "" {
-							writeAnnotationPermissionPresetInDir(agHomeDir, cid, upPreset)
+							writeAnnotationPermissionPresetInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, upPreset)
 							ObserveUpstreamCascadePermissionPreset(cid, upPreset)
 							stripCachedCascadePermissionConfig(cid)
 							ClearTrajectoryCache(cid)
@@ -803,9 +764,37 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 						if cid == "" {
 							continue
 						}
+						setCachedCascadeTitle(cid, title)
+						writeAnnotationTitleInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, title)
+						p.MarkConversationTitleUserEdited(cid, title)
 						p.summariesHub.PatchEntryTitle(port, cid, title)
 						MarkCascadeMutated(cid, 4*time.Second)
 						invalidateAnnotationCache(cid)
+					}
+				}
+				if isPinnedMutation {
+					for _, cid := range activeIDs {
+						if cid != "" {
+							writeAnnotationPinnedInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, *payload.Annotations.Pinned)
+						}
+					}
+					p.SyncPinnedConversationFromAnnotation(activeIDs, *payload.Annotations.Pinned)
+				}
+				if isArchivedMutation {
+					for _, cid := range activeIDs {
+						if cid != "" {
+							writeAnnotationArchivedInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, *payload.Annotations.Archived)
+							if *payload.Annotations.Archived {
+								p.notifyCascadeAlertCleared(cid, "archived", "COMPLETED")
+							}
+						}
+					}
+				}
+				if isStarredMutation {
+					for _, cid := range activeIDs {
+						if cid != "" {
+							writeAnnotationStarredInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, *payload.Annotations.Starred)
+						}
 					}
 				}
 				if isReadStateMutation {
@@ -847,7 +836,7 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 					}
 				}
 				p.invalidateAllTrajectories()
-				if isReadStateMutation || isTitleMutation || isProjectIDMutation {
+				if isReadStateMutation || isTitleMutation || isPinnedMutation || isArchivedMutation || isStarredMutation || isProjectIDMutation {
 					p.notifyEnrichedListChanged()
 				}
 			}
@@ -899,8 +888,6 @@ func (p *Proxy) HandleArchiveCascade(w http.ResponseWriter, r *http.Request) {
 		archived = *req.Archived
 	}
 
-	writeAnnotationArchivedInDir(p.resolveAntigravityHomeDir(), cascadeID, archived)
-
 	if port, _ := p.ActiveUpstream(); port > 0 {
 		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
@@ -918,6 +905,8 @@ func (p *Proxy) HandleArchiveCascade(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+
+	writeAnnotationArchivedInDir(p.resolveAnnotationWriteDirForCascade(cascadeID), cascadeID, archived)
 
 	p.SuppressDesktopFocus(AntiReflectionDuration)
 	p.invalidateAllTrajectories()
@@ -944,16 +933,18 @@ type QuestionResponse struct {
 // InteractionSubmitRequest represents user decision submitted from mobile client.
 type InteractionSubmitRequest struct {
 	CascadeID         string             `json:"cascadeId"`
+	SourceCascadeID   string             `json:"sourceCascadeId,omitempty"`
 	TrajectoryID      string             `json:"trajectoryId"`
 	StepIndex         int                `json:"stepIndex"`
 	ExpectedStepIndex *int               `json:"expectedStepIndex,omitempty"`
-	Type              string             `json:"type"` // "permission", "ask_question", "file_permission", "run_command"
+	Type              string             `json:"type"` // "permission", "ask_question", "file_permission", "run_command", etc.
 	OptionID          string             `json:"optionId,omitempty"`
 	Scope             int                `json:"scope,omitempty"`
 	Allow             bool               `json:"allow"`
 	WriteInResponse   string             `json:"writeInResponse,omitempty"`
 	Skipped           bool               `json:"skipped"`
 	Target            string             `json:"target,omitempty"`
+	EditedTarget      *string            `json:"editedTarget,omitempty"`
 	QuestionResponses []QuestionResponse `json:"questionResponses,omitempty"`
 }
 
@@ -1010,16 +1001,32 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	targetCascadeID := req.CascadeID
+	if _, isGuest := auth.GuestShareFromContext(r.Context()); !isGuest {
+		targetCascadeID = p.resolveInteractionTargetCascade(r.Context(), req, port, token)
+	}
+
 	type userInteractionPayload struct {
-		TrajectoryID        string                 `json:"trajectoryId"`
-		StepIndex           int                    `json:"stepIndex"`
-		Permission          map[string]interface{} `json:"permission,omitempty"`
-		FilePermission      map[string]interface{} `json:"filePermission,omitempty"`
-		AskQuestion         map[string]interface{} `json:"askQuestion,omitempty"`
-		RunCommand          map[string]interface{} `json:"runCommand,omitempty"`
-		ApprovalInteraction map[string]interface{} `json:"approvalInteraction,omitempty"`
-		Mcp                 map[string]interface{} `json:"mcp,omitempty"`
-		Elicitation         map[string]interface{} `json:"elicitation,omitempty"`
+		TrajectoryID             string                 `json:"trajectoryId"`
+		StepIndex                int                    `json:"stepIndex"`
+		Permission               map[string]interface{} `json:"permission,omitempty"`
+		FilePermission           map[string]interface{} `json:"filePermission,omitempty"`
+		AskQuestion              map[string]interface{} `json:"askQuestion,omitempty"`
+		RunCommand               map[string]interface{} `json:"runCommand,omitempty"`
+		ApprovalInteraction      map[string]interface{} `json:"approvalInteraction,omitempty"`
+		Mcp                      map[string]interface{} `json:"mcp,omitempty"`
+		Elicitation              map[string]interface{} `json:"elicitation,omitempty"`
+		SendCommandInput         map[string]interface{} `json:"sendCommandInput,omitempty"`
+		OpenBrowserUrl           map[string]interface{} `json:"openBrowserUrl,omitempty"`
+		BrowserAction            map[string]interface{} `json:"browserAction,omitempty"`
+		OpenBrowserSetup         map[string]interface{} `json:"openBrowserSetup,omitempty"`
+		ConfirmBrowserSetup      map[string]interface{} `json:"confirmBrowserSetup,omitempty"`
+		ExecuteBrowserJavascript map[string]interface{} `json:"executeBrowserJavascript,omitempty"`
+		CaptureBrowserScreenshot map[string]interface{} `json:"captureBrowserScreenshot,omitempty"`
+		ClickBrowserPixel        map[string]interface{} `json:"clickBrowserPixel,omitempty"`
+		ReadUrlContent           map[string]interface{} `json:"readUrlContent,omitempty"`
+		RunExtensionCode         map[string]interface{} `json:"runExtensionCode,omitempty"`
+		Deploy                   map[string]interface{} `json:"deploy,omitempty"`
 	}
 
 	type rpcRequest struct {
@@ -1033,13 +1040,13 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 	}
 
 	switch reqType {
-	case "permission":
+	case "permission", "workflow_approval":
 		allow := req.Allow
 		scope := req.Scope
 		denyReason := ""
 		if req.Skipped {
 			allow = false
-		} else if req.OptionID == "5" || !req.Allow {
+		} else if req.OptionID == "5" || req.OptionID == "deny" || req.OptionID == "deny_with_feedback" || !req.Allow {
 			allow = false
 			denyReason = req.WriteInResponse
 		} else {
@@ -1047,18 +1054,40 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 			if scope <= 0 {
 				scope = 1
 			}
+			// Upstream browser_upload custom permissions only accept one-time approval (scope=1),
+			// and browser_venue only accepts one-time (1) or conversation (2). Clamp stale/wider
+			// scopes defensively so upstream never rejects an otherwise valid approval.
+			if isBrowserUploadPermissionTarget(req.Target) && scope > 1 {
+				scope = 1
+			} else if isBrowserVenuePermissionTarget(req.Target) && scope > 2 {
+				scope = 2
+			}
 		}
-		interaction.Permission = map[string]interface{}{
-			"allow":               allow,
-			"scope":               scope,
-			"userDenyInstruction": denyReason,
-			"editedTarget":        req.Target,
+		permPayload := map[string]interface{}{
+			"allow": allow,
 		}
+		if allow {
+			permPayload["scope"] = scope
+			// In upstream exa.cortex_pb.PermissionInteraction, edited_target is proto3 optional.
+			// Setting "editedTarget" in JSON—even to the unchanged original target or ""—sets
+			// HasEditedTarget()=true and causes upstream uploadPermissionRequester/venuePermissionRequester
+			// to reject with "browser file uploads do not support edited targets".
+			// Only emit editedTarget when explicitly provided, non-empty, changed, and supported.
+			if req.EditedTarget != nil {
+				edited := strings.TrimSpace(*req.EditedTarget)
+				if edited != "" && edited != req.Target && !isEditedTargetDisallowedPermission(req.Target) {
+					permPayload["editedTarget"] = edited
+				}
+			}
+		} else if denyReason != "" {
+			permPayload["userDenyInstruction"] = denyReason
+		}
+		interaction.Permission = permPayload
 
 	case "file_permission":
 		allow := req.Allow
 		scope := req.Scope
-		if req.Skipped || req.OptionID == "5" || !req.Allow {
+		if req.Skipped || req.OptionID == "5" || req.OptionID == "deny" || req.OptionID == "deny_with_feedback" || !req.Allow {
 			allow = false
 			scope = 0
 		} else {
@@ -1152,7 +1181,9 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 		}
 
 	case "elicitation":
-		action, contentJSON := p.buildElicitationResponse(req, port, token)
+		elicitReq := req
+		elicitReq.CascadeID = targetCascadeID
+		action, contentJSON := p.buildElicitationResponse(elicitReq, port, token)
 		elicit := map[string]interface{}{
 			"action": action,
 		}
@@ -1161,16 +1192,75 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 		}
 		interaction.Elicitation = elicit
 
-	default:
-		interaction.Permission = map[string]interface{}{
-			"allow":               req.Allow && !req.Skipped,
-			"scope":               req.Scope,
-			"userDenyInstruction": req.WriteInResponse,
+	case "send_command_input":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.SendCommandInput = map[string]interface{}{"confirm": confirm}
+
+	case "open_browser_url":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.OpenBrowserUrl = map[string]interface{}{"confirm": confirm}
+
+	case "browser_action":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.BrowserAction = map[string]interface{}{"confirm": confirm}
+
+	case "open_browser_setup":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.OpenBrowserSetup = map[string]interface{}{"confirm": confirm}
+
+	case "confirm_browser_setup":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.ConfirmBrowserSetup = map[string]interface{}{"confirm": confirm}
+
+	case "execute_browser_javascript":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.ExecuteBrowserJavascript = map[string]interface{}{"confirm": confirm}
+
+	case "capture_browser_screenshot":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.CaptureBrowserScreenshot = map[string]interface{}{"confirm": confirm}
+
+	case "click_browser_pixel":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.ClickBrowserPixel = map[string]interface{}{"confirm": confirm}
+
+	case "read_url_content":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.ReadUrlContent = map[string]interface{}{"confirm": confirm}
+
+	case "run_extension_code":
+		confirm := req.Allow && !req.Skipped && req.OptionID != "2" && req.OptionID != "5" && req.OptionID != "deny"
+		interaction.RunExtensionCode = map[string]interface{}{"confirm": confirm}
+
+	case "deploy":
+		cancelled := req.Skipped || !req.Allow || req.OptionID == "deny" || req.OptionID == "5"
+		deployPayload := map[string]interface{}{"cancel": cancelled}
+		if !cancelled {
+			if target := strings.TrimSpace(req.Target); target != "" {
+				deployPayload["subdomain"] = target
+			}
 		}
+		interaction.Deploy = deployPayload
+
+	default:
+		allow := req.Allow && !req.Skipped
+		permPayload := map[string]interface{}{
+			"allow": allow,
+		}
+		if allow {
+			scope := req.Scope
+			if scope <= 0 {
+				scope = 1
+			}
+			permPayload["scope"] = scope
+		} else if req.WriteInResponse != "" {
+			permPayload["userDenyInstruction"] = req.WriteInResponse
+		}
+		interaction.Permission = permPayload
 	}
 
 	rpcReq := rpcRequest{
-		CascadeID:   req.CascadeID,
+		CascadeID:   targetCascadeID,
 		Interaction: interaction,
 	}
 
@@ -1239,6 +1329,7 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 	}
 	slog.Info("[Proxy] ✅ HandleCascadeUserInteraction submitted",
 		"cascadeId", shortCascadeID(req.CascadeID),
+		"targetCascadeId", shortCascadeID(targetCascadeID),
 		"step", req.StepIndex,
 		"expectedStep", expectedStep,
 		"type", req.Type,
@@ -1250,10 +1341,19 @@ func (p *Proxy) HandleCascadeInteraction(w http.ResponseWriter, r *http.Request)
 		"source", interactionSource,
 	)
 
-	// Invalidate cache immediately so next poll and stream capture the new active state
+	// Invalidate cache immediately so next poll and stream capture the new active state.
+	// When the interaction was bubbled from a waiting subagent, invalidate both the child
+	// and parent cascades plus the trajectories summary snapshot so waitingSteps clears immediately.
 	ClearAttentionDismissed(req.CascadeID, "interaction")
 	ClearTrajectoryCache(req.CascadeID)
 	MarkCascadeMutated(req.CascadeID, 4*time.Second)
+	if targetCascadeID != "" && targetCascadeID != req.CascadeID {
+		ClearAttentionDismissed(targetCascadeID, "interaction")
+		ClearTrajectoryCache(targetCascadeID)
+		MarkCascadeMutated(targetCascadeID, 4*time.Second)
+		p.invalidateAllTrajectories()
+		p.notifyStreamTouch(targetCascadeID)
+	}
 	p.notifyStreamTouch(req.CascadeID)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1359,7 +1459,7 @@ func (p *Proxy) handleCascadeTaskStop(w http.ResponseWriter, r *http.Request) {
 // HandleCascadeRevertPreview handles POST /gateway/cascade/revert/preview.
 func (p *Proxy) HandleCascadeRevertPreview(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		writeAPIError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "api.err.method_not_allowed")
 		return
 	}
 	var req RevertPreviewRequest
@@ -1399,7 +1499,7 @@ func (p *Proxy) HandleCascadeRevertPreview(w http.ResponseWriter, r *http.Reques
 // HandleCascadeRevertExecute handles POST /gateway/cascade/revert/execute.
 func (p *Proxy) HandleCascadeRevertExecute(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		writeAPIError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "api.err.method_not_allowed")
 		return
 	}
 	var req RevertExecuteRequest

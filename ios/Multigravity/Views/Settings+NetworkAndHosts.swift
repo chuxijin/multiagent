@@ -168,6 +168,13 @@ struct NetworkDiagnosticsSettingsView: View {
     @State private var launchStatusText: String? = nil
     @State private var launchErrorText: String? = nil
     @State private var launchTask: Task<Void, Never>?
+    @State private var canStopUpstream = false
+    @State private var stopTarget: String? = nil
+    @State private var isStoppingUpstream = false
+    @State private var stopStatusText: String? = nil
+    @State private var stopErrorText: String? = nil
+    @State private var stopTask: Task<Void, Never>?
+    @State private var showStopConfirm = false
     @State private var launchProbeTick = 0
     @State private var nowDate = Date()
 
@@ -296,6 +303,26 @@ struct NetworkDiagnosticsSettingsView: View {
         return (item.isActive ? String(localized: "待测速") : String(localized: "备用"), .secondary)
     }
 
+    private func candidateNonSelectionReasonLabel(for item: NetworkCandidateRowModel) -> String? {
+        guard !item.isActive,
+              let status = connectionManager.endpointStatus(for: item.urlString),
+              status.isReachable,
+              let key = Self.normalizedKey(item.urlString),
+              let reason = connectionManager.lastElectionReasons[key] else {
+            return nil
+        }
+        switch reason {
+        case .slowerDirect, .higherLatency:
+            return String(localized: "延迟较高")
+        case .directPreferredOverPublic:
+            return String(localized: "直连优先")
+        case .stickyDirectTieKept, .stickyPublicKept:
+            return String(localized: "记忆锁定")
+        case .lowerPriorityFallback:
+            return nil
+        }
+    }
+
     var body: some View {
         Form {
             if settings.isDemoMode {
@@ -335,7 +362,7 @@ struct NetworkDiagnosticsSettingsView: View {
                 }
                 let activeStatus = connectionManager.endpointStatus(for: activeURL?.absoluteString)
                 let strictlyAvoidLanNow = connectionManager.strictlyAvoidLan
-                let activeIsReachableLan = (route?.kind == .lan) && (activeStatus?.isReachable == true)
+                let activeIsReachableDirect = (route?.kind == .lan || route?.kind == .tailscale) && (activeStatus?.isReachable == true)
                 let linkState: LinkHealthState = {
                     if let monitor = linkMonitor {
                         return monitor.linkState(at: nowDate)
@@ -463,13 +490,17 @@ struct NetworkDiagnosticsSettingsView: View {
                                         .controlSize(.small)
                                     Text(launchLabel)
                                         .foregroundColor(.secondary)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                        .minimumScaleFactor(0.85)
                                 } else {
                                     Image(systemName: "play.fill")
                                         .font(.system(size: 12.5, weight: .semibold))
                                     Text(launchLabel)
                                         .fontWeight(.semibold)
-                                        .lineLimit(1)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                        .minimumScaleFactor(0.85)
                                 }
                                 Spacer()
                             }
@@ -478,6 +509,61 @@ struct NetworkDiagnosticsSettingsView: View {
                         .disabled(isLaunchingUpstream)
 
                         if let err = launchErrorText, !err.isEmpty {
+                            HStack(alignment: .top, spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 13))
+                                    .foregroundColor(.orange)
+                                    .padding(.top, 2)
+                                Text(err)
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(.primary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+
+                    if (linkMonitor?.desktopState == "ok" || isStoppingUpstream) && (canStopUpstream || isStoppingUpstream) {
+                        let stopLabel: String = {
+                            if isStoppingUpstream {
+                                return stopStatusText
+                                    ?? (stopTarget == "cli"
+                                        ? String(localized: "正在退出电脑端 Antigravity CLI...")
+                                        : String(localized: "正在退出电脑端 Antigravity..."))
+                            }
+                            return stopTarget == "cli"
+                                ? String(localized: "退出电脑端 Antigravity CLI")
+                                : String(localized: "退出电脑端 Antigravity")
+                        }()
+                        Button(role: .destructive) {
+                            showStopConfirm = true
+                        } label: {
+                            HStack(spacing: 6) {
+                                Spacer()
+                                if isStoppingUpstream {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text(stopLabel)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                        .minimumScaleFactor(0.85)
+                                } else {
+                                    Image(systemName: "power")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                    Text(stopLabel)
+                                        .fontWeight(.semibold)
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.center)
+                                        .minimumScaleFactor(0.85)
+                                }
+                                Spacer()
+                            }
+                            .foregroundColor(isStoppingUpstream ? .secondary : .red)
+                        }
+                        .disabled(isStoppingUpstream)
+
+                        if let err = stopErrorText, !err.isEmpty {
                             HStack(alignment: .top, spacing: 8) {
                                 Image(systemName: "exclamationmark.triangle.fill")
                                     .font(.system(size: 13))
@@ -606,8 +692,9 @@ struct NetworkDiagnosticsSettingsView: View {
                             let badge = candidateStatusBadge(
                                 for: item,
                                 strictlyAvoidLan: strictlyAvoidLanNow,
-                                activeIsReachableLan: activeIsReachableLan
+                                activeIsReachableLan: activeIsReachableDirect
                             )
+                            let reasonLabel = candidateNonSelectionReasonLabel(for: item)
                             HStack(alignment: .center, spacing: 10) {
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 6) {
@@ -617,6 +704,8 @@ struct NetworkDiagnosticsSettingsView: View {
                                             Text("当前生效")
                                                 .font(.system(size: 10.5, weight: .semibold))
                                                 .foregroundColor(.indigo)
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
                                                 .background(Color.indigo.opacity(0.12))
@@ -628,12 +717,24 @@ struct NetworkDiagnosticsSettingsView: View {
                                         .foregroundColor(.secondary)
                                         .lineLimit(1)
                                         .truncationMode(.middle)
+                                        .environment(\.layoutDirection, .leftToRight)
                                 }
                                 Spacer(minLength: 8)
-                                Text(badge.text)
-                                    .font(.system(size: 12.5, weight: item.isActive ? .semibold : .regular, design: .monospaced))
-                                    .foregroundColor(badge.color)
-                                    .lineLimit(1)
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text(badge.text)
+                                        .font(.system(size: 12.5, weight: item.isActive ? .semibold : .regular, design: .monospaced))
+                                        .foregroundColor(badge.color)
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                    if let reasonLabel, !reasonLabel.isEmpty {
+                                        Text(reasonLabel)
+                                            .font(.system(size: 11))
+                                            .foregroundColor(.secondary.opacity(0.85))
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.trailing)
+                                            .minimumScaleFactor(0.85)
+                                    }
+                                }
                             }
                             .padding(.vertical, 2)
                         }
@@ -711,11 +812,32 @@ struct NetworkDiagnosticsSettingsView: View {
             fixedWebCopyTask = nil
             launchTask?.cancel()
             launchTask = nil
+            stopTask?.cancel()
+            stopTask = nil
+        }
+        .alert(
+            stopTarget == "cli"
+                ? String(localized: "退出电脑端 Antigravity CLI")
+                : String(localized: "退出电脑端 Antigravity"),
+            isPresented: $showStopConfirm
+        ) {
+            Button(String(localized: "取消"), role: .cancel) {}
+            Button(String(localized: "确认退出"), role: .destructive) {
+                triggerStopUpstream()
+            }
+        } message: {
+            Text(
+                stopTarget == "cli"
+                    ? String(localized: "确定要停止电脑端 Antigravity CLI 吗？网关会保持运行，稍后可随时重新启动。")
+                    : String(localized: "确定要退出电脑端 Antigravity 吗？网关会保持运行，如存在运行中的 Agent 任务或未保存弹窗将自动中止退出以保护数据。")
+            )
         }
         .task(id: "\(settings.isPaired)|\(settings.isDemoMode)|\(settings.serverURL?.absoluteString ?? "")|\(linkMonitor?.desktopState ?? "")|\(launchProbeTick)") {
             guard settings.isPaired, !settings.isDemoMode else {
                 canLaunchUpstream = false
                 launchTarget = nil
+                canStopUpstream = false
+                stopTarget = nil
                 return
             }
             if linkMonitor?.desktopState == "ok" {
@@ -730,7 +852,16 @@ struct NetworkDiagnosticsSettingsView: View {
                 if wasLaunching {
                     onUpstreamLaunched?()
                 }
+                let cap = await UpstreamLaunchRunner.probeCapability()
+                guard !Task.isCancelled else { return }
+                canStopUpstream = cap.canStop
+                stopTarget = cap.stopTarget
                 return
+            }
+            canStopUpstream = false
+            stopTarget = nil
+            if !isStoppingUpstream {
+                stopErrorText = nil
             }
             let cap = await UpstreamLaunchRunner.probeCapability()
             guard !Task.isCancelled else { return }
@@ -738,9 +869,13 @@ struct NetworkDiagnosticsSettingsView: View {
                 canLaunchUpstream = false
                 launchTarget = nil
                 launchErrorText = nil
+                canStopUpstream = cap.canStop
+                stopTarget = cap.stopTarget
             } else {
                 canLaunchUpstream = cap.canLaunch
                 launchTarget = cap.target
+                canStopUpstream = false
+                stopTarget = nil
             }
         }
         .task {
@@ -805,12 +940,45 @@ struct NetworkDiagnosticsSettingsView: View {
         }
     }
 
+    private func triggerStopUpstream() {
+        guard !isStoppingUpstream else { return }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        isStoppingUpstream = true
+        stopStatusText = nil
+        stopErrorText = nil
+        let targetHint = stopTarget
+        stopTask?.cancel()
+        stopTask = Task { @MainActor in
+            let outcome = await UpstreamLaunchRunner.stopAndWait(targetHint: targetHint) { msg in
+                stopStatusText = msg
+            }
+            guard !Task.isCancelled else { return }
+            isStoppingUpstream = false
+            stopStatusText = nil
+            switch outcome {
+            case .stopped:
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                canStopUpstream = false
+                stopTarget = nil
+                stopErrorText = nil
+                linkMonitor?.reconnect()
+                launchProbeTick += 1
+            case .failed(let msg), .timedOut(let msg):
+                stopErrorText = msg
+            case .cancelled:
+                break
+            }
+        }
+    }
+
     private func triggerReconnectAndProbe() {
         guard !isReconnecting else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         isReconnecting = true
+        connectionManager.invalidatePreferredEndpointForCurrentNetwork()
         Task {
-            _ = await connectionManager.probeEndpoints(forceLanProbe: true)
+            await AcceleratedConnectionPool.shared.evictAll()
+            _ = await connectionManager.probeEndpoints(forceLanProbe: true, ignoreRememberedPreference: true)
             linkMonitor?.reconnect()
             launchProbeTick += 1
             isReconnecting = false
@@ -857,6 +1025,7 @@ struct NetworkDiagnosticsSettingsView: View {
 struct PairedHostsSettingsView: View {
     @State private var store = GatewayProfileStore.shared
     @State private var settings = AppSettings.shared
+    @State private var watchBridge = WatchPairingBridge.shared
     let onAddGateway: () -> Void
     let onDismissSettings: () -> Void
 
@@ -870,6 +1039,19 @@ struct PairedHostsSettingsView: View {
 
     private var cameraRestricted: Bool {
         AVCaptureDevice.authorizationStatus(for: .video) == .restricted
+    }
+
+    private var watchEntryStatusText: String {
+        if let devId = watchBridge.lastWatchDeviceId, !devId.isEmpty {
+            return String(localized: "已独立配对")
+        }
+        if watchBridge.isCompanionModeAvailable {
+            return String(localized: "通过 iPhone 连接")
+        }
+        if watchBridge.isWatchPaired {
+            return String(localized: "离机独立直连")
+        }
+        return String(localized: "未配对")
     }
 
     var body: some View {
@@ -925,6 +1107,31 @@ struct PairedHostsSettingsView: View {
                     .padding(.vertical, 2)
                     .contentShape(Rectangle())
                 }
+
+                if watchBridge.isSupported {
+                    NavigationLink {
+                        WatchPairingSheetView()
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "applewatch")
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundColor(.indigo)
+                            Text("添加 Apple Watch")
+                                .font(.system(size: 16, weight: .medium))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .layoutPriority(1)
+                            Spacer(minLength: 8)
+                            Text(watchEntryStatusText)
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
             }
         }
         .navigationTitle("已配对主机")
@@ -953,6 +1160,7 @@ struct PairedHostsSettingsView: View {
         }
         .animation(.spring(response: 0.28, dampingFraction: 0.85), value: copiedToastText)
         .onAppear {
+            watchBridge.activate()
             if store.profiles.count > 1 {
                 store.refreshInactiveSummaries(force: false, minInterval: 20.0)
             }

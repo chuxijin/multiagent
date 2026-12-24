@@ -9,11 +9,11 @@ import UniformTypeIdentifiers
 /// Accepts web URLs, webpages, plain/rich text, images (single & multi-select),
 /// videos, audio/voice memos, PDFs, contacts/calendar items, archives (including WeChat `.zip`),
 /// and arbitrary files. Payloads are streamed directly into the shared App Group container
-/// (staying well below the ~120 MB extension Jetsam limit) and handed off to `Multigravity` via
-/// `multigravity://share?batch=<id>` with a graceful fallback if the host blocks launch.
+/// (staying well below the ~120 MB extension Jetsam limit) and handed off to `MultiAgent` via
+/// `multiagent://share?batch=<id>` with a graceful fallback if the host blocks launch.
 final class ShareViewController: UIViewController {
     nonisolated private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "com.ghsaimo.antigravity.ShareExtension",
+        subsystem: Bundle.main.bundleIdentifier ?? "com.chuxijin.multiagent.ShareExtension",
         category: "ShareExtension"
     )
     private var hasStarted = false

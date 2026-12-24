@@ -434,6 +434,61 @@ func (p *Proxy) prewarmCascadeCache(cascadeID string) {
 	_, _ = p.fetchUpstreamTrajectoryWithMaxAge(cascadeID, port, token, 1*time.Second)
 }
 
+// extractRawSummaryTitle reads the top-level upstream auto-generated "summary" field
+// from a cached raw summary entry without allocating a full map.
+func extractRawSummaryTitle(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var probe struct {
+		Summary string `json:"summary"`
+	}
+	if json.Unmarshal(raw, &probe) != nil {
+		return ""
+	}
+	s := strings.TrimSpace(probe.Summary)
+	if s == "未命名会话" {
+		return ""
+	}
+	return s
+}
+
+// diskTitleMatchesUpstreamSummary reports whether a Desktop .pbtxt title positively
+// matches an upstream auto-generated summary (exact match, SanitizeTitle match, or
+// upstream auto-truncation prefix with "..." / "…"). Empty or untitled-placeholder
+// inputs never match.
+func diskTitleMatchesUpstreamSummary(diskTitle, upstreamSummary string) bool {
+	diskTitle = strings.TrimSpace(diskTitle)
+	upstreamSummary = strings.TrimSpace(upstreamSummary)
+	if diskTitle == "" || isUntitledPlaceholderTitle(diskTitle) {
+		return false
+	}
+	if upstreamSummary == "" || isUntitledPlaceholderTitle(upstreamSummary) {
+		return false
+	}
+	return diskTitle == upstreamSummary ||
+		diskTitle == SanitizeTitle(upstreamSummary) ||
+		isAutoTruncatedSummaryTitle(diskTitle, upstreamSummary)
+}
+
+// isDesktopDiskTitleUserEdit reports whether a title observed in Desktop's local
+// annotations/<cid>.pbtxt represents an actual manual user rename rather than
+// Antigravity auto-persisting its generated summary (or updating last_user_view_time
+// on an already-titled .pbtxt). Mirrors the edit-detection invariant in
+// extractFutureTitleCandidateInDirs so background auto-translation is never
+// falsely suppressed by Antigravity 2.42+ auto-writing title:"..." to disk.
+func isDesktopDiskTitleUserEdit(diskTitle, upstreamSummary string) bool {
+	diskTitle = strings.TrimSpace(diskTitle)
+	upstreamSummary = strings.TrimSpace(upstreamSummary)
+	if diskTitle == "" || isUntitledPlaceholderTitle(diskTitle) {
+		return false
+	}
+	if upstreamSummary == "" || isPlaceholderOrRawPromptTitle(upstreamSummary) {
+		return false
+	}
+	return !diskTitleMatchesUpstreamSummary(diskTitle, upstreamSummary)
+}
+
 // StartDesktopFocusWatcher starts a lightweight poller monitoring annotations for desktop IDE tab switches.
 func (p *Proxy) StartDesktopFocusWatcher(ctx context.Context) {
 	p.startDesktopFocusWatcherWithInterval(ctx, 2*time.Second)
@@ -528,12 +583,17 @@ func (p *Proxy) startDesktopFocusWatcherWithInterval(ctx context.Context, interv
 				titleChanged := false
 				trimmedTitle := strings.TrimSpace(annFields.title)
 				if trimmedTitle != "" && trimmedTitle != "未命名会话" {
+					upstreamSummary := extractRawSummaryTitle(p.LookupSummaryRaw(cid))
 					prevTitle := strings.TrimSpace(getCachedCascadeTitleAny(cid))
 					titleChanged = trimmedTitle != prevTitle
 					patchedTitle = p.summariesHub.PatchEntryTitle(port, cid, trimmedTitle)
 					setCachedCascadeTitle(cid, trimmedTitle)
 					if !isFocusSuppressed {
-						p.MarkConversationTitleUserEdited(cid, trimmedTitle)
+						if isDesktopDiskTitleUserEdit(trimmedTitle, upstreamSummary) {
+							p.MarkConversationTitleTentativeDiskEdit(cid, trimmedTitle)
+						} else if diskTitleMatchesUpstreamSummary(trimmedTitle, upstreamSummary) {
+							p.ReconcileConversationTitleTentativeDiskEdit(cid, upstreamSummary)
+						}
 					}
 				}
 				missingFromHub := p.summariesHub.IsLive() && len(p.summariesHub.LookupRaw(cid)) == 0

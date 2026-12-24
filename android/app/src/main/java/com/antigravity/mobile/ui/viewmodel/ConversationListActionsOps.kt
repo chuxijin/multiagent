@@ -649,6 +649,7 @@ internal fun ConversationListViewModel.unpairActiveGatewayImpl(onAllRemoved: () 
         _projects.value = emptyList()
         _projectsError.value = null
         _quotaData.value = null
+        quotaStateApplySeq = 0L
         _tokenHistory.value = null
         com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
         lastTokenHistoryFetchAtMs = 0L
@@ -708,6 +709,7 @@ internal fun ConversationListViewModel.unpairActiveGatewayImpl(onAllRemoved: () 
         _projects.value = emptyList()
         _projectsError.value = null
         _quotaData.value = null
+        quotaStateApplySeq = 0L
         _tokenHistory.value = null
     com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
         lastTokenHistoryFetchAtMs = 0L
@@ -769,6 +771,7 @@ internal fun ConversationListViewModel.unpairImpl(onComplete: () -> Unit = {}) {
     _projects.value = emptyList()
     _projectsError.value = null
     _quotaData.value = null
+    quotaStateApplySeq = 0L
     _tokenHistory.value = null
     com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
     lastTokenHistoryFetchAtMs = 0L

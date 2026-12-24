@@ -670,8 +670,10 @@ test("streaming body size limit, non-object JSON rejection, collapse_id validati
   };
   const origFetch = globalThis.fetch;
   let apnsCalls = 0;
-  globalThis.fetch = async () => {
+  const capturedCollapseIds = [];
+  globalThis.fetch = async (_url, init) => {
     apnsCalls++;
+    capturedCollapseIds.push(init?.headers?.["apns-collapse-id"] || "");
     return new Response("", { status: 200, headers: { "apns-id": "id-" + apnsCalls } });
   };
   try {
@@ -702,7 +704,7 @@ test("streaming body size limit, non-object JSON rejection, collapse_id validati
       assert.equal(res.status, 400);
     }
 
-    // 3. Invalid collapse_id rejected with 400.
+    // 3. Control-char / CRLF collapse_id rejected with 400; legacy printable collapse_id deterministically normalized.
     const lowerTok = "cd".repeat(32);
     const badCollapseRes = await worker.fetch(new Request("https://push.example.com/v1/push/alert", {
       method: "POST",
@@ -711,10 +713,23 @@ test("streaming body size limit, non-object JSON rejection, collapse_id validati
         device_token: lowerTok,
         title: "T",
         body: "B",
-        collapse_id: "invalid id with spaces",
+        collapse_id: "invalid\r\nid",
       }),
     }), env);
     assert.equal(badCollapseRes.status, 400);
+
+    const legacyCollapseRes = await worker.fetch(new Request("https://push.example.com/v1/push/live-activity", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.73" },
+      body: JSON.stringify({
+        push_token: lowerTok,
+        event: "end",
+        collapse_id: "la-projects/foo/locations/us/sessions/1",
+        content_state: { status: "IDLE" },
+      }),
+    }), env);
+    assert.equal(legacyCollapseRes.status, 200);
+    assert.match(capturedCollapseIds[0], /^norm-[0-9a-f]{32}$/);
 
     // 4. Mixed-case APNs tokens normalize to lowercase and coalesce identical background bursts.
     const bg1 = await worker.fetch(new Request("https://push.example.com/v1/push/background", {
@@ -741,7 +756,7 @@ test("streaming body size limit, non-object JSON rejection, collapse_id validati
     assert.equal(bg2.status, 200);
     const bg2Json = await bg2.json();
     assert.equal(bg2Json.throttled, true);
-    assert.equal(apnsCalls, 1);
+    assert.equal(apnsCalls, 2);
   } finally {
     globalThis.fetch = origFetch;
   }
@@ -794,4 +809,112 @@ test("IPv6 /64 normalization shares IP rate-limit bucket across /128 siblings", 
     globalThis.fetch = origFetch;
     Date.now = origNow;
   }
+});
+
+test("watchOS topic_suffix whitelist allows .watchkitapp and rejects arbitrary topics", async () => {
+  const env = makeTestAPNsEnv();
+  const origFetch = globalThis.fetch;
+  const seenTopics = [];
+
+  globalThis.fetch = async (_url, init) => {
+    seenTopics.push(init?.headers?.["apns-topic"]);
+    return new Response("", { status: 200, headers: { "apns-id": `w-${seenTopics.length}` } });
+  };
+
+  try {
+    const watchAlert = await worker.fetch(new Request("https://push.multigravity.app/v1/push/alert", {
+      method: "POST",
+      headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.81" },
+      body: JSON.stringify({
+        device_token: hexToken("aa11"),
+        env: "production",
+        topic_suffix: ".watchkitapp",
+        title: "Watch Approval",
+        body: "Allow command",
+      }),
+    }), env);
+    assert.equal(watchAlert.status, 200);
+
+    const watchBg = await worker.fetch(new Request("https://push.multigravity.app/v1/push/background", {
+      method: "POST",
+      headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.82" },
+      body: JSON.stringify({
+        device_token: hexToken("bb22"),
+        env: "production",
+        topic_suffix: ".watchkitapp",
+        action: "dismiss_approval",
+        cascade_id: "c-watch",
+      }),
+    }), env);
+    assert.equal(watchBg.status, 200);
+
+    for (const bad of [".evil", "com.other.app", ".voip"]) {
+      const rejected = await worker.fetch(new Request("https://push.multigravity.app/v1/push/alert", {
+        method: "POST",
+        headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.83" },
+        body: JSON.stringify({
+          device_token: hexToken("cc33"),
+          env: "production",
+          topic_suffix: bad,
+          title: "Bad",
+          body: "Topic",
+        }),
+      }), env);
+      assert.equal(rejected.status, 400);
+    }
+
+    assert.deepEqual(seenTopics, [
+      "com.ghsaimo.antigravity.watchkitapp",
+      "com.ghsaimo.antigravity.watchkitapp",
+    ]);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("invalid push_token / device_token returns 400 with unregistered=true for legacy gateway eviction", async () => {
+  const env = makeTestAPNsEnv();
+  const res = await worker.fetch(new Request("https://push.multigravity.app/v1/push/live-activity", {
+    method: "POST",
+    headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.84" },
+    body: JSON.stringify({
+      push_token: "not-a-valid-hex-token",
+      event: "end",
+      content_state: { status: "COMPLETED" },
+    }),
+  }), env);
+  assert.equal(res.status, 400);
+  const body = await res.json();
+  assert.equal(body.ok, false);
+  assert.equal(body.unregistered, true);
+  assert.equal(body.reason, "BadDeviceToken");
+});
+
+test("live-activity rejects array content_state and array attributes with 400", async () => {
+  const env = makeTestAPNsEnv();
+  const tok = hexToken("ef01");
+
+  const r1 = await worker.fetch(new Request("https://push.multigravity.app/v1/push/live-activity", {
+    method: "POST",
+    headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.85" },
+    body: JSON.stringify({
+      push_token: tok,
+      event: "update",
+      content_state: ["not", "an", "object"],
+    }),
+  }), env);
+  assert.equal(r1.status, 400);
+
+  const r2 = await worker.fetch(new Request("https://push.multigravity.app/v1/push/live-activity", {
+    method: "POST",
+    headers: { "content-type": "application/json", "CF-Connecting-IP": "198.51.100.86" },
+    body: JSON.stringify({
+      push_token: tok,
+      event: "start",
+      attributes_type: "TaskAttributes",
+      attributes: ["invalid"],
+      content_state: { status: "RUNNING" },
+    }),
+  }), env);
+  assert.equal(r2.status, 400);
 });

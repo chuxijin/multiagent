@@ -9,12 +9,15 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Density
 import androidx.core.view.WindowCompat
+import com.antigravity.mobile.ui.components.CoordinatedTextToolbar
 
 val LocalAppColors = staticCompositionLocalOf<AppColors> {
     error("No AppColors provided")
@@ -119,6 +122,7 @@ private fun buildMaterialScheme(appColors: AppColors): androidx.compose.material
 @Composable
 fun AntigravityTheme(
     themeMode: String = "system",
+    userBubbleStyle: String = "indigo",
     content: @Composable () -> Unit
 ) {
     val isSystemDark = isSystemInDarkTheme()
@@ -128,7 +132,19 @@ fun AntigravityTheme(
         else -> isSystemDark
     }
 
-    val appColors = if (isDark) DarkAppColors else LightAppColors
+    val resolvedBubbleStyle = UserBubbleStyle.fromId(userBubbleStyle)
+    val bubblePalette = resolvedBubbleStyle.resolve(isDark)
+    val baseColors = if (isDark) DarkAppColors else LightAppColors
+    val appColors = if (resolvedBubbleStyle == UserBubbleStyle.INDIGO) {
+        baseColors
+    } else {
+        baseColors.copy(
+            userBubbleBg = bubblePalette.bg,
+            userBubbleText = bubblePalette.fg,
+            userBubbleBorder = bubblePalette.border,
+            userBubbleStyle = resolvedBubbleStyle.id
+        )
+    }
     val materialColors = if (isDark) DarkMaterialColorScheme else LightMaterialColorScheme
 
     val view = LocalView.current
@@ -141,7 +157,19 @@ fun AntigravityTheme(
         }
     }
 
-    CompositionLocalProvider(LocalAppColors provides appColors) {
+    val baseTextToolbar = LocalTextToolbar.current
+    val coordinatedTextToolbar = remember(baseTextToolbar, view) {
+        if (baseTextToolbar is CoordinatedTextToolbar) {
+            baseTextToolbar
+        } else {
+            CoordinatedTextToolbar(base = baseTextToolbar, view = view)
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalAppColors provides appColors,
+        LocalTextToolbar provides coordinatedTextToolbar
+    ) {
         MaterialTheme(
             colorScheme = materialColors,
             typography = Typography,

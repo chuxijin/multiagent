@@ -8,6 +8,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const delta2MinBaseBytes = 128
@@ -31,17 +32,29 @@ type deltaPlannerBaseline struct {
 }
 
 // utf16Len returns the exact UTF-16 code unit length of s (matching JS .length,
-// Kotlin .length, and Swift .utf16.count in O(len(s))).
+// Kotlin .length, and Swift .utf16.count in O(len(s))), with a pure-ASCII fast path.
 func utf16Len(s string) int {
-	n := 0
-	for _, r := range s {
-		if r > 0xFFFF {
-			n += 2
-		} else {
-			n++
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			n := i
+			for i < len(s) {
+				if s[i] < utf8.RuneSelf {
+					i++
+					n++
+					continue
+				}
+				r, size := utf8.DecodeRuneInString(s[i:])
+				if r > 0xFFFF {
+					n += 2
+				} else {
+					n++
+				}
+				i += size
+			}
+			return n
 		}
 	}
-	return n
+	return len(s)
 }
 
 // streamDeltaState remembers what one WebSocket client has already been sent so that,
@@ -129,16 +142,12 @@ func (h *fnv64) num(n int) {
 }
 
 func (h *fnv64) i64(n int64) {
-	v := uint64(*h)
 	u := uint64(n)
-	for i := 0; i < 8; i++ {
-		v = (v ^ byteToU64(byte(u))) * fnvPrime64
-		u >>= 8
-	}
-	*h = fnv64(v)
+	u ^= u >> 30
+	u *= 0xbf58476d1ce4e5b9
+	u ^= u >> 27
+	*h = fnv64((uint64(*h) ^ u) * fnvPrime64)
 }
-
-func byteToU64(b byte) uint64 { return uint64(b) }
 
 func hashWorkflowItem(h *fnv64, wf *WorkflowItem) {
 	if wf == nil {
@@ -523,48 +532,7 @@ func hashStepMode(s *TrajectoryStep, includePlannerText bool) uint64 {
 	} else {
 		h.u8(0)
 	}
-	if s.RequestedInteraction != nil {
-		h.u8(1)
-		ri := s.RequestedInteraction
-		if ri.Permission != nil {
-			h.u8(1)
-			h.str(ri.Permission.Resource.Action)
-			h.str(ri.Permission.Resource.Target)
-			h.str(ri.Permission.ActionDescription)
-		} else {
-			h.u8(0)
-		}
-		if ri.AskQuestion != nil {
-			h.u8(1)
-			h.num(len(ri.AskQuestion.Questions))
-			for i := range ri.AskQuestion.Questions {
-				q := &ri.AskQuestion.Questions[i]
-				h.str(q.Question)
-				h.flag(q.IsMultiSelect)
-				h.num(len(q.Options))
-				for j := range q.Options {
-					h.str(q.Options[j].ID)
-					h.str(q.Options[j].Text)
-				}
-			}
-		} else {
-			h.u8(0)
-		}
-		if ri.RunCommand != nil {
-			h.u8(1)
-			h.str(ri.RunCommand.CommandLine)
-		} else {
-			h.u8(0)
-		}
-		if ri.FilePermission != nil {
-			h.u8(1)
-			h.str(ri.FilePermission.AbsolutePathURI)
-		} else {
-			h.u8(0)
-		}
-	} else {
-		h.u8(0)
-	}
+	hashRequestedInteraction(&h, s.RequestedInteraction)
 	if s.AskQuestion != nil {
 		h.u8(1)
 		h.num(len(s.AskQuestion.Questions))

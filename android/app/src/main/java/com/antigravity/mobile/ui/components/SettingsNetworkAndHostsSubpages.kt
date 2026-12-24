@@ -106,6 +106,7 @@ import com.antigravity.mobile.data.service.NotificationSoundPlayer
 import com.antigravity.mobile.data.service.PreferencesManager
 import com.antigravity.mobile.data.service.UpstreamLaunchCapability
 import com.antigravity.mobile.data.service.UpstreamLaunchOutcome
+import com.antigravity.mobile.data.service.UpstreamStopOutcome
 import com.antigravity.mobile.data.service.clearAIAssistLogs
 import com.antigravity.mobile.data.service.fetchAIAssistLogs
 import com.antigravity.mobile.data.service.fetchDesktopUpdateStatus
@@ -160,6 +161,7 @@ internal fun NetworkDiagnosticsSubpageContent(
     val isPaired = prefs.isPaired()
     val isDemoMode by prefs.isDemoModeFlow.collectAsState()
     val endpointStatuses by connectionManager.endpointStatuses.collectAsState()
+    val lastElectionReasons by connectionManager.lastElectionReasons.collectAsState()
     val isProbing by connectionManager.isProbing.collectAsState()
     val lastProbeTime by connectionManager.lastProbeTime.collectAsState()
     val activeGatewayBaseUrl by prefs.gatewayBaseUrlFlow.collectAsState()
@@ -176,6 +178,13 @@ internal fun NetworkDiagnosticsSubpageContent(
     var launchStatusText by remember { mutableStateOf<String?>(null) }
     var launchFeedbackError by remember { mutableStateOf<String?>(null) }
     var launchJob by remember { mutableStateOf<Job?>(null) }
+    var canStopUpstream by remember { mutableStateOf(false) }
+    var stopTarget by remember { mutableStateOf<String?>(null) }
+    var isStoppingUpstream by remember { mutableStateOf(false) }
+    var stopStatusText by remember { mutableStateOf<String?>(null) }
+    var stopFeedbackError by remember { mutableStateOf<String?>(null) }
+    var stopJob by remember { mutableStateOf<Job?>(null) }
+    var showStopConfirmDialog by remember { mutableStateOf(false) }
     var launchProbeTrigger by remember { mutableIntStateOf(0) }
 
     val nowMs by produceState(System.currentTimeMillis()) {
@@ -200,8 +209,15 @@ internal fun NetworkDiagnosticsSubpageContent(
     }
 
     LaunchedEffect(isPaired, isDemoMode, activeGatewayBaseUrl, linkSnapshot?.desktop, launchProbeTrigger) {
-        if (!isPaired || isDemoMode || linkSnapshot?.desktop == "ok") {
-            val wasLaunching = isLaunchingUpstream && linkSnapshot?.desktop == "ok"
+        if (!isPaired || isDemoMode) {
+            canLaunchUpstream = false
+            launchTarget = null
+            canStopUpstream = false
+            stopTarget = null
+            return@LaunchedEffect
+        }
+        if (linkSnapshot?.desktop == "ok") {
+            val wasLaunching = isLaunchingUpstream
             if (wasLaunching) {
                 launchJob?.cancel()
                 launchJob = null
@@ -216,7 +232,17 @@ internal fun NetworkDiagnosticsSubpageContent(
             if (wasLaunching) {
                 onUpstreamLaunched?.invoke()
             }
+            val cap = onProbeUpstreamLaunch?.invoke()
+                ?: ApiClient.defaultInstance?.probeUpstreamLaunchCapability()
+                ?: UpstreamLaunchCapability(canLaunch = false)
+            canStopUpstream = cap.canStop
+            stopTarget = cap.stopTarget
             return@LaunchedEffect
+        }
+        canStopUpstream = false
+        stopTarget = null
+        if (!isStoppingUpstream) {
+            stopFeedbackError = null
         }
         val cap = onProbeUpstreamLaunch?.invoke()
             ?: ApiClient.defaultInstance?.probeUpstreamLaunchCapability()
@@ -225,9 +251,13 @@ internal fun NetworkDiagnosticsSubpageContent(
             canLaunchUpstream = false
             launchTarget = null
             launchFeedbackError = null
+            canStopUpstream = cap.canStop
+            stopTarget = cap.stopTarget
         } else {
             canLaunchUpstream = cap.canLaunch
             launchTarget = cap.target
+            canStopUpstream = false
+            stopTarget = null
         }
     }
 
@@ -235,6 +265,8 @@ internal fun NetworkDiagnosticsSubpageContent(
         onDispose {
             launchJob?.cancel()
             launchJob = null
+            stopJob?.cancel()
+            stopJob = null
         }
     }
 
@@ -340,7 +372,8 @@ internal fun NetworkDiagnosticsSubpageContent(
         }
         list
     }
-    val activeIsReachableLan = route?.kind == GatewayRouteKind.LAN && activeStatus?.isReachable == true
+    val activeIsReachableDirect = (route?.kind == GatewayRouteKind.LAN || route?.kind == GatewayRouteKind.TAILSCALE) &&
+        activeStatus?.isReachable == true
     val fixedWebLink = remember(
         activeUrl,
         prefs.primaryCloudUrl,
@@ -611,6 +644,149 @@ internal fun NetworkDiagnosticsSubpageContent(
                     }
                 }
 
+                if (!isDemoMode && (linkSnapshot?.desktop == "ok" || isStoppingUpstream) && (canStopUpstream || isStoppingUpstream)) {
+                    val stopLabel = when {
+                        isStoppingUpstream -> stopStatusText
+                            ?: if (stopTarget == "cli") "正在退出电脑端 Antigravity CLI...".loc else "正在退出电脑端 Antigravity...".loc
+                        stopTarget == "cli" -> "退出电脑端 Antigravity CLI".loc
+                        else -> "退出电脑端 Antigravity".loc
+                    }
+                    HorizontalDivider(color = colors.separator.copy(alpha = 0.4f), thickness = 0.5.dp)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(enabled = !isStoppingUpstream) {
+                                haptic.light()
+                                showStopConfirmDialog = true
+                            }
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        if (isStoppingUpstream) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(15.dp),
+                                strokeWidth = 2.dp,
+                                color = colors.accentRed
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stopLabel,
+                                color = colors.textSecondary,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.PowerSettingsNew,
+                                contentDescription = null,
+                                tint = colors.accentRed,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stopLabel,
+                                color = colors.accentRed,
+                                fontSize = 14.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    if (!stopFeedbackError.isNullOrBlank()) {
+                        HorizontalDivider(color = colors.separator.copy(alpha = 0.4f), thickness = 0.5.dp)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(colors.accentOrange.copy(alpha = if (colors.isDark) 0.14f else 0.10f))
+                                .padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.Top,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = colors.accentOrange,
+                                modifier = Modifier.size(15.dp).padding(top = 1.dp)
+                            )
+                            Text(
+                                text = stopFeedbackError.orEmpty(),
+                                color = colors.textPrimary,
+                                fontSize = 12.5.sp,
+                                lineHeight = 18.sp
+                            )
+                        }
+                    }
+                }
+
+                if (showStopConfirmDialog) {
+                    val dialogTitle = if (stopTarget == "cli") "退出电脑端 Antigravity CLI".loc else "退出电脑端 Antigravity".loc
+                    val dialogMessage = if (stopTarget == "cli") {
+                        "确定要停止电脑端 Antigravity CLI 吗？网关会保持运行，稍后可随时重新启动。".loc
+                    } else {
+                        "确定要退出电脑端 Antigravity 吗？网关会保持运行，如存在运行中的 Agent 任务或未保存弹窗将自动中止退出以保护数据。".loc
+                    }
+                    AlertDialog(
+                        onDismissRequest = { showStopConfirmDialog = false },
+                        containerColor = colors.surface,
+                        titleContentColor = colors.textPrimary,
+                        textContentColor = colors.textSecondary,
+                        title = { Text(text = dialogTitle, fontWeight = FontWeight.SemiBold) },
+                        text = { Text(text = dialogMessage, fontSize = 14.sp, lineHeight = 20.sp) },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    showStopConfirmDialog = false
+                                    if (isStoppingUpstream) return@TextButton
+                                    haptic.medium()
+                                    isStoppingUpstream = true
+                                    stopFeedbackError = null
+                                    stopStatusText = null
+                                    val targetHint = stopTarget
+                                    stopJob?.cancel()
+                                    stopJob = scope.launch {
+                                        val outcome = ApiClient.defaultInstance?.stopUpstreamAndWait(targetHint) { msg ->
+                                            stopStatusText = msg
+                                        } ?: UpstreamStopOutcome.Failed("退出电脑端 Antigravity 失败，请检查电脑状态后重试".loc)
+                                        isStoppingUpstream = false
+                                        stopStatusText = null
+                                        when (outcome) {
+                                            is UpstreamStopOutcome.Stopped -> {
+                                                canStopUpstream = false
+                                                stopTarget = null
+                                                stopFeedbackError = null
+                                                onReconnectEvents?.invoke()
+                                                launchProbeTrigger++
+                                            }
+                                            is UpstreamStopOutcome.Failed -> {
+                                                stopFeedbackError = outcome.message
+                                            }
+                                            is UpstreamStopOutcome.TimedOut -> {
+                                                stopFeedbackError = outcome.message
+                                            }
+                                        }
+                                    }
+                                }
+                            ) {
+                                Text(
+                                    text = "确认退出".loc,
+                                    color = colors.accentRed,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { showStopConfirmDialog = false }) {
+                                Text(text = "取消".loc, color = colors.textSecondary)
+                            }
+                        }
+                    )
+                }
+
                 HorizontalDivider(color = colors.separator.copy(alpha = 0.4f), thickness = 0.5.dp)
                 Row(
                     modifier = Modifier
@@ -618,9 +794,14 @@ internal fun NetworkDiagnosticsSubpageContent(
                         .clickable(enabled = !isReconnecting) {
                             haptic.light()
                             isReconnecting = true
+                            connectionManager.invalidatePreferredEndpointForCurrentNetwork()
                             scope.launch {
                                 try {
-                                    connectionManager.probeEndpoints(prefs, forceLanProbe = true)
+                                    connectionManager.probeEndpoints(
+                                        prefs = prefs,
+                                        forceLanProbe = true,
+                                        ignoreRememberedPreference = true
+                                    )
                                     onReconnectEvents?.invoke()
                                     launchProbeTrigger++
                                 } finally {
@@ -839,9 +1020,21 @@ internal fun NetworkDiagnosticsSubpageContent(
                                 }
                             }
                             isProbing -> "测速中...".loc to colors.textSecondary
-                            !item.isActive && activeIsReachableLan -> "待命".loc to colors.textSecondary
+                            !item.isActive && activeIsReachableDirect -> "待命".loc to colors.textSecondary
                             item.isActive -> "待测速".loc to colors.textSecondary
                             else -> "备用".loc to colors.textSecondary
+                        }
+                        val nonSelectionReasonLabel: String? = if (!item.isActive && itemStatus?.isReachable == true) {
+                            when (lastElectionReasons[itemKey]) {
+                                com.antigravity.mobile.data.service.RouteNonSelectionReason.SLOWER_DIRECT,
+                                com.antigravity.mobile.data.service.RouteNonSelectionReason.HIGHER_LATENCY -> "延迟较高".loc
+                                com.antigravity.mobile.data.service.RouteNonSelectionReason.DIRECT_PREFERRED_OVER_PUBLIC -> "直连优先".loc
+                                com.antigravity.mobile.data.service.RouteNonSelectionReason.STICKY_DIRECT_TIE_KEPT,
+                                com.antigravity.mobile.data.service.RouteNonSelectionReason.STICKY_PUBLIC_KEPT -> "记忆锁定".loc
+                                else -> null
+                            }
+                        } else {
+                            null
                         }
 
                         Row(
@@ -895,17 +1088,32 @@ internal fun NetworkDiagnosticsSubpageContent(
                                 )
                             }
                             Spacer(modifier = Modifier.width(10.dp))
-                            Text(
-                                text = badgeText,
-                                color = badgeColor,
-                                fontSize = 12.5.sp,
-                                fontWeight = if (item.isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                fontFamily = FontFamily.Monospace,
-                                textAlign = TextAlign.End,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
+                            Column(
+                                horizontalAlignment = Alignment.End,
+                                verticalArrangement = Arrangement.spacedBy(2.dp),
                                 modifier = Modifier.widthIn(max = 148.dp)
-                            )
+                            ) {
+                                Text(
+                                    text = badgeText,
+                                    color = badgeColor,
+                                    fontSize = 12.5.sp,
+                                    fontWeight = if (item.isActive) FontWeight.SemiBold else FontWeight.Normal,
+                                    fontFamily = FontFamily.Monospace,
+                                    textAlign = TextAlign.End,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!nonSelectionReasonLabel.isNullOrEmpty()) {
+                                    Text(
+                                        text = nonSelectionReasonLabel,
+                                        color = colors.textSecondary.copy(alpha = 0.82f),
+                                        fontSize = 11.sp,
+                                        textAlign = TextAlign.End,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
                         }
                     }
                 }

@@ -522,11 +522,46 @@ func encodeFileURIForMarkdown(uri string) string {
 	return r.Replace(uri)
 }
 
+func normalizeCodexFileCitations(text string) string {
+	return codexFileCitationTagRe.ReplaceAllStringFunc(text, func(tag string) string {
+		attrs := strings.TrimSuffix(strings.TrimPrefix(tag, ":codex-file-citation{"), "}")
+		match := codexFileCitationPathRe.FindStringSubmatch(attrs)
+		if len(match) != 2 {
+			return tag
+		}
+
+		rawPath := match[1]
+		filePath := strings.Trim(rawPath, "'")
+		if strings.HasPrefix(rawPath, `"`) {
+			if decoded, err := strconv.Unquote(rawPath); err == nil {
+				filePath = decoded
+			}
+		}
+		filePath = strings.TrimSpace(filePath)
+		if filePath == "" {
+			return tag
+		}
+
+		fileName := filepath.Base(strings.ReplaceAll(filePath, `\`, "/"))
+		if fileName == "." || fileName == "/" || fileName == "" {
+			return tag
+		}
+		label := fileName
+		if strings.Contains(attrs, `purpose="output"`) {
+			label = "下载 " + label
+		}
+		return fmt.Sprintf("[%s](%s)", label, encodeFileURIForMarkdown(pathToFileURI(filePath)))
+	})
+}
+
 var (
 	// Matches Markdown links with angle-bracket local paths: [label](</D:/a b.md>) or [label](<D:/a.mp4>) or [label](</Users/...>)
 	codexAngleLinkRe = regexp.MustCompile(`(\[[^\]]*\]\()<((?:/?[A-Za-z]:[/\\]|/(?:Users|home|tmp|var|opt|mnt)/)[^>]+)>(\))`)
 	// Matches Markdown links with bare local paths: [label](/D:/a.md) or [label](D:/a.mp4)
 	codexBareLinkRe = regexp.MustCompile(`(\[[^\]]*\]\()((?:/?[A-Za-z]:[/\\])[^)\s]+)(\))`)
+	// Codex Desktop emits this custom citation syntax for generated files.
+	codexFileCitationTagRe  = regexp.MustCompile(`:codex-file-citation\{[^{}\r\n]*\}`)
+	codexFileCitationPathRe = regexp.MustCompile(`(?:^|\s)path\s*=\s*("(?:\\.|[^"])*"|'[^']*')`)
 	// Matches Windows Codex runtime pwsh wrapper prefix for cleaner command display
 	codexPwshPrefixRe = regexp.MustCompile(`^"[^"]*OpenAI\.CodexPrimaryRuntime[^"]*pwsh\.exe"\s+(?:-NoProfile\s+)?-Command\s+`)
 )
@@ -537,7 +572,8 @@ func normalizeCodexMarkdownLinks(text string) string {
 	if text == "" {
 		return ""
 	}
-	out := codexAngleLinkRe.ReplaceAllStringFunc(text, func(m string) string {
+	out := normalizeCodexFileCitations(text)
+	out = codexAngleLinkRe.ReplaceAllStringFunc(out, func(m string) string {
 		sub := codexAngleLinkRe.FindStringSubmatch(m)
 		if len(sub) != 4 {
 			return m

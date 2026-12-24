@@ -21,6 +21,7 @@ import (
 
 	"antigravity-mobile/internal/config"
 	"antigravity-mobile/internal/i18n"
+	"antigravity-mobile/internal/securefile"
 )
 
 const (
@@ -38,7 +39,8 @@ const (
 	assistCapabilities           = "X-MGY-AI-Assist-Capabilities"
 	translationCapability        = "translation-providers-v1"
 	dedicatedMTCapability        = "translation-providers-v2"
-	advertisedAssistCapabilities = translationCapability + "," + dedicatedMTCapability
+	youdaoMTCapability           = "translation-providers-v3"
+	advertisedAssistCapabilities = translationCapability + "," + dedicatedMTCapability + "," + youdaoMTCapability
 )
 
 // AIAssistPrefs holds gateway-persisted, cross-device AI Assist preferences.
@@ -61,6 +63,16 @@ type AIAssistPrefs struct {
 	PostCompactRehydrateScope    string   `json:"postCompactRehydrateScope,omitempty"` // ""/"all", "include", "exclude"
 	PostCompactRehydratePaths    []string `json:"postCompactRehydratePaths,omitempty"` // normalized absolute workspace root paths
 
+	// Auto-Compact (threshold / cold-cache idle compaction, sharing PostCompactRehydrate project scope).
+	AutoCompactMode             string `json:"autoCompactMode,omitempty"`             // ""/"off", "notify", "auto"
+	AutoCompactEnabledAt        string `json:"autoCompactEnabledAt,omitempty"`        // RFC3339 watermark; only conversations active after enabling are eligible
+	AutoCompactThresholdPercent int    `json:"autoCompactThresholdPercent,omitempty"` // 50..90 (default 75)
+	AutoCompactThresholdTokens  int64  `json:"autoCompactThresholdTokens"`            // 0 = disabled, otherwise 50000..1000000 (default 200000)
+	AutoCompactSettleSec        int    `json:"autoCompactSettleSec,omitempty"`        // 60..300 (default 90)
+	AutoCompactIdleEnabled      bool   `json:"autoCompactIdleEnabled,omitempty"`      // default false
+	AutoCompactIdleMinutes      int    `json:"autoCompactIdleMinutes,omitempty"`      // 10..60 (default 15)
+	AutoCompactIdleMinTokens    int64  `json:"autoCompactIdleMinTokens,omitempty"`    // 50000..500000 (default 120000)
+
 	// Primary AI Assist engine (drives Next-Prompt suggestions and general AI Assist; Smart Translation follows this by default).
 	EngineMode          string `json:"engineMode,omitempty"`          // ""/"openai" (default custom API), "gemini", "anthropic", or explicit "builtin"
 	CustomBaseURL       string `json:"customBaseUrl,omitempty"`       // Optional custom endpoint URL
@@ -73,12 +85,12 @@ type AIAssistPrefs struct {
 	TranslateCustomModel   string `json:"translateCustomModel,omitempty"`   // Optional custom model ID for Smart Translation
 
 	// Voice Dictation (STT) engine (defaults to "" / "builtin" = Antigravity native StreamAudioTranscription).
-	DictationEngineMode       string `json:"dictationEngineMode,omitempty"`       // ""/"builtin" or "openai_stt"
-	DictationBaseURL          string `json:"dictationBaseUrl,omitempty"`          // Optional OpenAI-compatible /v1 or /v1/audio/transcriptions URL
-	DictationModel            string `json:"dictationModel,omitempty"`            // Optional STT model ID (e.g. FunAudioLLM/SenseVoiceSmall, whisper-1)
-	DictationLanguage         string `json:"dictationLanguage,omitempty"`         // Optional ISO-639-1 language code (e.g. zh, en, ja); empty = auto
-	DictationPrompt           string `json:"dictationPrompt,omitempty"`           // Optional hotwords / context prompt injected into STT & refine
-	DictationRefineEnabled    bool   `json:"dictationRefineEnabled,omitempty"`    // Optional fast LLM spoken-text polish (filler removal, punctuation, hotword fix)
+	DictationEngineMode          string `json:"dictationEngineMode,omitempty"`          // ""/"builtin" or "openai_stt"
+	DictationBaseURL             string `json:"dictationBaseUrl,omitempty"`             // Optional OpenAI-compatible /v1 or /v1/audio/transcriptions URL
+	DictationModel               string `json:"dictationModel,omitempty"`               // Optional STT model ID (e.g. FunAudioLLM/SenseVoiceSmall, whisper-1)
+	DictationLanguage            string `json:"dictationLanguage,omitempty"`            // Optional ISO-639-1 language code (e.g. zh, en, ja); empty = auto
+	DictationPrompt              string `json:"dictationPrompt,omitempty"`              // Optional hotwords / context prompt injected into STT & refine
+	DictationRefineEnabled       bool   `json:"dictationRefineEnabled,omitempty"`       // Optional fast LLM spoken-text polish (filler removal, punctuation, hotword fix)
 	DictationRefineEngineMode    string `json:"dictationRefineEngineMode,omitempty"`    // ""/"inherit" (follow primary AI Assist) or "custom" (dedicated OpenAI-compatible endpoint)
 	DictationRefineBaseURL       string `json:"dictationRefineBaseUrl,omitempty"`       // Optional dedicated refine endpoint URL (e.g. https://api.deepseek.com/v1)
 	DictationRefineModel         string `json:"dictationRefineModel,omitempty"`         // Optional dedicated refine model ID (e.g. deepseek-chat)
@@ -106,6 +118,14 @@ type AIAssistPrefsPatch struct {
 	PostCompactRehydrateScope    *string   `json:"postCompactRehydrateScope,omitempty"`
 	PostCompactRehydratePaths    *[]string `json:"postCompactRehydratePaths,omitempty"`
 
+	AutoCompactMode             *string `json:"autoCompactMode,omitempty"`
+	AutoCompactThresholdPercent *int    `json:"autoCompactThresholdPercent,omitempty"`
+	AutoCompactThresholdTokens  *int64  `json:"autoCompactThresholdTokens,omitempty"`
+	AutoCompactSettleSec        *int    `json:"autoCompactSettleSec,omitempty"`
+	AutoCompactIdleEnabled      *bool   `json:"autoCompactIdleEnabled,omitempty"`
+	AutoCompactIdleMinutes      *int    `json:"autoCompactIdleMinutes,omitempty"`
+	AutoCompactIdleMinTokens    *int64  `json:"autoCompactIdleMinTokens,omitempty"`
+
 	EngineMode          *string `json:"engineMode,omitempty"`
 	CustomBaseURL       *string `json:"customBaseUrl,omitempty"`
 	CustomModel         *string `json:"customModel,omitempty"`
@@ -119,14 +139,14 @@ type AIAssistPrefsPatch struct {
 	TranslateCustomModel   *string `json:"translateCustomModel,omitempty"`
 	TranslateCustomAPIKey  *string `json:"translateCustomApiKey,omitempty"`
 
-	DictationEngineMode       *string `json:"dictationEngineMode,omitempty"`
-	DictationBaseURL          *string `json:"dictationBaseUrl,omitempty"`
-	DictationModel            *string `json:"dictationModel,omitempty"`
-	DictationLanguage         *string `json:"dictationLanguage,omitempty"`
-	DictationPrompt           *string `json:"dictationPrompt,omitempty"`
-	DictationAPIKey           *string `json:"dictationApiKey,omitempty"` // "" clears key for STT origin slot; non-empty saves; nil preserves
-	DictationRefineEnabled    *bool   `json:"dictationRefineEnabled,omitempty"`
-	DictationRefineEngineMode *string `json:"dictationRefineEngineMode,omitempty"`
+	DictationEngineMode          *string `json:"dictationEngineMode,omitempty"`
+	DictationBaseURL             *string `json:"dictationBaseUrl,omitempty"`
+	DictationModel               *string `json:"dictationModel,omitempty"`
+	DictationLanguage            *string `json:"dictationLanguage,omitempty"`
+	DictationPrompt              *string `json:"dictationPrompt,omitempty"`
+	DictationAPIKey              *string `json:"dictationApiKey,omitempty"` // "" clears key for STT origin slot; non-empty saves; nil preserves
+	DictationRefineEnabled       *bool   `json:"dictationRefineEnabled,omitempty"`
+	DictationRefineEngineMode    *string `json:"dictationRefineEngineMode,omitempty"`
 	DictationRefineBaseURL       *string `json:"dictationRefineBaseUrl,omitempty"`
 	DictationRefineModel         *string `json:"dictationRefineModel,omitempty"`
 	DictationRefineAPIKey        *string `json:"dictationRefineApiKey,omitempty"` // "" clears key for refine origin slot; non-empty saves; nil preserves
@@ -156,6 +176,7 @@ type AIAssistProviderSpec struct {
 	DefaultBaseURL     string                   `json:"defaultBaseUrl,omitempty"`
 	DefaultModel       string                   `json:"defaultModel,omitempty"`
 	KeyPlaceholder     string                   `json:"keyPlaceholder,omitempty"`
+	CredentialFormat   string                   `json:"credentialFormat,omitempty"`
 	RecommendedModels  []string                 `json:"recommendedModels,omitempty"`
 	EndpointPresets    []AIAssistEndpointPreset `json:"endpointPresets,omitempty"`
 	SupportsModelFetch bool                     `json:"supportsModelFetch"`
@@ -321,6 +342,8 @@ func normalizeTranslateEngineMode(raw string) string {
 		return engineDeepLX
 	case engineLibre:
 		return engineLibre
+	case engineYoudao, "youdao_translate":
+		return engineYoudao
 	case engineOpenAIMT, "openai-mt":
 		return engineOpenAIMT
 	default:
@@ -442,6 +465,13 @@ func defaultAIAssistPrefs() AIAssistPrefs {
 		VoiceSummaryTranslateEnabled: envBoolDefaultFalse("MGY_AI_VOICE_SUMMARY_TRANSLATE"),
 		NextPromptEnabled:            envBoolDefaultFalse("MGY_AI_NEXT_PROMPT"),
 		PostCompactRehydrateEnabled:  envBoolDefaultFalse("MGY_POST_COMPACT_REHYDRATE"),
+		AutoCompactMode:              AutoCompactModeOff,
+		AutoCompactThresholdPercent:  DefaultAutoCompactThresholdPercent,
+		AutoCompactThresholdTokens:   DefaultAutoCompactThresholdTokens,
+		AutoCompactSettleSec:         DefaultAutoCompactSettleSec,
+		AutoCompactIdleEnabled:       false,
+		AutoCompactIdleMinutes:       DefaultAutoCompactIdleMinutes,
+		AutoCompactIdleMinTokens:     DefaultAutoCompactIdleMinTokens,
 		EngineMode:                   mode,
 		CustomBaseURL:                strings.TrimSpace(os.Getenv("MGY_AI_ASSIST_BASE_URL")),
 		CustomModel:                  strings.TrimSpace(os.Getenv("MGY_AI_ASSIST_MODEL")),
@@ -617,9 +647,6 @@ func (s *aiAssistPrefsStore) saveLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0700); err != nil {
-		return err
-	}
 	s.pruneSlotProfilesLocked()
 	var keysCopy map[string]string
 	if len(s.customAPIKeys) > 0 {
@@ -644,7 +671,7 @@ func (s *aiAssistPrefsStore) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeFileAtomicSync(s.path, append(data, '\n'), 0o600)
+	return securefile.WriteFileAtomic(s.path, append(data, '\n'))
 }
 
 func (s *aiAssistPrefsStore) ensureLoadedLocked() {
@@ -679,10 +706,14 @@ func (s *aiAssistPrefsStore) ensureLoadedLocked() {
 		s.loadErr = fmt.Errorf("failed to read ai_assist_prefs.json: %w", err)
 		return
 	}
+	if err := securefile.Restrict(wantPath); err != nil && !os.IsNotExist(err) {
+		slog.Warn("[AIAssist] Failed to enforce private permissions on ai_assist_prefs.json", "path", wantPath, "err", err)
+	}
 	var disk struct {
 		EngineSchemaVersion int `json:"engineSchemaVersion,omitempty"`
 		AIAssistPrefsPatch
 		TitleTranslateEnabledAt    string                           `json:"titleTranslateEnabledAt,omitempty"`
+		AutoCompactEnabledAt       string                           `json:"autoCompactEnabledAt,omitempty"`
 		CustomAPIKeys              map[string]string                `json:"customApiKeys,omitempty"`
 		ProviderProfiles           map[string]AIAssistEngineProfile `json:"providerProfiles,omitempty"`
 		TranslateProviderProfiles  map[string]AIAssistEngineProfile `json:"translateProviderProfiles,omitempty"`
@@ -887,6 +918,18 @@ func (s *aiAssistPrefsStore) ensureLoadedLocked() {
 	} else {
 		s.prefs.TitleTranslateEnabledAt = ""
 	}
+	if NormalizeAutoCompactMode(s.prefs.AutoCompactMode) != AutoCompactModeOff {
+		if _, ok := parseSummaryTimestamp(disk.AutoCompactEnabledAt); ok {
+			s.prefs.AutoCompactEnabledAt = strings.TrimSpace(disk.AutoCompactEnabledAt)
+		} else {
+			// Backfill a "now" watermark so previously dormant conversations are never auto-compacted on upgrade.
+			s.prefs.AutoCompactEnabledAt = time.Now().UTC().Format(time.RFC3339Nano)
+			needsMigrationSave = true
+		}
+	} else {
+		s.prefs.AutoCompactMode = AutoCompactModeOff
+		s.prefs.AutoCompactEnabledAt = ""
+	}
 	if needsMigrationSave {
 		_ = s.saveLocked()
 	}
@@ -944,6 +987,27 @@ func applyAIAssistPrefsPatch(dst *AIAssistPrefs, keys map[string]string, profile
 	}
 	if patch.PostCompactRehydratePaths != nil {
 		dst.PostCompactRehydratePaths = sanitizeRehydrateProjectPaths(*patch.PostCompactRehydratePaths)
+	}
+	if patch.AutoCompactMode != nil {
+		dst.AutoCompactMode = NormalizeAutoCompactMode(*patch.AutoCompactMode)
+	}
+	if patch.AutoCompactThresholdPercent != nil {
+		dst.AutoCompactThresholdPercent = clampAutoCompactThresholdPercent(*patch.AutoCompactThresholdPercent)
+	}
+	if patch.AutoCompactThresholdTokens != nil {
+		dst.AutoCompactThresholdTokens = clampAutoCompactThresholdTokens(*patch.AutoCompactThresholdTokens)
+	}
+	if patch.AutoCompactSettleSec != nil {
+		dst.AutoCompactSettleSec = clampAutoCompactSettleSec(*patch.AutoCompactSettleSec)
+	}
+	if patch.AutoCompactIdleEnabled != nil {
+		dst.AutoCompactIdleEnabled = *patch.AutoCompactIdleEnabled
+	}
+	if patch.AutoCompactIdleMinutes != nil {
+		dst.AutoCompactIdleMinutes = clampAutoCompactIdleMinutes(*patch.AutoCompactIdleMinutes)
+	}
+	if patch.AutoCompactIdleMinTokens != nil {
+		dst.AutoCompactIdleMinTokens = clampAutoCompactIdleMinTokens(*patch.AutoCompactIdleMinTokens)
 	}
 
 	enginePatchTouched := patch.EngineMode != nil || patch.CustomBaseURL != nil || patch.CustomModel != nil || patch.CustomAPIKey != nil
@@ -1348,6 +1412,13 @@ func (s *aiAssistPrefsStore) activeTranslateKeyLocked() string {
 	return strings.TrimSpace(s.customAPIKeys[slot])
 }
 
+func maskSlotSecret(slot, raw string) string {
+	if mode, _, ok := strings.Cut(slot, "|"); ok && isYoudaoMode(mode) {
+		return maskYoudaoCredential(raw)
+	}
+	return maskSecretAPIKey(raw)
+}
+
 func (s *aiAssistPrefsStore) GetWithSecret() (AIAssistPrefs, string, map[string]string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1355,7 +1426,7 @@ func (s *aiAssistPrefsStore) GetWithSecret() (AIAssistPrefs, string, map[string]
 	activeKey := s.activePrimaryKeyLocked()
 	maskedSlots := make(map[string]string, len(s.customAPIKeys))
 	for slot, secret := range s.customAPIKeys {
-		if m := maskSecretAPIKey(secret); m != "" {
+		if m := maskSlotSecret(slot, secret); m != "" {
 			maskedSlots[slot] = m
 		}
 	}
@@ -1434,15 +1505,30 @@ func (s *aiAssistPrefsStore) SetKeyForSlot(mode, baseURL, apiKey string) error {
 	}
 	return nil
 }
+
 var errLegacyMachineConflict = errors.New("Active Smart Translation engine requires a newer client.")
 
-type legacyMachineGuard int
+type legacyMachineGuard uint8
 
 const (
-	legacyMachineGuardNone legacyMachineGuard = iota
-	legacyMachineGuardOpenAIMTOnly
+	legacyMachineGuardNone         legacyMachineGuard = 0
+	legacyMachineGuardOpenAIMTOnly legacyMachineGuard = 1 << iota
+	legacyMachineGuardYoudaoOnly
 	legacyMachineGuardAllMachine
 )
+
+func (g legacyMachineGuard) blocks(mode string) bool {
+	if g&legacyMachineGuardAllMachine != 0 && isMachineMode(mode) {
+		return true
+	}
+	if g&legacyMachineGuardOpenAIMTOnly != 0 && isOpenAIMTMode(mode) {
+		return true
+	}
+	if g&legacyMachineGuardYoudaoOnly != 0 && isYoudaoMode(mode) {
+		return true
+	}
+	return false
+}
 
 func (s *aiAssistPrefsStore) Update(patch AIAssistPrefsPatch) (AIAssistPrefs, error) {
 	return s.UpdateGuardedLevel(patch, legacyMachineGuardNone)
@@ -1464,8 +1550,7 @@ func (s *aiAssistPrefsStore) UpdateGuardedLevel(patch AIAssistPrefsPatch, guard 
 		return cloneAIAssistPrefs(s.prefs), fmt.Errorf("refusing to overwrite ai_assist_prefs.json after load failure: %w", s.loadErr)
 	}
 	activeTr := normalizeTranslateEngineMode(s.prefs.TranslateEngineMode)
-	if (guard == legacyMachineGuardAllMachine && isMachineMode(activeTr)) ||
-		(guard == legacyMachineGuardOpenAIMTOnly && isOpenAIMTMode(activeTr)) {
+	if guard.blocks(activeTr) {
 		return cloneAIAssistPrefs(s.prefs), errLegacyMachineConflict
 	}
 	prevPrefs := cloneAIAssistPrefs(s.prefs)
@@ -1477,6 +1562,7 @@ func (s *aiAssistPrefsStore) UpdateGuardedLevel(patch AIAssistPrefsPatch, guard 
 	prevEnvSuppressed := s.envKeySuppressed
 
 	wasEnabled := s.prefs.TitleTranslateEnabled
+	wasAutoCompactActive := NormalizeAutoCompactMode(s.prefs.AutoCompactMode) != AutoCompactModeOff
 	applyAIAssistPrefsPatch(&s.prefs, s.customAPIKeys, &aiAssistProfileMaps{
 		provider:          s.providerProfiles,
 		translateProvider: s.translateProviderProfiles,
@@ -1489,6 +1575,14 @@ func (s *aiAssistPrefsStore) UpdateGuardedLevel(patch AIAssistPrefsPatch, guard 
 		}
 	} else {
 		s.prefs.TitleTranslateEnabledAt = ""
+	}
+	if NormalizeAutoCompactMode(s.prefs.AutoCompactMode) != AutoCompactModeOff {
+		if !wasAutoCompactActive || strings.TrimSpace(s.prefs.AutoCompactEnabledAt) == "" {
+			s.prefs.AutoCompactEnabledAt = time.Now().UTC().Format(time.RFC3339Nano)
+		}
+	} else {
+		s.prefs.AutoCompactMode = AutoCompactModeOff
+		s.prefs.AutoCompactEnabledAt = ""
 	}
 	if err := s.saveLocked(); err != nil {
 		s.prefs = prevPrefs
@@ -1569,6 +1663,11 @@ func isOpenAIMTOriginSlot(slot string) bool {
 	return ok && isOpenAIMTMode(mode)
 }
 
+func isYoudaoOriginSlot(slot string) bool {
+	mode, _, ok := strings.Cut(slot, "|")
+	return ok && isYoudaoMode(mode)
+}
+
 func (p *Proxy) buildAIAssistStatus(r *http.Request) AIAssistStatusResponse {
 	prefs, apiKey, maskedSlots := p.aiAssistPrefsWithSecret()
 	providerProfiles, translateProviderProfiles, slotProfiles := p.aiAssistProfiles()
@@ -1578,6 +1677,7 @@ func (p *Proxy) buildAIAssistStatus(r *http.Request) AIAssistStatusResponse {
 	}
 	hasV1 := hasAssistCapability(r, translationCapability)
 	hasV2 := hasAssistCapability(r, dedicatedMTCapability)
+	hasV3 := hasAssistCapability(r, youdaoMTCapability)
 	uiLang := resolveRequestUILang(r)
 	model := p.ResolveAIAssistModel(r.Context())
 	var resolvedLang, resolvedLangName string
@@ -1605,7 +1705,7 @@ func (p *Proxy) buildAIAssistStatus(r *http.Request) AIAssistStatusResponse {
 	}
 	trAvail := p.IsTranslationAvailable()
 
-	if (hasV1 || hasV2) && len(machineProfiles) > 0 {
+	if (hasV1 || hasV2 || hasV3) && len(machineProfiles) > 0 {
 		merged := cloneProfileMap(translateProviderProfiles)
 		if merged == nil {
 			merged = make(map[string]AIAssistEngineProfile, len(machineProfiles))
@@ -1614,29 +1714,34 @@ func (p *Proxy) buildAIAssistStatus(r *http.Request) AIAssistStatusResponse {
 			if isOpenAIMTMode(mode) && !hasV2 {
 				continue
 			}
-			if !isOpenAIMTMode(mode) && !hasV1 {
+			if isYoudaoMode(mode) && !hasV3 {
+				continue
+			}
+			if !isOpenAIMTMode(mode) && !isYoudaoMode(mode) && !hasV1 {
 				continue
 			}
 			merged[mode] = prof
 		}
 		translateProviderProfiles = merged
 	}
-	if !hasV1 || !hasV2 {
+	if !hasV1 || !hasV2 || !hasV3 {
 		for slot := range maskedSlots {
-			if (!hasV1 && isMachineOriginSlot(slot)) || (!hasV2 && isOpenAIMTOriginSlot(slot)) {
+			if (!hasV1 && isMachineOriginSlot(slot)) || (!hasV2 && isOpenAIMTOriginSlot(slot)) || (!hasV3 && isYoudaoOriginSlot(slot)) {
 				delete(maskedSlots, slot)
 			}
 		}
 		for slot := range slotProfiles {
-			if (!hasV1 && isMachineOriginSlot(slot)) || (!hasV2 && isOpenAIMTOriginSlot(slot)) {
+			if (!hasV1 && isMachineOriginSlot(slot)) || (!hasV2 && isOpenAIMTOriginSlot(slot)) || (!hasV3 && isYoudaoOriginSlot(slot)) {
 				delete(slotProfiles, slot)
 			}
 		}
-		if (!hasV1 && isMachineMode(trMode)) || (!hasV2 && isOpenAIMTMode(trMode)) {
+		if (!hasV1 && isMachineMode(trMode)) || (!hasV2 && isOpenAIMTMode(trMode)) || (!hasV3 && isYoudaoMode(trMode)) {
 			prefs.TranslateCustomBaseURL = ""
 			prefs.TranslateCustomModel = ""
 			trName := machineNames[trMode]
-			if isOpenAIMTMode(trMode) {
+			if isYoudaoMode(trMode) {
+				trName = youdaoLocalizedName(uiLang)
+			} else if isOpenAIMTMode(trMode) {
 				trName = openAIMTLocalizedName(uiLang)
 				if strings.TrimSpace(trModel.ID) != "" {
 					trName = fmt.Sprintf("%s · %s", trName, strings.TrimSpace(trModel.ID))
@@ -1649,13 +1754,16 @@ func (p *Proxy) buildAIAssistStatus(r *http.Request) AIAssistStatusResponse {
 	}
 
 	rawProviders := buildAIAssistProviderSpecsForLang(uiLang)
-	if !hasV1 || !hasV2 {
+	if !hasV1 || !hasV2 || !hasV3 {
 		filtered := make([]AIAssistProviderSpec, 0, len(rawProviders))
 		for _, spec := range rawProviders {
 			if !hasV1 && isMachineMode(spec.ID) {
 				continue
 			}
 			if !hasV2 && isOpenAIMTMode(spec.ID) {
+				continue
+			}
+			if !hasV3 && isYoudaoMode(spec.ID) {
 				continue
 			}
 			filtered = append(filtered, spec)
@@ -1698,40 +1806,44 @@ func (p *Proxy) buildAIAssistStatus(r *http.Request) AIAssistStatusResponse {
 	}
 	dictDisplayName := dictCfg.DisplayName
 	if !dictCfg.Configured {
-		dictDisplayName = i18n.T20For(uiLang, "Antigravity 原生", "Antigravity 原生", "Antigravity Native", "Antigravity ネイティブ", "Antigravity Yerel", "Antigravity gốc", "Antigravity 기본", "Antigravity Nativo", "Встроенный Antigravity", "Antigravity nativo", "Antigravity nativ", "Antigravity natif", "Antigravity Bawaan", "Antigravity ในตัว", "Antigravity nativo", "Natywny Antigravity", "Antigravity الأصلي", "Вбудований Antigravity", "Antigravity מקורי", "Antigravity Asli")
+		dictDisplayName = i18n.CatFor(uiLang, "proxy.ai_assist_prefs.antigravity_native")
 	}
 	dictAvailable := !dictCfg.Configured || dictCfg.Ready
 	dictRefineCfg := dictCfg.Refine
+	trMaskedKey := maskSecretAPIKey(trApiKey)
+	if isYoudaoMode(trMode) {
+		trMaskedKey = maskYoudaoCredential(trApiKey)
+	}
 	return AIAssistStatusResponse{
-		EngineSchemaVersion:         CurrentAIAssistEngineSchemaVersion,
-		Prefs:                       prefs,
-		ModelID:                     model.ID,
-		ModelName:                   model.Name,
-		ResolvedLang:                resolvedLang,
-		ResolvedLangName:            resolvedLangName,
-		Available:                   mainAvail,
-		RehydrateHookInstalled:      IsPostCompactRehydrateHookInstalled(),
-		HasCustomAPIKey:             hasMainKey,
-		MaskedAPIKey:                maskedMainKey,
-		SavedKeySlots:               maskedSlots,
-		ProviderProfiles:            providerProfiles,
-		TranslateProviderProfiles:   translateProviderProfiles,
-		NextPromptProviderProfiles:  providerProfiles,
-		SlotProfiles:                slotProfiles,
-		UsingCustomEngine:           customActive,
-		Providers:                   providers,
-		TranslateModelID:            trModel.ID,
-		TranslateModelName:          trModel.Name,
-		TranslateAvailable:          trAvail,
-		TranslateHasCustomAPIKey:    strings.TrimSpace(trApiKey) != "",
-		TranslateMaskedAPIKey:       maskSecretAPIKey(trApiKey),
-		TranslateUsingCustomEngine:  trCustomActive,
-		NextPromptModelID:           model.ID,
-		NextPromptModelName:         model.Name,
-		NextPromptAvailable:         p.IsNextPromptAvailable(),
-		NextPromptHasCustomAPIKey:   hasMainKey,
-		NextPromptMaskedAPIKey:      maskedMainKey,
-		NextPromptUsingCustomEngine: customActive,
+		EngineSchemaVersion:            CurrentAIAssistEngineSchemaVersion,
+		Prefs:                          prefs,
+		ModelID:                        model.ID,
+		ModelName:                      model.Name,
+		ResolvedLang:                   resolvedLang,
+		ResolvedLangName:               resolvedLangName,
+		Available:                      mainAvail,
+		RehydrateHookInstalled:         IsPostCompactRehydrateHookInstalled(),
+		HasCustomAPIKey:                hasMainKey,
+		MaskedAPIKey:                   maskedMainKey,
+		SavedKeySlots:                  maskedSlots,
+		ProviderProfiles:               providerProfiles,
+		TranslateProviderProfiles:      translateProviderProfiles,
+		NextPromptProviderProfiles:     providerProfiles,
+		SlotProfiles:                   slotProfiles,
+		UsingCustomEngine:              customActive,
+		Providers:                      providers,
+		TranslateModelID:               trModel.ID,
+		TranslateModelName:             trModel.Name,
+		TranslateAvailable:             trAvail,
+		TranslateHasCustomAPIKey:       strings.TrimSpace(trApiKey) != "",
+		TranslateMaskedAPIKey:          trMaskedKey,
+		TranslateUsingCustomEngine:     trCustomActive,
+		NextPromptModelID:              model.ID,
+		NextPromptModelName:            model.Name,
+		NextPromptAvailable:            p.IsNextPromptAvailable(),
+		NextPromptHasCustomAPIKey:      hasMainKey,
+		NextPromptMaskedAPIKey:         maskedMainKey,
+		NextPromptUsingCustomEngine:    customActive,
 		DictationUsingCustomEngine:     dictCfg.Configured,
 		DictationAvailable:             dictAvailable,
 		DictationHasCustomAPIKey:       strings.TrimSpace(dictCfg.APIKey) != "",
@@ -1752,6 +1864,7 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 	uiLang := resolveRequestUILang(r)
 	hasV1 := hasAssistCapability(r, translationCapability)
 	hasV2 := hasAssistCapability(r, dedicatedMTCapability)
+	hasV3 := hasAssistCapability(r, youdaoMTCapability)
 	switch r.Method {
 	case http.MethodGet:
 		writeJSONOK(w, p.buildAIAssistStatus(r))
@@ -1767,28 +1880,7 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 		}
 		if patch.TranslationProtocol != nil {
 			if _, ok := normalizeTranslationProtocol(*patch.TranslationProtocol); !ok {
-				writeJSONError(w, i18n.T20For(uiLang,
-					"无效的翻译协议类型（支持 auto、minimal_prompt、direct_mt、chat_json）",
-					"無效的翻譯協定類型（支援 auto、minimal_prompt、direct_mt、chat_json）",
-					"Invalid translationProtocol (supported: auto, minimal_prompt, direct_mt, chat_json)",
-					"無効な翻訳プロトコルです（対応: auto, minimal_prompt, direct_mt, chat_json）",
-					"Geçersiz çeviri protokolü (desteklenen: auto, minimal_prompt, direct_mt, chat_json)",
-					"Giao thức dịch không hợp lệ (hỗ trợ: auto, minimal_prompt, direct_mt, chat_json)",
-					"잘못된 번역 프로토콜입니다 (지원: auto, minimal_prompt, direct_mt, chat_json)",
-					"Protocolo de tradução inválido (suportados: auto, minimal_prompt, direct_mt, chat_json)",
-					"Недопустимый протокол перевода (поддерживаются: auto, minimal_prompt, direct_mt, chat_json)",
-					"Protocolo de traducción no válido (admitidos: auto, minimal_prompt, direct_mt, chat_json)",
-					"Ungültiges Übersetzungsprotokoll (unterstützt: auto, minimal_prompt, direct_mt, chat_json)",
-					"Protocole de traduction invalide (pris en charge : auto, minimal_prompt, direct_mt, chat_json)",
-					"Protokol terjemahan tidak valid (didukung: auto, minimal_prompt, direct_mt, chat_json)",
-					"โปรโตคอลการแปลไม่ถูกต้อง (รองรับ: auto, minimal_prompt, direct_mt, chat_json)",
-					"Protocollo di traduzione non valido (supportati: auto, minimal_prompt, direct_mt, chat_json)",
-					"Nieprawidłowy protokół tłumaczenia (obsługiwane: auto, minimal_prompt, direct_mt, chat_json)",
-					"بروتوكول ترجمة غير صالح (المدعومة: auto, minimal_prompt, direct_mt, chat_json)",
-					"Недійсний протокол перекладу (підтримуються: auto, minimal_prompt, direct_mt, chat_json)",
-					"פרוטוקול תרגום לא תקין (נתמכים: auto, minimal_prompt, direct_mt, chat_json)",
-					"Protokol terjemahan tidak sah (disokong: auto, minimal_prompt, direct_mt, chat_json)",
-				), http.StatusBadRequest)
+				writeJSONError(w, i18n.CatFor(uiLang, "proxy.ai_assist_prefs.invalid_translationprotocol_supporte"), http.StatusBadRequest)
 				return
 			}
 		}
@@ -1798,7 +1890,7 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 			(patch.NextPromptCustomBaseURL != nil && len(strings.TrimSpace(*patch.NextPromptCustomBaseURL)) > 512) ||
 			(patch.DictationBaseURL != nil && len(strings.TrimSpace(*patch.DictationBaseURL)) > 512) ||
 			(patch.DictationRefineBaseURL != nil && len(strings.TrimSpace(*patch.DictationRefineBaseURL)) > 512) {
-			writeJSONError(w, i18n.T20For(uiLang, "Base URL 长度不能超过 512 字符", "Base URL 長度不可超過 512 字元", "Base URL must not exceed 512 characters", "Base URL は 512 文字以内で入力してください", "Base URL 512 karakteri aşamaz", "Base URL không được vượt quá 512 ký tự", "Base URL은 512자를 초과할 수 없습니다", "A Base URL não pode exceder 512 caracteres", "Длина Base URL не может превышать 512 символов", "La URL base no puede superar los 512 caracteres", "Die Base-URL darf 512 Zeichen nicht überschreiten", "L'URL de base ne doit pas dépasser 512 caractères", "Base URL tidak boleh melebihi 512 karakter", "Base URL ต้องมีความยาวไม่เกิน 512 ตัวอักษร", "L'URL di base non può superare 512 caratteri", "Base URL nie może przekraczać 512 znaków", "يجب ألا يتجاوز طول Base URL 512 حرفًا", "Довжина Base URL не може перевищувати 512 символів", "אורך ה-Base URL לא יכול לעלות על 512 תווים", "Base URL tidak boleh melebihi 512 aksara"), http.StatusBadRequest)
+			writeJSONError(w, i18n.CatFor(uiLang, "proxy.ai_assist_prefs.base_url_must_not_exceed_512_charact"), http.StatusBadRequest)
 			return
 		}
 		if (patch.CustomModel != nil && len(strings.TrimSpace(*patch.CustomModel)) > 128) ||
@@ -1806,7 +1898,7 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 			(patch.NextPromptCustomModel != nil && len(strings.TrimSpace(*patch.NextPromptCustomModel)) > 128) ||
 			(patch.DictationModel != nil && len(strings.TrimSpace(*patch.DictationModel)) > 128) ||
 			(patch.DictationRefineModel != nil && len(strings.TrimSpace(*patch.DictationRefineModel)) > 128) {
-			writeJSONError(w, i18n.T20For(uiLang, "模型 ID 长度不能超过 128 字符", "模型 ID 長度不可超過 128 字元", "Model ID must not exceed 128 characters", "モデル ID は 128 文字以内で入力してください", "Model ID 128 karakteri aşamaz", "ID mô hình không được vượt quá 128 ký tự", "모델 ID는 128자를 초과할 수 없습니다", "O ID do modelo não pode exceder 128 caracteres", "Длина ID модели не может превышать 128 символов", "El ID del modelo no puede superar los 128 caracteres", "Die Modell-ID darf 128 Zeichen nicht überschreiten", "L'ID du modèle ne doit pas dépasser 128 caractères", "ID model tidak boleh melebihi 128 karakter", "รหัสโมเดลต้องมีความยาวไม่เกิน 128 ตัวอักษร", "L'ID del modello non può superare 128 caratteri", "ID modelu nie może przekraczać 128 znaków", "يجب ألا يتجاوز طول معرّف النموذج 128 حرفًا", "Довжина ID моделі не може перевищувати 128 символів", "אורך מזהה המודל לא יכול לעלות על 128 תווים", "ID model tidak boleh melebihi 128 aksara"), http.StatusBadRequest)
+			writeJSONError(w, i18n.CatFor(uiLang, "proxy.ai_assist_prefs.model_id_must_not_exceed_128_charact"), http.StatusBadRequest)
 			return
 		}
 		if (patch.CustomAPIKey != nil && len(strings.TrimSpace(*patch.CustomAPIKey)) > 2048) ||
@@ -1814,7 +1906,7 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 			(patch.NextPromptCustomAPIKey != nil && len(strings.TrimSpace(*patch.NextPromptCustomAPIKey)) > 2048) ||
 			(patch.DictationAPIKey != nil && len(strings.TrimSpace(*patch.DictationAPIKey)) > 2048) ||
 			(patch.DictationRefineAPIKey != nil && len(strings.TrimSpace(*patch.DictationRefineAPIKey)) > 2048) {
-			writeJSONError(w, i18n.T20For(uiLang, "API Key 长度不能超过 2048 字符", "API Key 長度不可超過 2048 字元", "API Key must not exceed 2048 characters", "API Key は 2048 文字以内で入力してください", "API Key 2048 karakteri aşamaz", "API Key không được vượt quá 2048 ký tự", "API 키는 2048자를 초과할 수 없습니다", "A chave de API não pode exceder 2048 caracteres", "Длина API-ключа не может превышать 2048 символов", "La clave de API no puede superar los 2048 caracteres", "Der API-Schlüssel darf 2048 Zeichen nicht überschreiten", "La clé API ne doit pas dépasser 2048 caractères", "API Key tidak boleh melebihi 2048 karakter", "API Key ต้องมีความยาวไม่เกิน 2048 ตัวอักษร", "La chiave API non può superare 2048 caratteri", "Klucz API nie może przekraczać 2048 znaków", "يجب ألا يتجاوز طول API Key 2048 حرفًا", "Довжина API Key не може перевищувати 2048 символів", "אורך מפתח ה-API לא יכול לעלות על 2048 תווים", "Kunci API tidak boleh melebihi 2048 aksara"), http.StatusBadRequest)
+			writeJSONError(w, i18n.CatFor(uiLang, "proxy.ai_assist_prefs.api_key_must_not_exceed_2048_charact"), http.StatusBadRequest)
 			return
 		}
 
@@ -1830,13 +1922,16 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 		legacyGuard := legacyMachineGuardNone
 		if isTranslateWrite {
 			if !hasV1 {
-				legacyGuard = legacyMachineGuardAllMachine
-			} else if !hasV2 {
-				legacyGuard = legacyMachineGuardOpenAIMTOnly
+				legacyGuard |= legacyMachineGuardAllMachine
+			}
+			if !hasV2 {
+				legacyGuard |= legacyMachineGuardOpenAIMTOnly
+			}
+			if !hasV3 {
+				legacyGuard |= legacyMachineGuardYoudaoOnly
 			}
 		}
-		if (legacyGuard == legacyMachineGuardAllMachine && isMachineMode(prevTrMode)) ||
-			(legacyGuard == legacyMachineGuardOpenAIMTOnly && isOpenAIMTMode(prevTrMode)) {
+		if legacyGuard.blocks(prevTrMode) {
 			writeJSONError(w, errLegacyMachineConflict.Error(), http.StatusConflict)
 			return
 		}
@@ -1908,6 +2003,14 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, openAIMTRequiresModelIDError(uiLang), http.StatusBadRequest)
 			return
 		}
+		if targetTrMode == engineYoudao && patch.TranslateCustomAPIKey != nil {
+			if rawKey := strings.TrimSpace(*patch.TranslateCustomAPIKey); rawKey != "" {
+				if _, _, ok := parseYoudaoCredentials(rawKey); !ok {
+					writeJSONError(w, youdaoRequiresCredentialsError(uiLang), http.StatusBadRequest)
+					return
+				}
+			}
+		}
 		if targetTrMode != "" && targetTrMode != AIAssistEngineBuiltin && !isFreeMachine(targetTrMode) && targetTrBaseURL != "" {
 			if err := p.validateAIAssistBaseURL(targetTrBaseURL, r.Host, uiLang); err != nil {
 				writeJSONError(w, err.Error(), http.StatusBadRequest)
@@ -1931,28 +2034,7 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if patch.DictationPrompt != nil && len([]rune(strings.TrimSpace(*patch.DictationPrompt))) > 2000 {
-			writeJSONError(w, i18n.T20For(uiLang,
-				"热词与术语提示长度不能超过 2000 字符",
-				"熱詞與術語提示長度不可超過 2000 字元",
-				"Dictation prompt must not exceed 2000 characters",
-				"ホットワード・用語プロンプトは 2000 文字以内で入力してください",
-				"Dikte istemi 2000 karakteri aşamaz",
-				"Gợi ý từ khóa nhận dạng giọng nói không được vượt quá 2000 ký tự",
-				"음성 인식 프롬프트는 2000자를 초과할 수 없습니다",
-				"O prompt de ditado não pode exceder 2000 caracteres",
-				"Подсказка для диктовки не может превышать 2000 символов",
-				"El prompt de dictado no puede superar los 2000 caracteres",
-				"Der Diktat-Prompt darf 2000 Zeichen nicht überschreiten",
-				"L'invite de dictée ne doit pas dépasser 2000 caractères",
-				"Prompt dikte tidak boleh melebihi 2000 karakter",
-				"พรอมต์คำศัพท์สำหรับการถอดเสียงต้องไม่เกิน 2000 ตัวอักษร",
-				"Il prompt di dettatura non può superare i 2000 caratteri",
-				"Prompt dyktowania nie może przekraczać 2000 znaków",
-				"يجب ألا يتجاوز طول تلميح الإملاء الصوتي 2000 حرف",
-				"Підказка для диктування не може перевищувати 2000 символів",
-				"אורך הנחיית ההכתבה לא יכול לעלות על 2000 תווים",
-				"Prompt imlak tidak boleh melebihi 2000 aksara",
-			), http.StatusBadRequest)
+			writeJSONError(w, i18n.CatFor(uiLang, "proxy.ai_assist_prefs.dictation_prompt_must_not_exceed_200"), http.StatusBadRequest)
 			return
 		}
 
@@ -2078,6 +2160,15 @@ func (p *Proxy) HandleAIAssistPrefs(w http.ResponseWriter, r *http.Request) {
 			status.TestLatencyMs = elapsedMs
 			if testErr != nil {
 				status.TestMessage = formatAIAssistTestError(testErr, redactKey, uiLang)
+				logTarget := testTarget
+				if logTarget == "" {
+					logTarget = "primary"
+				}
+				slog.Warn("[AIAssist] Connection test failed",
+					"target", logTarget,
+					"model", usedName,
+					"elapsed_ms", elapsedMs,
+					"err", redactCustomAIAssistError(testErr, redactKey))
 			} else {
 				preview := strings.TrimSpace(reply)
 				if len([]rune(preview)) > 48 {
@@ -2129,6 +2220,20 @@ func formatAIAssistTestError(err error, apiKey string, uiLang string) string {
 	if err == nil {
 		return ""
 	}
+	var ydErr youdaoCodeError
+	if errors.As(err, &ydErr) {
+		return ydErr.Localize(uiLang)
+	}
+	if errors.Is(err, errYoudaoCredsRequired) {
+		return i18n.CatFor(uiLang, "api.mt.youdao_creds_required")
+	}
+	var unsupErr mtUnsupportedLangError
+	if errors.As(err, &unsupErr) {
+		return i18n.CatKVFor(uiLang, "api.mt.unsupported_lang", "provider", unsupErr.provider, "lang", unsupErr.lang)
+	}
+	if errors.Is(err, errInvalidTranslationResp) || errors.Is(err, errMachineCount) {
+		return i18n.CatFor(uiLang, "api.mt.invalid_response")
+	}
 	raw := redactCustomAIAssistError(err, apiKey)
 	if raw == "" {
 		return ""
@@ -2146,18 +2251,14 @@ func formatAIAssistTestError(err error, apiKey string, uiLang string) string {
 		if after != "" {
 			if unwrapped := extractUpstreamJSONErrorMessage([]byte(after)); unwrapped != "" {
 				detail = redactSensitiveForAI(unwrapped)
-				if k := strings.TrimSpace(apiKey); len(k) >= 6 {
-					detail = strings.ReplaceAll(detail, k, "[REDACTED]")
-				}
+				detail = redactSecretString(detail, apiKey)
 			} else {
 				detail = after
 			}
 		}
 	} else if unwrapped := extractUpstreamJSONErrorMessage([]byte(raw)); unwrapped != "" {
 		detail = redactSensitiveForAI(unwrapped)
-		if k := strings.TrimSpace(apiKey); len(k) >= 6 {
-			detail = strings.ReplaceAll(detail, k, "[REDACTED]")
-		}
+		detail = redactSecretString(detail, apiKey)
 	}
 
 	lower := strings.ToLower(raw + " " + detail)
@@ -2190,57 +2291,18 @@ func formatAIAssistTestError(err error, apiKey string, uiLang string) string {
 		if displayCode == 0 {
 			displayCode = http.StatusTooManyRequests
 		}
-		tpl := i18n.T20For(
-			uiLang,
-			"上游 API 速率或额度超限（HTTP %d），非本工具故障；请稍后重试或检查该服务商额度与账单",
-			"上游 API 速率或額度超限（HTTP %d），非本工具故障；請稍後重試或檢查該服務商額度與帳單",
-			"Upstream API rate limit or quota exceeded (HTTP %d) — not a Multigravity issue. Retry later or check your provider's quota and billing",
-			"上流 API のレート制限または利用枠を超過しました（HTTP %d）。Multigravity の不具合ではないため、時間を置いて再試行するか提供元の残高・上限を確認してください",
-			"Yukarı akış API hız veya kota sınırı aşıldı (HTTP %d) — Multigravity hatası değildir. Daha sonra tekrar deneyin veya sağlayıcı kotanızı/faturanızı kontrol edin",
-			"API thượng nguồn đã vượt giới hạn tốc độ hoặc hạn mức (HTTP %d) — không phải lỗi của Multigravity. Hãy thử lại sau hoặc kiểm tra hạn mức và thanh toán của nhà cung cấp",
-			"업스트림 API 속도 또는 할당량 한도를 초과했습니다(HTTP %d). Multigravity 오류가 아니므로 잠시 후 다시 시도하거나 제공업체의 할당량·결제를 확인해 주세요",
-			"Limite de taxa ou cota da API upstream excedido (HTTP %d) — não é um erro do Multigravity. Tente novamente depois ou verifique a cota e o faturamento do provedor",
-			"Превышен лимит запросов или квоты внешнего API (HTTP %d) — это не ошибка Multigravity. Повторите позже или проверьте баланс и квоту провайдера",
-			"Se excedió el límite de velocidad o cuota de la API externa (HTTP %d); no es un fallo de Multigravity. Reintenta más tarde o revisa la cuota y facturación del proveedor",
-			"Raten- oder Kontingentlimit der Upstream-API überschritten (HTTP %d) — kein Multigravity-Fehler. Später erneut versuchen oder Kontingent/Abrechnung beim Anbieter prüfen",
-			"Limite de débit ou de quota de l'API externe dépassée (HTTP %d) — ce n'est pas un problème de Multigravity. Réessayez plus tard ou vérifiez votre quota/facturation",
-			"Batas kecepatan atau kuota API upstream terlampaui (HTTP %d) — bukan masalah Multigravity. Coba lagi nanti atau periksa kuota dan tagihan penyedia Anda",
-			"เกินขีดจำกัดอัตราหรือโควตาของ API ปลายทาง (HTTP %d) — ไม่ใช่ปัญหาของ Multigravity โปรดลองใหม่ภายหลังหรือตรวจสอบโควตาและการเรียกเก็บเงินของผู้ให้บริการ",
-			"Limite di frequenza o quota dell'API upstream superato (HTTP %d) — non è un problema di Multigravity. Riprova più tardi o verifica quota e fatturazione del provider",
-			"Przekroczono limit zapytań lub przydział zewnętrznego API (HTTP %d) — to nie błąd Multigravity. Spróbuj później lub sprawdź limity i rozliczenia u dostawcy",
-			"تم تجاوز حد المعدل أو الحصة في واجهة API الخارجية (HTTP %d) — ليست مشكلة في Multigravity. أعد المحاولة لاحقًا أو تحقق من حصة المزوّد وفواتيره",
-			"Перевищено ліміт запитів або квоти зовнішнього API (HTTP %d) — це не помилка Multigravity. Спробуйте пізніше або перевірте квоту й баланс провайдера",
-			"חריגה ממגבלת הקצב או המכסה של ה-API החיצוני (HTTP %d) — זו אינה תקלה ב-Multigravity. נסו שוב מאוחר יותר או בדקו את המכסה והחיוב אצל הספק",
-			"Had kadar atau kuota API huluan melebihi batas (HTTP %d) — bukan isu Multigravity. Cuba lagi kemudian atau semak kuota dan bil pembekal anda",
-		)
+		tpl := i18n.CatFor(uiLang, "proxy.ai_assist_prefs.upstream_api_rate_limit_or_quota_exc")
 		return appendDetail(fmt.Sprintf(tpl, displayCode), detail)
 	}
 
 	if statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden {
-		tpl := i18n.T20For(
-			uiLang,
-			"上游 API 鉴权失败（HTTP %d），请检查 API Key、账号余额或模型权限",
-			"上游 API 驗證失敗（HTTP %d），請檢查 API Key、帳號餘額或模型權限",
-			"Upstream API authentication failed (HTTP %d). Check your API key, account balance, or model permissions",
-			"上流 API の認証に失敗しました（HTTP %d）。API キー・残高・モデル権限を確認してください",
-			"Yukarı akış API kimlik doğrulaması başarısız (HTTP %d). API anahtarınızı, bakiyenizi veya model izinlerinizi kontrol edin",
-			"Xác thực API thượng nguồn thất bại (HTTP %d). Hãy kiểm tra API Key, số dư tài khoản hoặc quyền truy cập mô hình",
-			"업스트림 API 인증에 실패했습니다(HTTP %d). API 키, 계정 잔액 또는 모델 권한을 확인해 주세요",
-			"Falha na autenticação da API upstream (HTTP %d). Verifique sua API Key, saldo ou permissões do modelo",
-			"Ошибка авторизации внешнего API (HTTP %d). Проверьте API-ключ, баланс или права доступа к модели",
-			"Error de autenticación en la API externa (HTTP %d). Revisa tu API Key, saldo o permisos del modelo",
-			"Authentifizierung bei der Upstream-API fehlgeschlagen (HTTP %d). Prüfe API-Key, Guthaben oder Modellberechtigungen",
-			"Échec d'authentification auprès de l'API externe (HTTP %d). Vérifiez votre clé API, votre solde ou les droits du modèle",
-			"Autentikasi API upstream gagal (HTTP %d). Periksa API Key, saldo akun, atau izin model Anda",
-			"การยืนยันตัวตนกับ API ปลายทางล้มเหลว (HTTP %d) โปรดตรวจสอบ API Key ยอดคงเหลือ หรือสิทธิ์ของโมเดล",
-			"Autenticazione API upstream fallita (HTTP %d). Controlla la API Key, il saldo o i permessi del modello",
-			"Uwierzytelnianie zewnętrznego API nie powiodło się (HTTP %d). Sprawdź klucz API, saldo lub uprawnienia modelu",
-			"فشلت مصادقة واجهة API الخارجية (HTTP %d). تحقّق من مفتاح API أو رصيد الحساب أو أذونات النموذج",
-			"Помилка автентифікації зовнішнього API (HTTP %d). Перевірте API-ключ, баланс або права доступу до моделі",
-			"אימות ה-API החיצוני נכשל (HTTP %d). בדקו את מפתח ה-API, היתרה או הרשאות המודל",
-			"Pengesahan API huluan gagal (HTTP %d). Semak API Key, baki akaun atau kebenaran model anda",
-		)
+		tpl := i18n.CatFor(uiLang, "proxy.ai_assist_prefs.upstream_api_authentication_failed_h")
 		return appendDetail(fmt.Sprintf(tpl, statusCode), detail)
+	}
+
+	var ms machineStatus
+	if errors.As(err, &ms) {
+		return i18n.CatKVFor(uiLang, "api.mt.provider_http", "status", int(ms))
 	}
 
 	if statusCode > 0 && detail != "" && strings.Contains(raw, "{") {

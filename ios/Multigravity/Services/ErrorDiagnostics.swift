@@ -190,6 +190,11 @@ public nonisolated enum ErrorDiagnostics {
         "e2ee_replay_invalid_id",
         "e2ee_replay_clock_skew",
         "e2ee_decrypt_failed",
+        "e2ee_open_decrypt_failed",
+        "e2ee_decrypt_rate_limited",
+        "e2ee_rpc_busy",
+        "ws_handshake_busy",
+        "pair_rate_limited",
         "unknown_e2ee_device",
         "e2ee_required",
         "marketplace_disabled",
@@ -799,6 +804,7 @@ public nonisolated enum ErrorDiagnostics {
         if statusCode == 401 || statusCode == 403 ||
             code == "upstream_auth_expired" ||
             code == "e2ee_decrypt_failed" ||
+            code == "e2ee_open_decrypt_failed" ||
             code == "unknown_e2ee_device" ||
             code == "invalid_auth" ||
             lower.contains("unauthorized") ||
@@ -909,10 +915,10 @@ public nonisolated enum ErrorDiagnostics {
             return FriendlyErrorGuide(
                 category: .payloadTooLarge,
                 severity: .warning,
-                title: String(localized: "文件超过中继 64MB 限制"),
-                summary: String(localized: "Multigravity 的免费中继节点带宽资源有限，由全体用户共同使用。为了避免大视频或大压缩包把中继通道打满、拖慢其他用户的消息响应，中继单文件上限设为 64 MB，感谢理解。"),
+                title: String(localized: "文件超过中继 128MB 限制"),
+                summary: String(localized: "Multigravity 的免费中继节点带宽资源有限，由全体用户共同使用。为了避免大视频或大压缩包把中继通道打满、拖慢其他用户的消息响应，中继单文件上限设为 128 MB，感谢理解。"),
                 checks: [
-                    String(localized: "免费中继带宽由大家共享，超 64MB 文件请走局域网直连"),
+                    String(localized: "免费中继带宽由大家共享，超 128MB 文件请走局域网直连"),
                     String(localized: "外出需频繁传大文件时，可通过 Tailscale / ZeroTier 等方式直连电脑网关"),
                     String(localized: "也可直接在电脑端本地查看该文件，或让 Agent 压缩后再下载")
                 ],
@@ -943,7 +949,7 @@ public nonisolated enum ErrorDiagnostics {
                 category: .payloadTooLarge,
                 severity: .warning,
                 title: String(localized: "文件或请求体积超出上限"),
-                summary: customSummary ?? String(localized: "远程加密中继单次传输上限 64MB，局域网直连最高支持 200MB。"),
+                summary: customSummary ?? String(localized: "远程加密中继单次传输上限 128MB，局域网直连最高支持 200MB。"),
                 checks: customSummary != nil ? [] : [
                     String(localized: "请压缩文件、分批发送，或减少单条消息携带的图片数量"),
                     String(localized: "如在电脑同一 Wi-Fi 下，切换为局域网直连后再传输大文件")
@@ -1049,6 +1055,27 @@ public nonisolated enum ErrorDiagnostics {
             )
         }
 
+        // 10f. E2EE decrypt failure temporary protection (HTTP 429 e2ee_decrypt_rate_limited)
+        // Must run BEFORE generic HTTP 429 model rate-limit branch so users never mistake it for model quota exhaustion.
+        if code == "e2ee_decrypt_rate_limited" ||
+            lower.contains("e2ee_decrypt_rate_limited") {
+            return FriendlyErrorGuide(
+                category: .rateLimited,
+                severity: .warning,
+                title: String(localized: "端到端加密触发临时保护"),
+                summary: String(localized: "电脑端网关在 1 分钟内收到过多无法解密的加密请求，已临时暂停该链路约 60 秒（非模型额度受限）。"),
+                checks: [
+                    String(localized: "先暂停手动重试，等待约 60 秒冷却窗口自动解除后再试"),
+                    String(localized: "检查电脑端是否重置过网关配置、移除了当前设备，或存在旧密钥未同步"),
+                    String(localized: "若冷却后仍持续报错，请在电脑终端运行 mgy pair 生成新二维码并重新扫码配对")
+                ],
+                primaryAction: .openSettings,
+                secondaryAction: .retry,
+                technicalDetail: techDetail,
+                showsLinkDiagnostics: true
+            )
+        }
+
         // 11. Rate limited / quota exhausted (HTTP 429)
         if statusCode == 429 ||
             code == "upstream_rate_limited" ||
@@ -1056,6 +1083,8 @@ public nonisolated enum ErrorDiagnostics {
             code == "tunnel_ip_busy" ||
             code == "tunnel_rate_limited" ||
             code == "tunnel_quota_exceeded" ||
+            code == "e2ee_rpc_busy" ||
+            code == "ws_handshake_busy" ||
             lower.contains("resource has been exhausted") ||
             lower.contains("rate limit") ||
             lower.contains("quota exceeded") {
@@ -1075,7 +1104,11 @@ public nonisolated enum ErrorDiagnostics {
                     showsLinkDiagnostics: true
                 )
             }
-            let isTunnelBusy = code == "tunnel_busy" || code == "tunnel_ip_busy" || code == "tunnel_rate_limited"
+            let isTunnelBusy = code == "tunnel_busy" ||
+                code == "tunnel_ip_busy" ||
+                code == "tunnel_rate_limited" ||
+                code == "e2ee_rpc_busy" ||
+                code == "ws_handshake_busy"
             return FriendlyErrorGuide(
                 category: .rateLimited,
                 severity: .warning,
@@ -1472,6 +1505,11 @@ public nonisolated enum ErrorDiagnostics {
             "e2ee_replay_invalid_id",
             "e2ee_replay_clock_skew",
             "e2ee_decrypt_failed",
+            "e2ee_open_decrypt_failed",
+            "e2ee_decrypt_rate_limited",
+            "e2ee_rpc_busy",
+            "ws_handshake_busy",
+            "pair_rate_limited",
             "unknown_e2ee_device",
             "e2ee_required",
             "marketplace_disabled",
@@ -1815,6 +1853,13 @@ public enum LinkDiagnosticRunner {
                 "Inspect `mgy service logs` for `[Files] denied` to see the exact blocked path, and confirm it sits inside `$HOME`, a registered workspace, temp dir, or `ALLOWED_WORKSPACE_ROOTS` (and is not a sensitive secret/config path)."
             ]
         case .rollingLimit5h, .rateLimited, .upstreamOverloaded, .policyBlocked:
+            if guide.category == .rateLimited &&
+                guide.technicalDetail.lowercased().contains("e2ee_decrypt_rate_limited") {
+                return [
+                    "This HTTP 429 is the gateway's E2EE decryption failure protection (`e2ee_decrypt_rate_limited`, triggered after repeated undecryptable requests within 1 minute), NOT an upstream model quota or rate limit.",
+                    "Pause retries for ~60 seconds until the cooldown window clears, then inspect `mgy list` and `mgy service logs` for E2EE decrypt errors. Do NOT run `mgy clear` without confirmation; if the gateway was reset or keys are out of sync, guide re-pairing via `mgy pair`."
+                ]
+            }
             return [
                 "Inspect `mgy service logs` to distinguish rolling 5-hour quota limits, upstream model rate-limits, enterprise policy blocks, or relay anti-abuse throttling.",
                 "Advise waiting for the 5-hour window reset, switching model/account, or checking upstream policy instead of changing gateway pairing config."
@@ -1888,11 +1933,34 @@ public enum UpstreamLaunchOutcome: Sendable, Equatable {
     case cancelled
 }
 
+public enum UpstreamStopOutcome: Sendable {
+    case stopped
+    case failed(String)
+    case timedOut(String)
+    case cancelled
+}
+
 public enum UpstreamLaunchRunner {
     public struct CapabilityResult: Sendable {
         public let canLaunch: Bool
         public let target: String?
         public let alreadyConnected: Bool
+        public let canStop: Bool
+        public let stopTarget: String?
+
+        public init(
+            canLaunch: Bool,
+            target: String?,
+            alreadyConnected: Bool,
+            canStop: Bool = false,
+            stopTarget: String? = nil
+        ) {
+            self.canLaunch = canLaunch
+            self.target = target
+            self.alreadyConnected = alreadyConnected
+            self.canStop = canStop
+            self.stopTarget = stopTarget
+        }
     }
 
     @MainActor
@@ -1903,7 +1971,13 @@ public enum UpstreamLaunchRunner {
         do {
             let status = try await APIClient.shared.testConnection(baseURL: activeURL)
             if status.status == "connected" || status.upstream?.is_healthy == true {
-                return CapabilityResult(canLaunch: false, target: nil, alreadyConnected: true)
+                return CapabilityResult(
+                    canLaunch: false,
+                    target: nil,
+                    alreadyConnected: true,
+                    canStop: status.canStopUpstream == true,
+                    stopTarget: status.stopTarget
+                )
             }
             let reason = (status.upstreamReason ?? "").lowercased()
             let allow = (status.canLaunchUpstream == true) && (reason.isEmpty || reason == "antigravity_not_running")
@@ -1978,5 +2052,57 @@ public enum UpstreamLaunchRunner {
             return .timedOut(String(localized: "电脑端可能停留在登录页或弹窗确认，请在电脑确认后点击重试"))
         }
         return .timedOut(String(localized: "等待电脑端启动超时，请确认电脑端已打开 Antigravity 后点击重试"))
+    }
+
+    @MainActor
+    public static func stopAndWait(
+        targetHint: String?,
+        onStatusUpdate: @escaping @MainActor (String) -> Void
+    ) async -> UpstreamStopOutcome {
+        guard let activeURL = AppSettings.shared.serverURL else {
+            return .failed(String(localized: "尚未配置有效的网关地址，请先扫码配对或在设置中填写"))
+        }
+        let startEpoch = GatewayRuntimeState.shared.epoch
+
+        let initialMsg = (targetHint == "cli")
+            ? String(localized: "正在退出电脑端 Antigravity CLI...")
+            : String(localized: "正在退出电脑端 Antigravity...")
+        onStatusUpdate(initialMsg)
+
+        do {
+            let resp = try await APIClient.shared.stopUpstream(baseURL: activeURL)
+            if Task.isCancelled || GatewayRuntimeState.shared.epoch != startEpoch { return .cancelled }
+            if !resp.ok {
+                let msg = (resp.message?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                    ? resp.message!
+                    : String(localized: "退出电脑端 Antigravity 失败，请检查电脑状态后重试")
+                if resp.code == "stop_timed_out" {
+                    return .timedOut(msg)
+                }
+                return .failed(msg)
+            }
+            if resp.status == "stopped" || resp.status == "already_stopped" {
+                return .stopped
+            }
+        } catch {
+            if Task.isCancelled || GatewayRuntimeState.shared.epoch != startEpoch { return .cancelled }
+            return .failed(error.localizedDescription)
+        }
+
+        // Singleflight 202 "stopping": poll /gateway/status until disconnected.
+        let deadline = Date().addingTimeInterval(12.0)
+        while Date() < deadline {
+            if Task.isCancelled || GatewayRuntimeState.shared.epoch != startEpoch { return .cancelled }
+            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            if Task.isCancelled || GatewayRuntimeState.shared.epoch != startEpoch { return .cancelled }
+
+            if let st = try? await APIClient.shared.testConnection(baseURL: activeURL) {
+                if Task.isCancelled || GatewayRuntimeState.shared.epoch != startEpoch { return .cancelled }
+                if st.status != "connected" && st.upstream?.is_healthy != true {
+                    return .stopped
+                }
+            }
+        }
+        return .timedOut(String(localized: "等待电脑端退出超时，请检查电脑端是否有未保存文件或确认弹窗"))
     }
 }

@@ -5,13 +5,13 @@ import Foundation
 /// The Share Extension stages extracted texts, URLs, and media/file copies inside
 /// `<AppGroupContainer>/ShareExtensionInbox/<batchId>/` and writes `manifest.json`
 /// atomically as the final step. The main app consumes complete batches on deep link
-/// (`multigravity://share?batch=<id>`) or when returning to foreground.
+/// (`multiagent://share?batch=<id>`) or when returning to foreground.
 nonisolated public enum ShareExtensionHandoff {
     public static let inboxDirectoryName = "ShareExtensionInbox"
     public static let manifestFileName = "manifest.json"
     public static let filesDirectoryName = "files"
     public static let diagnosticFileName = "ShareExtensionLastDiagnostic.json"
-    public static let deepLinkScheme = "multigravity"
+    public static let deepLinkScheme = "multiagent"
     public static let deepLinkHost = "share"
     public static let maxBatchAge: TimeInterval = 24 * 60 * 60
     public static let maxOrphanAge: TimeInterval = 5 * 60
@@ -61,7 +61,7 @@ nonisolated public enum ShareExtensionHandoff {
            !configured.contains("$(") {
             return configured
         }
-        return "group.com.ghsaimo.antigravity"
+        return "group.com.chuxijin.multiagent"
     }
 
     public static func inboxRootURL(fileManager: FileManager = .default) -> URL? {

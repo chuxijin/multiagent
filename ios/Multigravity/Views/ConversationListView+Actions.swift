@@ -84,6 +84,7 @@ extension ConversationListView {
         showSettings
             || showAccountQuota
             || showBackgroundTasksSheet
+            || showSyncWarningTroubleshootSheet
             || showNewConversation
             || showQRScanner
             || showManualInput
@@ -125,6 +126,12 @@ extension ConversationListView {
         if showSettings { showSettings = false; hadModal = true }
         if !excludingQuota && showAccountQuota { showAccountQuota = false; hadModal = true }
         if showBackgroundTasksSheet { showBackgroundTasksSheet = false; hadModal = true }
+        if showSyncWarningTroubleshootSheet {
+            pendingOpenSettingsAfterSyncTroubleshoot = false
+            syncWarningTroubleshootError = nil
+            showSyncWarningTroubleshootSheet = false
+            hadModal = true
+        }
         if !excludingNewConversation && showNewConversation {
             pendingCreatedConversation = nil
             showNewConversation = false
@@ -944,6 +951,7 @@ extension ConversationListView {
         workbenchChromePinState.reset()
         viewModel.stopAutoRefresh()
         viewModel.conversations.removeAll()
+        viewModel.clearWorkspaceFolderPreferencesInMemory()
         viewModel.resetBranchExpansionState()
         viewModel.selectedWorkspaceFilter = nil
         viewModel.errorMessage = nil
@@ -1006,6 +1014,9 @@ extension ConversationListView {
                     lastReturnedConversationID = nil
                     clearNavigationPathSafely()
                     chatSessionStore.clearAll()
+                }
+                if wasDemoMode || !hadExistingGateway {
+                    viewModel.loadWorkspaceFolderPreferences()
                 }
                 AppReviewManager.shared.recordActiveDayIfEligible()
                 viewModel.startAutoRefresh()
@@ -1083,12 +1094,12 @@ extension ConversationListView {
 
     func handleDeepLink(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(),
-              scheme == "antigravity" || scheme == "agy" || scheme == "multigravity" else { return }
+              scheme == "multiagent" || scheme == "agy" || scheme == "antigravity" || scheme == "multigravity" else { return }
         let normalizedHost = url.host?.lowercased()
         let urlComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let gwParam = urlComponents?.queryItems?.first(where: { $0.name == "gw" || $0.name == "gatewayId" })?.value
 
-        // Handle multigravity://share?batch=... handoff from ShareExtension
+        // Handle multiagent://share?batch=... handoff from ShareExtension
         if normalizedHost == ShareExtensionHandoff.deepLinkHost.lowercased() {
             let batchId = urlComponents?.queryItems?.first(where: { $0.name == "batch" })?.value
             handleShareExtensionHandoff(preferredBatchId: batchId)
@@ -1110,7 +1121,7 @@ extension ConversationListView {
             return
         }
 
-        // Handle antigravity://quota deep link (from Lock Screen / Home Screen / CarPlay Quota Widget / Quota Alert)
+        // Handle multiagent://quota deep link (from Lock Screen / Home Screen / CarPlay Quota Widget / Quota Alert)
         if normalizedHost == "quota" {
             switchGatewayIfNeeded(gatewayId: gwParam)
             openAccountQuotaSheet()
@@ -1123,7 +1134,7 @@ extension ConversationListView {
             return
         }
         
-        // Handle antigravity://conversations or antigravity://home deep link (from Agent Status Widget)
+        // Handle multiagent://conversations or multiagent://home deep link (from Agent Status Widget)
         if normalizedHost == "conversations" || normalizedHost == "home" {
             switchGatewayIfNeeded(gatewayId: gwParam)
             dismissAllModals()

@@ -10,7 +10,7 @@ public struct AudioRecordingActivityWidget: Widget {
             AudioRecordingLockScreenView(context: context)
                 .environment(\.layoutDirection, isWidgetRTLLocale() ? .rightToLeft : .leftToRight)
                 .applyWidgetWesternDigits()
-                .widgetURL(URL(string: "antigravity://cascade/\(context.attributes.cascadeId)"))
+                .widgetURL(URL(string: "multiagent://cascade/\(context.attributes.cascadeId)"))
         } dynamicIsland: { context in
             let widgetDirection: LayoutDirection = isWidgetRTLLocale() ? .rightToLeft : .leftToRight
             return DynamicIsland {
@@ -38,7 +38,7 @@ public struct AudioRecordingActivityWidget: Widget {
             } minimal: {
                 minimalView(context: context)
             }
-            .widgetURL(URL(string: "antigravity://cascade/\(context.attributes.cascadeId)"))
+            .widgetURL(URL(string: "multiagent://cascade/\(context.attributes.cascadeId)"))
         }
     }
     
@@ -295,7 +295,7 @@ private func recordingActionURL(action: String, cascadeId: String, actionToken: 
         items.append(URLQueryItem(name: "token", value: token))
     }
     comps.queryItems = items
-    return comps.url ?? URL(string: "antigravity://recording")!
+    return comps.url ?? URL(string: "multiagent://recording")!
 }
 
 private func formatRecordingDuration(_ duration: TimeInterval) -> String {

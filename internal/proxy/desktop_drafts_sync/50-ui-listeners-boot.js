@@ -244,8 +244,10 @@
           const scopeLabel = sk.startsWith("session:") ? T.scopeSession : (sk.startsWith("new:") ? T.scopeNew : T.scopeConv);
           const devLabel = (draft && draft.updatedByDeviceLabel) || "";
           const rel = fmtRelTime(st.updatedAtMs);
-          const subTitle = (draft && (draft.title || draft.workspaceName)) || (sk.startsWith("conv:") ? sk.slice(5, 13) : "");
-          const previewText = text.trim() || T.attachmentsOnly;
+          const cleanDraftTitle = sanitizeDraftTitleLine(draft && draft.title);
+          const subTitle = cleanDraftTitle || (draft && draft.workspaceName) || (sk.startsWith("conv:") ? sk.slice(5, 13) : "");
+          const cleanPreview = stripRawMentionSentinelText(text);
+          const previewText = cleanPreview.trim() || (atts.length > 0 ? T.attachmentsOnly : scopeLabel);
           const targetCid = sk.startsWith("conv:") ? sk.slice(5) : "";
           const canOpen = Boolean(targetCid) && canOpenConversation(targetCid, activeCid);
           const attHtml = atts.length > 0 ? `
@@ -262,7 +264,7 @@
                 <span class="mgy-dr-pill">${esc(scopeLabel)}</span>
                 ${devLabel ? `<span class="mgy-dr-pill neutral">${esc(devLabel)}</span>` : ""}
                 ${subTitle ? `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(subTitle)}</span>` : ""}
-                ${rel ? `<span style="margin-left:auto;flex-shrink:0;">${esc(rel)}</span>` : ""}
+                ${rel ? `<span style="margin-inline-start:auto;flex-shrink:0;">${esc(rel)}</span>` : ""}
               </div>
               <div class="mgy-dr-card-text">${esc(previewText)}</div>
               ${attHtml}
@@ -641,8 +643,9 @@
     }
 
     bar.style.display = "flex";
+    const resumedTitle = sanitizeDraftTitleLine(st && st.serverDraft && st.serverDraft.title);
     const resumedLabel = resumedScope
-      ? ((st && st.serverDraft && (st.serverDraft.title || st.serverDraft.workspaceName)) || resumedScope.replace(/^(session|new):/, ""))
+      ? (resumedTitle || (st && st.serverDraft && st.serverDraft.workspaceName) || resumedScope.replace(/^(session|new):/, ""))
       : "";
     const barSig = `${activeScope}::${resumedScope}::${resumedLabel}::${uploadingCount}::${attachmentsSignature(roamingAtts)}`;
     if (bar.dataset.renderSig === barSig) return;
@@ -653,7 +656,7 @@
         ${ICONS.cloud}
         ${resumedScope ? `<span class="mgy-dr-pill">${esc(T.resumedPrefix)}: ${esc(resumedLabel)}</span>` : ""}
         <span>${uploadingCount > 0 ? esc(T.uploadingAtt) : esc(T.syncedHint)}</span>
-        ${resumedScope ? `<button type="button" class="mgy-dr-icon-btn" data-dr-unlink style="margin-left:auto;width:20px;height:20px;" title="${esc(T.unlinkSession)}">${ICONS.close}</button>` : ""}
+        ${resumedScope ? `<button type="button" class="mgy-dr-icon-btn" data-dr-unlink style="margin-inline-start:auto;width:20px;height:20px;" title="${esc(T.unlinkSession)}">${ICONS.close}</button>` : ""}
       </div>
       ${roamingAtts.length > 0 ? `
         <div class="mgy-dr-att-strip">
@@ -769,7 +772,7 @@
         <span style="display:inline-flex;color:var(--mgy-dr-warn);flex-shrink:0;">${ICONS.alert}</span>
         <span style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(titleText)}</span>
         ${rel ? `<span style="font-size:11px;font-weight:400;color:var(--mgy-dr-muted);flex-shrink:0;">${esc(rel)}</span>` : ""}
-        <button type="button" class="mgy-dr-icon-btn" data-cf-dismiss style="margin-left:auto;width:20px;height:20px;" title="${esc(T.close)}">${ICONS.close}</button>
+        <button type="button" class="mgy-dr-icon-btn" data-cf-dismiss style="margin-inline-start:auto;width:20px;height:20px;" title="${esc(T.close)}">${ICONS.close}</button>
       </div>
       ${remotePreview ? `<div class="mgy-dr-cf-preview">${esc(remotePreview)}${esc(remoteAttBadge)}</div>` : ""}
       <div class="mgy-dr-cf-actions">
@@ -1204,6 +1207,7 @@
       sha256Hex,
       sha256TextPrefix,
       extractPlainTextFromLexical,
+      sanitizeDraftTitleLine,
       buildLexicalEditorStateFromText,
       buildRichTextSidecar,
       resolveEditorStateFromDraft,

@@ -13,7 +13,17 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/e2ee"
+	"antigravity-mobile/internal/i18n"
 )
+
+func writeAuthJSONError(w http.ResponseWriter, r *http.Request, status int, code, key string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"code":  code,
+		"error": i18n.CatFor(resolveAuthRequestLang(r), key),
+	})
+}
 
 // AuthPolicy controls loopback-trust, LAN trust, Hub inter-node auth, and AUTH_DISABLED.
 // Zero value preserves historical local-dev behavior.
@@ -102,9 +112,36 @@ func IsQueryTokenDisabled() bool {
 }
 
 const (
-	DeviceCookieName         = "agy_dt"
-	SidecarSessionCookieName = "agy_sidecar_st"
+	DeviceCookieName            = "agy_dt"
+	SidecarSessionCookieName    = "agy_sidecar_st"
+	DevPreviewSessionCookieName = "agy_devpreview_st"
 )
+
+// isDevPreviewProxyPath matches /gateway/dev-preview/<port> or /gateway/dev-preview/<port>/...
+// strictly rejecting control endpoints such as /gateway/dev-preview/ports.
+func isDevPreviewProxyPath(path string) bool {
+	const prefix = "/gateway/dev-preview/"
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	rest := path[len(prefix):]
+	if rest == "" {
+		return false
+	}
+	portSeg := rest
+	if idx := strings.IndexByte(rest, '/'); idx >= 0 {
+		portSeg = rest[:idx]
+	}
+	if len(portSeg) == 0 || len(portSeg) > 5 {
+		return false
+	}
+	for i := 0; i < len(portSeg); i++ {
+		if portSeg[i] < '0' || portSeg[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
 
 func isWhitelistedStaticOrProbePath(path string) bool {
 	if !e2ee.IsCanonicalCleanPath(path) {
@@ -383,11 +420,7 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 					if strings.HasPrefix(hubID, "hub-node:") {
 						if r.Method != http.MethodPost || r.URL.Path != "/api/v1/hub/internal/event" {
 							auditWarn("HUB_NODE_TOKEN_SCOPE_DENIED", "ip", ExtractClientIP(r), "hub_id", hubID, "method", r.Method, "path", r.URL.Path)
-							w.Header().Set("Content-Type", "application/json")
-							w.WriteHeader(http.StatusForbidden)
-							_ = json.NewEncoder(w).Encode(map[string]string{
-								"error": "forbidden: hub node token is restricted to /api/v1/hub/internal/event",
-							})
+							writeAuthJSONError(w, r, http.StatusForbidden, "hub_node_token_restricted", "api.err.hub_node_token_restricted")
 							return
 						}
 					}
@@ -414,34 +447,41 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 		isRawFileQueryAuth := isRawFileQueryAuthAllowed(r)
 		isSidecarUI := isCanonicalPath && strings.HasPrefix(r.URL.Path, "/gateway/sidecar-ui/")
 		isSidecarTicketAllowed := isSidecarUI && (r.Method == http.MethodGet || r.Method == http.MethodHead)
+		isDevPreview := isCanonicalPath && isDevPreviewProxyPath(r.URL.Path)
+		isDevPreviewTicketAllowed := isDevPreview && (r.Method == http.MethodGet || r.Method == http.MethodHead)
 
-		if (isWSQueryAuth || isRawFileQueryAuth || isSidecarTicketAllowed) && r.URL.Query().Get("ticket") != "" {
+		if (isWSQueryAuth || isRawFileQueryAuth || isSidecarTicketAllowed || isDevPreviewTicketAllowed) && r.URL.Query().Get("ticket") != "" {
 			ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
 			if e2eeDevID != "" {
 				// Inside E2EE RPC, verify ticket ownership BEFORE consuming it so Device A
 				// can neither hijack nor burn Device B's or admin-local's one-time ticket.
 				if ticketDevID, peekOK := store.PeekWSTicketDevice(ticket); !peekOK || ticketDevID != e2eeDevID {
 					auditWarn("AUTH_FAILURE", "reason", "e2ee_cross_device_ticket", "ip", ExtractClientIP(r), "path", r.URL.Path, "e2ee_device", e2eeDevID)
-					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-Mgy-Error", "invalid_auth")
-					w.WriteHeader(http.StatusUnauthorized)
-					json.NewEncoder(w).Encode(map[string]string{
-						"error": "unauthorized: invalid or cross-device ticket",
-					})
+					writeAuthJSONError(w, r, http.StatusUnauthorized, "invalid_ticket", "api.err.invalid_ticket")
 					return
 				}
 			}
 			device, ok = store.ValidateWSTicket(ticket)
-			if ok && device != nil && isSidecarUI {
-				// Mint a short-lived cookie strictly scoped to /gateway/sidecar-ui/ so subsequent
-				// CSS/JS/API sub-requests and refreshes inside SFSafariViewController / Custom Tabs succeed
-				// after the one-time ticket is consumed, without exposing the permanent device token.
-				if sidecarSess, err := store.IssueSidecarSession(device.DeviceID); err == nil && sidecarSess != "" {
+			if ok && device != nil && (isSidecarUI || isDevPreview) &&
+				device.Platform != "guest" && !strings.HasPrefix(device.DeviceID, GuestDevicePrefix) {
+				// Mint a short-lived cookie strictly scoped to the preview prefix so subsequent
+				// CSS/JS/API sub-requests and refreshes inside SFSafariViewController / Custom Tabs /
+				// iframes succeed after the one-time ticket is consumed, without exposing the permanent device token.
+				sessionScope := sidecarSessionScopeSidecar
+				cookieName := SidecarSessionCookieName
+				cookiePath := "/gateway/sidecar-ui/"
+				if isDevPreview {
+					sessionScope = sidecarSessionScopeDevPreview
+					cookieName = DevPreviewSessionCookieName
+					cookiePath = "/gateway/dev-preview/"
+				}
+				if sidecarSess, err := store.IssueSidecarSessionScoped(device.DeviceID, sessionScope); err == nil && sidecarSess != "" {
 					isSSL := IsRequestHTTPS(r)
 					http.SetCookie(w, &http.Cookie{
-						Name:     SidecarSessionCookieName,
+						Name:     cookieName,
 						Value:    sidecarSess,
-						Path:     "/gateway/sidecar-ui/",
+						Path:     cookiePath,
 						MaxAge:   int(SidecarSessionTTL.Seconds()),
 						HttpOnly: true,
 						Secure:   isSSL,
@@ -451,19 +491,21 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 			}
 		}
 
-		if (!ok || device == nil) && isSidecarUI {
-			if c, err := r.Cookie(SidecarSessionCookieName); err == nil {
+		if (!ok || device == nil) && (isSidecarUI || isDevPreview) {
+			cookieName := SidecarSessionCookieName
+			sessionScope := sidecarSessionScopeSidecar
+			if isDevPreview {
+				cookieName = DevPreviewSessionCookieName
+				sessionScope = sidecarSessionScopeDevPreview
+			}
+			if c, err := r.Cookie(cookieName); err == nil {
 				if sessTok := strings.TrimSpace(c.Value); sessTok != "" {
 					if !CookieWriteCSRFOK(r) || (isWSSignal && !CookieWSOriginOK(r)) {
 						auditWarn("CSRF_REJECTED", "ip", ExtractClientIP(r), "path", r.URL.Path, "origin", r.Header.Get("Origin"))
-						w.Header().Set("Content-Type", "application/json")
-						w.WriteHeader(http.StatusForbidden)
-						json.NewEncoder(w).Encode(map[string]string{
-							"error": "forbidden: cross-origin cookie request rejected",
-						})
+						writeAuthJSONError(w, r, http.StatusForbidden, "cross_origin_cookie", "api.err.cross_origin_cookie")
 						return
 					}
-					device, ok = store.ValidateSidecarSession(sessTok)
+					device, ok = store.ValidateSidecarSessionScoped(sessTok, sessionScope)
 				}
 			}
 		}
@@ -472,11 +514,7 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 			token, source := ExtractTokenWithSource(r)
 			if token == "" {
 				auditWarn("AUTH_FAILURE", "reason", "missing_token", "ip", ExtractClientIP(r), "path", r.URL.Path)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				json.NewEncoder(w).Encode(map[string]string{
-					"error": "unauthorized: missing authentication token",
-				})
+				writeAuthJSONError(w, r, http.StatusUnauthorized, "missing_token", "api.err.missing_token")
 				return
 			}
 
@@ -486,11 +524,7 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 			if source == TokenSourceCookie {
 				if isWSSignal && !CookieWSOriginOK(r) {
 					auditWarn("CSRF_REJECTED", "ip", ExtractClientIP(r), "path", r.URL.Path, "origin", r.Header.Get("Origin"))
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusForbidden)
-					json.NewEncoder(w).Encode(map[string]string{
-						"error": "forbidden: cross-origin websocket cookie request rejected",
-					})
+					writeAuthJSONError(w, r, http.StatusForbidden, "cross_origin_ws", "api.err.cross_origin_ws")
 					return
 				}
 				if !isWSSignal && !CookieWriteCSRFOK(r) {
@@ -536,12 +570,8 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 
 		if !ok || device == nil {
 			auditWarn("AUTH_FAILURE", "reason", "invalid_or_revoked_token", "ip", ExtractClientIP(r), "path", r.URL.Path)
-			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Mgy-Error", "invalid_auth")
-			w.WriteHeader(http.StatusUnauthorized)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error": "unauthorized: invalid or revoked token",
-			})
+			writeAuthJSONError(w, r, http.StatusUnauthorized, "invalid_token", "api.err.invalid_token")
 			return
 		}
 
@@ -549,12 +579,8 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 		// authenticate as a different device, admin-local, or Hub controller via smuggled credentials.
 		if e2eeDevID != "" && device.DeviceID != e2eeDevID {
 			auditWarn("AUTH_FAILURE", "reason", "e2ee_device_mismatch", "ip", ExtractClientIP(r), "path", r.URL.Path, "e2ee_device", e2eeDevID, "auth_device", device.DeviceID)
-			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Mgy-Error", "invalid_auth")
-			w.WriteHeader(http.StatusUnauthorized)
-			json.NewEncoder(w).Encode(map[string]string{
-				"error": "unauthorized: credential does not match E2EE device identity",
-			})
+			writeAuthJSONError(w, r, http.StatusUnauthorized, "e2ee_device_mismatch", "api.err.e2ee_device_mismatch")
 			return
 		}
 
@@ -564,10 +590,8 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 				sh, exists := store.GuestShares().GetByDeviceID(device.DeviceID)
 				if !exists || sh == nil {
 					auditWarn("AUTH_FAILURE", "reason", "guest_share_not_found", "ip", ExtractClientIP(r), "path", r.URL.Path)
-					w.Header().Set("Content-Type", "application/json")
 					w.Header().Set("X-Mgy-Error", "invalid_auth")
-					w.WriteHeader(http.StatusUnauthorized)
-					_ = json.NewEncoder(w).Encode(map[string]string{"error": "unauthorized: share revoked or not found"})
+					writeAuthJSONError(w, r, http.StatusUnauthorized, "share_revoked", "api.err.share_revoked")
 					return
 				}
 				guestShare = sh
@@ -592,11 +616,7 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 			}
 			if !isGuestShareAllowedRequest(r, guestShare) {
 				auditWarn("GUEST_SCOPE_DENIED", "ip", ExtractClientIP(r), "share_id", guestShare.ShareID, "method", r.Method, "path", r.URL.Path)
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				_ = json.NewEncoder(w).Encode(map[string]string{
-					"error": "forbidden: guest share token is restricted to its shared conversation",
-				})
+				writeAuthJSONError(w, r, http.StatusForbidden, "guest_token_restricted", "api.err.guest_token_restricted")
 				return
 			}
 			ctx := context.WithValue(r.Context(), DeviceContextKey, device)
@@ -640,6 +660,11 @@ const (
 	defaultHSTSValue = "max-age=31536000; includeSubDomains"
 
 	sidecarSameOriginCSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' https://www.gstatic.com https://fonts.googleapis.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' data: https://fonts.gstatic.com; img-src 'self' data: blob: https:; connect-src 'self' https: ws: wss:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"
+
+	// devPreviewSameOriginCSP applies to /gateway/dev-preview/<port>/... proxied local dev servers.
+	// Local dev apps (Vite, Next.js, Storybook, SPAs, etc.) rely on inline scripts, eval/HMR,
+	// blob workers, and external HTTPS CDN assets while framing remains restricted to same-origin.
+	devPreviewSameOriginCSP = "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob: data: https:; style-src 'self' 'unsafe-inline' blob: https:; font-src 'self' data: blob: https:; img-src 'self' data: blob: https: http:; media-src 'self' data: blob: https: http:; connect-src 'self' https: wss: http: ws: data: blob:; worker-src 'self' blob:; frame-src 'self' blob: data: https:; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"
 )
 
 var defaultSecurityHeaders = []staticHeaderItem{
@@ -732,9 +757,11 @@ func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		h := w.Header()
 		path := r.URL.Path
-		isSidecarUI := e2ee.IsCanonicalCleanPath(path) && strings.HasPrefix(path, "/gateway/sidecar-ui/")
+		isCanonical := e2ee.IsCanonicalCleanPath(path)
+		isSidecarUI := isCanonical && strings.HasPrefix(path, "/gateway/sidecar-ui/")
+		isDevPreview := isCanonical && isDevPreviewProxyPath(path)
 		isEmbedSandbox := path == "/js/embed_sandbox.html"
-		isDesktop := !isSidecarUI && !isEmbedSandbox && isDesktopWorkbenchRequest(r)
+		isDesktop := !isSidecarUI && !isDevPreview && !isEmbedSandbox && isDesktopWorkbenchRequest(r)
 
 		for i := 0; i < len(defaultSecurityHeaders); i++ {
 			item := defaultSecurityHeaders[i]
@@ -745,6 +772,15 @@ func SecurityHeadersMiddleware(next http.Handler) http.Handler {
 				}
 				if item.key == "Content-Security-Policy" {
 					h.Set(item.key, sidecarSameOriginCSP)
+					continue
+				}
+			} else if isDevPreview {
+				if item.key == "X-Frame-Options" {
+					h.Set(item.key, "SAMEORIGIN")
+					continue
+				}
+				if item.key == "Content-Security-Policy" {
+					h.Set(item.key, devPreviewSameOriginCSP)
 					continue
 				}
 			} else if isEmbedSandbox {
@@ -819,7 +855,7 @@ func isWebSocketQueryAuthAllowed(r *http.Request) bool {
 	if isWebSocketPath(path) {
 		return true
 	}
-	return strings.HasPrefix(path, "/gateway/sidecar-ui/") &&
+	return (strings.HasPrefix(path, "/gateway/sidecar-ui/") || isDevPreviewProxyPath(path)) &&
 		strings.Contains(strings.ToLower(r.Header.Get("Upgrade")), "websocket")
 }
 

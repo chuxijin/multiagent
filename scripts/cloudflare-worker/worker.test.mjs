@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import worker, {
   isTunnelStale,
   buildPortalCandidateOrigins,
   renderDedicatedPortalHTML,
   readWorkerConfig,
   normalizeRateLimitIP,
+  signRelayV1Token,
 } from "./worker.js";
 
 const DAY_MS = 86400 * 1000;
@@ -592,6 +594,103 @@ test("handleTunnelRegister fails closed with 502 when existing CF tunnel token r
     assert.equal(res.status, 502);
     assert.equal(kvStore.size, 0, "failed token lookup must NOT fall through to RELAY_OWNERS KV bind");
     assert.equal(createCalled, false, "failed token lookup must NOT attempt tunnel creation");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test("signRelayV1Token matches Node crypto HMAC-SHA256 bit-for-bit (short, UTF-8, and >64-byte secrets)", async () => {
+  const secrets = [
+    "short-secret",
+    "0123456789abcdef0123456789abcdef",
+    "a-very-long-secret-key-that-exceeds-the-64-byte-sha256-block-size-by-quite-a-lot-0123456789abcdef",
+    "多语种-秘密-key-🔑",
+  ];
+  for (const secret of secrets) {
+    const payload = { v: 1, sid: "a1b2c3d4", oh: "0123456789abcdef0123456789abcdef", dom: "r-a1b2c3d4.tw2.multigravity.app", reg: "ap", iat: 1766400000 };
+    const tok = await signRelayV1Token(secret, payload);
+    const parts = tok.split(".");
+    assert.equal(parts.length, 3);
+    assert.equal(parts[0], "mgyr1");
+    const expectedPayloadB64 = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+    assert.equal(parts[1], expectedPayloadB64);
+    const expectedSigB64 = crypto.createHmac("sha256", Buffer.from(secret, "utf8")).update(expectedPayloadB64).digest("base64url");
+    assert.equal(parts[2], expectedSigB64, `HMAC mismatch for secret len=${secret.length}`);
+  }
+});
+
+test("relay_v1 zone_domain matches primary signed node when higher-priority node lacks signing secret", async () => {
+  const kvStore = new Map();
+  const mockKV = {
+    async get(k) { return kvStore.has(k) ? kvStore.get(k) : null; },
+    async put(k, v) { kvStore.set(k, v); },
+  };
+  const env = {
+    RELAY_POLICY: "prefer",
+    NODE2_SECRET: "0123456789abcdef0123456789abcdef",
+    RELAY_POOL: JSON.stringify([
+      { id: "node-unconfigured", region: "ap", priority: 1, endpoint: "wss://ctl.unconf.multigravity.app/_mgy_tunnel", host_template: "r-{sid}.unconf.multigravity.app", secret_env: "MISSING_SECRET" },
+      { id: "node-active", region: "ap", priority: 5, endpoint: "wss://ctl.jp1.multigravity.app/_mgy_tunnel", host_template: "r-{sid}.jp1.multigravity.app", secret_env: "NODE2_SECRET" },
+    ]),
+    RELAY_OWNERS: mockKV,
+  };
+
+  const res = await worker.fetch(new Request("https://dispatcher.multigravity.app/api/tunnel/register", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.231" },
+    body: JSON.stringify({
+      machine_id: "machine-primary-zone-domain-0123456789",
+      capabilities: ["relay_v1"],
+    }),
+  }), env, {});
+  assert.equal(res.status, 200);
+  const body = await res.json();
+  assert.equal(body.mode, "relay_v1");
+  assert.equal(body.zone_domain, "jp1.multigravity.app");
+  assert.equal(body.relay_nodes.length, 1);
+  assert.equal(body.relay_nodes[0].id, "node-active");
+});
+
+test("handleTunnelRegister degrades cleanly to 502 when CF DNS create returns non-JSON HTML error", async () => {
+  const env = {
+    CF_ACCOUNT_ID: "acct-html-dns",
+    CF_API_TOKEN: "tok-html-dns",
+    CF_ZONES: JSON.stringify([{ zone_id: "zone-html-dns", base_domain: "test.multigravity.app" }]),
+    CF_ALLOW_NEW_TUNNELS: "true",
+    RELAY_POLICY: "off",
+  };
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const method = (init.method || "GET").toUpperCase();
+    if (u.includes("/cfd_tunnel?") && method === "GET") {
+      return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+    }
+    if (u.endsWith("/cfd_tunnel") && method === "POST") {
+      return new Response(JSON.stringify({ success: true, result: { id: "tun-html-1" } }), { status: 200 });
+    }
+    if (u.includes("/dns_records?name=") && method === "GET") {
+      return new Response(JSON.stringify({ success: true, result: [] }), { status: 200 });
+    }
+    if (u.endsWith("/dns_records") && method === "POST") {
+      return new Response("<html>502 Bad Gateway</html>", { status: 502, headers: { "Content-Type": "text/html" } });
+    }
+    if (u.includes("/cfd_tunnel/tun-html-1") && method === "DELETE") {
+      return new Response("<html>502 Bad Gateway</html>", { status: 502, headers: { "Content-Type": "text/html" } });
+    }
+    return new Response(JSON.stringify({ success: false }), { status: 500 });
+  };
+
+  try {
+    const res = await worker.fetch(new Request("https://dispatcher.multigravity.app/api/tunnel/register", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "CF-Connecting-IP": "198.51.100.232" },
+      body: JSON.stringify({
+        machine_id: "machine-html-dns-fail-0123456789abcdef",
+        capabilities: ["cloudflare"],
+      }),
+    }), env, {});
+    assert.equal(res.status, 502);
   } finally {
     globalThis.fetch = origFetch;
   }

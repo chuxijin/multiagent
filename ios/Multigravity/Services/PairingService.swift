@@ -382,7 +382,7 @@ public final class PairingService: Sendable {
         }
     }
 
-    /// Tolerantly extracts the first pairing URI (`agy://pair?...`, `multigravity://pair?...`,
+    /// Tolerantly extracts the first pairing URI (`agy://pair?...`, `multiagent://pair?...`,
     /// or `antigravity://pair?...`) from raw clipboard/terminal text, handling prefixes such as
     /// `🔗 配对 URI:` and hard line wraps emitted by narrow terminals without absorbing trailing prose.
     public func extractPairingURI(from rawText: String) -> String? {
@@ -390,7 +390,7 @@ public final class PairingService: Sendable {
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
-        let prefixes = ["agy://pair?", "multigravity://pair?", "antigravity://pair?"]
+        let prefixes = ["agy://pair?", "multiagent://pair?", "multigravity://pair?", "antigravity://pair?"]
 
         var matchLineIndex: Int?
         var matchRange: Range<String.Index>?

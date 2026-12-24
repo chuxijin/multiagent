@@ -147,6 +147,41 @@ class RouteFailoverInterceptor(
             }
             return true
         }
+
+        /**
+         * Safely builds a failover target [HttpUrl] without throwing on malformed URIs or
+         * invalid schemes/ports (which would otherwise crash OkHttp's `AsyncCall` dispatcher).
+         */
+        internal fun buildFallbackUrl(originalUrl: HttpUrl, targetBaseUrl: String): HttpUrl? {
+            val clean = targetBaseUrl.trim().trimEnd('/')
+            if (clean.isEmpty()) return null
+            val targetUri = runCatching {
+                java.net.URI(if (!clean.contains("://")) "https://$clean" else clean)
+            }.getOrNull() ?: return null
+            val newScheme = (targetUri.scheme ?: "https").lowercase()
+            if (newScheme != "https" && newScheme != "http") return null
+            val newHost = targetUri.host ?: ConnectionManager.extractHost(clean)
+            if (newHost.isBlank()) return null
+            if (newScheme != "https" && !ConnectionManager.isPrivateOrTailscaleHost(newHost)) {
+                return null
+            }
+            val newPort = when {
+                targetUri.port in 1..65535 -> targetUri.port
+                targetUri.port == -1 -> if (newScheme == "https") 443 else 80
+                else -> return null
+            }
+            return runCatching {
+                originalUrl.newBuilder()
+                    .scheme(newScheme)
+                    .host(newHost)
+                    .port(newPort)
+                    .build()
+            }.getOrNull()
+        }
+
+        internal fun toInterceptorIOException(contextMessage: String, error: Exception): IOException {
+            return error as? IOException ?: IOException("$contextMessage: ${error.message}", error)
+        }
     }
 
     private fun shouldConsumeOuterAdvertisedHeaders(
@@ -176,26 +211,7 @@ class RouteFailoverInterceptor(
         if (GatewayRuntimeState.epoch != reqEpoch) return null
         val clean = targetBaseUrl.trim().trimEnd('/')
         if (clean.isEmpty()) return null
-        val targetUri = java.net.URI(if (!clean.contains("://")) "https://$clean" else clean)
-        val newScheme = targetUri.scheme ?: "https"
-        val newHost = targetUri.host ?: ConnectionManager.extractHost(clean)
-        if (newHost.isBlank()) return null
-        if (!newScheme.equals("https", ignoreCase = true) && !ConnectionManager.isPrivateOrTailscaleHost(newHost)) {
-            return null
-        }
-        val newPort = if (targetUri.port != -1) {
-            targetUri.port
-        } else if (newScheme.equals("https", ignoreCase = true)) {
-            443
-        } else {
-            80
-        }
-
-        val fallbackUrl = request.url.newBuilder()
-            .scheme(newScheme)
-            .host(newHost)
-            .port(newPort)
-            .build()
+        val fallbackUrl = buildFallbackUrl(request.url, clean) ?: return null
 
         val fallbackRequest = request.newBuilder()
             .url(fallbackUrl)
@@ -260,6 +276,7 @@ class RouteFailoverInterceptor(
 
         if (response != null) {
             if (response.code < 500) {
+                connectionManager?.recordTransportSuccess(originOf(originalUrl), reqEpoch)
                 if (GatewayRuntimeState.epoch == reqEpoch &&
                     shouldConsumeOuterAdvertisedHeaders(request, response)
                 ) {
@@ -322,15 +339,21 @@ class RouteFailoverInterceptor(
                         } catch (retryEx: Exception) {
                             response.close()
                             Log.w("ApiClient", "Retry on migrated relay $migratedUrl failed: ${retryEx.message}")
-                            throw retryEx
+                            throw toInterceptorIOException("Migrated relay retry failed", retryEx)
                         }
                     }
+                }
+            }
+            if (response.code == 502 || response.code == 503 || response.code == 530) {
+                if (!isGatewayUpstreamUnavailableResponse(response)) {
+                    connectionManager?.recordTransportFailure(originOf(originalUrl), prefs, reqEpoch)
                 }
             }
             return response
         }
 
         val e = initialError!!
+        connectionManager?.recordTransportFailure(originOf(originalUrl), prefs, reqEpoch)
         if (GatewayRuntimeState.epoch != reqEpoch || !canSafelyFailover(request, e)) {
             throw e
         }
@@ -369,7 +392,7 @@ class RouteFailoverInterceptor(
                             } catch (migEx: Exception) {
                                 fallbackResponse.close()
                                 Log.w("ApiClient", "Failover to migrated relay $migratedUrl failed: ${migEx.message}")
-                                throw migEx
+                                throw toInterceptorIOException("Migrated relay failover failed", migEx)
                             }
                         }
                     }

@@ -490,6 +490,8 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 	var hydratedMediaIDs []string
 	cascadeID := ""
 	draftScopeKeyStripped := false
+	isCompactSend := false
+	compactPreSteps := 0
 	queueAware := strings.TrimSpace(r.Header.Get("X-Mgy-Queue-Aware")) == "1"
 	if queueAware {
 		r.Header.Del("X-Mgy-Queue-Aware")
@@ -575,6 +577,11 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 			}
 		}
 
+		// Pure-media prompt normalization (Antigravity CLI 1.6.1 parity):
+		// Older mobile clients (e.g. Android <= 1.3.8) send items=[{"text":""}] alongside media[]/images[]
+		// when sending images without text. Strip blank-only text items so upstream receives clean items=[].
+		blankMediaItemsStripped := stripBlankTextItemsForMediaOnly(rawMap)
+
 		// Normalize and validate `@` contextItems into native TextOrScopeItem items[] BEFORE
 		// slash-command expansion so client-supplied contextItems can never smuggle forged
 		// slashCommand entries or sensitive local file paths past validation.
@@ -605,6 +612,10 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 		// Inject native clientMessageId (Antigravity 2.30+) for all valid client message IDs.
 		// Never inject proprietary tags (e.g. mgy-client:) into upstream user_input.tags.
 		clientIDApplied := applyClientMessageID(rawMap, clientMsgID)
+		isCompactSend = isPureCompactRawPayload(rawMap)
+		if isCompactSend {
+			compactPreSteps = p.cachedCascadeStepCount(cascadeID)
+		}
 
 		// Short-window idempotency check: prevent duplicate triggers within 15 seconds
 		// PERF: use streaming hasher to avoid full string copy for sha256
@@ -718,7 +729,7 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 		_, hasCfgRaw := rawMap["cascadeConfigRaw"]
 		_, hasCascadeCfg := rawMap["cascadeConfig"]
 		_, hasText := rawMap["text"]
-		needsModification := targetModel != "" || hasModel || hasCfgRaw || hasCascadeCfg || hasText || attachmentsApplied || slashApplied || clientIDApplied || imagesDropped || contextItemsApplied || cloudDraftHydrated || cloudDraftStripped || draftScopeKeyStripped
+		needsModification := targetModel != "" || hasModel || hasCfgRaw || hasCascadeCfg || hasText || attachmentsApplied || slashApplied || clientIDApplied || imagesDropped || contextItemsApplied || cloudDraftHydrated || cloudDraftStripped || draftScopeKeyStripped || blankMediaItemsStripped
 
 		if !needsModification {
 			// No changes required — forward original bytes as-is.
@@ -1016,6 +1027,11 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 		p.notifyStreamTouch(cascadeID)
 	}
 
+	var manualCompactToken uint64
+	if isCompactSend && cascadeID != "" {
+		manualCompactToken = p.MarkManualCompactInFlight(cascadeID, compactPreSteps, time.Now())
+	}
+
 	var upstreamAborted atomic.Bool
 	if isEdgeSlowMedia {
 		doneCh := make(chan struct{})
@@ -1044,6 +1060,9 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 						slog.Info("[Proxy] SendUserCascadeMessage completed upstream after relay async-accept",
 							"cascadeId", shortCascadeID(cascadeID), "status", rw.statusCode)
 					} else {
+						if manualCompactToken != 0 {
+							p.AbortManualCompactInFlight(cascadeID, manualCompactToken)
+						}
 						if supersedesClientID != "" {
 							p.unmarkClientMessageSuperseded(supersedesClientID)
 						}
@@ -1094,6 +1113,8 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 	}
 	if upstreamSucceeded {
 		onUpstreamSuccess()
+	} else if manualCompactToken != 0 {
+		p.AbortManualCompactInFlight(cascadeID, manualCompactToken)
 	}
 	if r.Context().Err() != nil {
 		if upstreamSucceeded {
@@ -1141,4 +1162,45 @@ func (p *Proxy) handleSendUserCascadeMessage(w http.ResponseWriter, r *http.Requ
 		safePreview = logx.SanitizeDiagnosticLine(strings.ReplaceAll(strings.ReplaceAll(safePreview, "\n", " "), "\r", " "))
 		slog.Warn("⚠️  [Proxy] SendUserCascadeMessage upstream error", "status", rw.statusCode, "bodyLen", len(respBody), "bodyPreview", safePreview)
 	}
+}
+
+// stripBlankTextItemsForMediaOnly normalizes pure-media prompts from older mobile clients
+// (e.g. Android <= 1.3.8) that emit items=[{"text":""}] (and/or empty "text":"") alongside
+// non-empty media[]/images[]. Upstream Antigravity / AGY CLI 1.6.1 expects clean items=[]
+// for media-only turns.
+func stripBlankTextItemsForMediaOnly(rawMap map[string]interface{}) bool {
+	hasMedia := false
+	if media, ok := rawMap["media"].([]interface{}); ok && len(media) > 0 {
+		hasMedia = true
+	} else if images, ok := rawMap["images"].([]interface{}); ok && len(images) > 0 {
+		hasMedia = true
+	}
+	if !hasMedia {
+		return false
+	}
+	modified := false
+	if items, ok := rawMap["items"].([]interface{}); ok && len(items) > 0 {
+		allBlankText := true
+		for _, it := range items {
+			m, ok := it.(map[string]interface{})
+			if !ok || len(m) != 1 {
+				allBlankText = false
+				break
+			}
+			txt, ok := m["text"].(string)
+			if !ok || strings.TrimSpace(txt) != "" {
+				allBlankText = false
+				break
+			}
+		}
+		if allBlankText {
+			rawMap["items"] = []interface{}{}
+			modified = true
+		}
+	}
+	if txt, ok := rawMap["text"].(string); ok && strings.TrimSpace(txt) == "" {
+		delete(rawMap, "text")
+		modified = true
+	}
+	return modified
 }

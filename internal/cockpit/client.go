@@ -31,6 +31,10 @@ var ErrSwitchCockpitWSUnavailable = errors.New("cockpit tools websocket unavaila
 // mutates machine-wide credentials and quits Antigravity processes across instances.
 var ErrSwitchProfileIsolated = errors.New("account switching is disabled in isolated profile mode")
 
+// ErrAccountBackendDisabled indicates multi-account integration was explicitly disabled
+// (MGY_ACCOUNT_BACKEND=none) so mgy must not read or mutate Cockpit Tools / Power Tools data.
+var ErrAccountBackendDisabled = errors.New("multi-account backend is disabled (MGY_ACCOUNT_BACKEND=none)")
+
 // CockpitServerInfo contains runtime server details from ~/.antigravity_cockpit/server.json.
 type CockpitServerInfo struct {
 	WsPort            int    `json:"ws_port"`
@@ -78,12 +82,17 @@ type accountsWithTokensPayload struct {
 }
 
 type cockpitAccountToken struct {
-	ID           string `json:"id"`
-	Email        string `json:"email"`
-	AccessToken  string `json:"access_token"`
-	RefreshToken string `json:"refresh_token"`
-	ExpiresAt    int64  `json:"expires_at"`
-	IsGCPToS     *bool  `json:"is_gcp_tos,omitempty"`
+	ID             string           `json:"id"`
+	Email          string           `json:"email"`
+	AccessToken    string           `json:"access_token"`
+	RefreshToken   string           `json:"refresh_token"`
+	IDToken        string           `json:"id_token,omitempty"`
+	ExpiresAt      int64            `json:"expires_at"`
+	IsGCPToS       *bool            `json:"is_gcp_tos,omitempty"`
+	OAuthClientKey string           `json:"oauth_client_key,omitempty"`
+	GrantedScopes  CockpitScopeList `json:"granted_scopes,omitempty"`
+	Scope          string           `json:"scope,omitempty"`
+	Unified        bool             `json:"unified,omitempty"`
 }
 
 // ReadRawCockpitServerInfo reads server.json directly without performing port probing or recursion.
@@ -153,7 +162,14 @@ func generateRequestID() string {
 
 func switchAccountDirect(accountID string) (bool, error) {
 	detail, err := DecryptAccountDetail(accountID)
-	if err != nil || detail == nil || detail.Token.RefreshToken == "" {
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			slog.Warn("[Cockpit] Local encrypted account decrypt unavailable for direct switch; falling back to Cockpit Tools WS", "account_id", logx.MaskEmail(accountID), "err", err)
+		}
+		return false, nil
+	}
+	if detail == nil || detail.Token.RefreshToken == "" {
+		slog.Warn("[Cockpit] Local account missing refresh_token for direct switch; falling back to Cockpit Tools WS", "account_id", logx.MaskEmail(accountID))
 		return false, nil
 	}
 
@@ -210,6 +226,9 @@ func SwitchAccount(accountID string) (err error) {
 	if config.StrictAntigravityDataDirEnabled() {
 		return ErrSwitchProfileIsolated
 	}
+	if IsAccountBackendDisabled() {
+		return ErrAccountBackendDisabled
+	}
 	if ConfiguredAccountBackendMode() == AccountBackendModePowerTools || ActiveAccountBackendKind() == BackendPowerTools {
 		return switchAccountViaPowerTools(accountID)
 	}
@@ -228,6 +247,8 @@ func switchAccountViaCockpit(accountID string) (err error) {
 	switchMu.Lock()
 	defer switchMu.Unlock()
 	defer clearStoppedLinuxServices()
+	clearSwitchRelaunchAppPath()
+	defer clearSwitchRelaunchAppPath()
 
 	// If accountID is an email or alias, resolve it to canonical UUID in accounts.json
 	if resolved, rErr := ResolveAccountID(accountID); rErr == nil && resolved != "" {
@@ -382,7 +403,8 @@ func switchAccountViaCockpit(accountID string) (err error) {
 
 func fetchAccountOAuth(accountID string) (*parsedOAuth, error) {
 	// Fast path: direct from local storage without connecting to WebSocket
-	if detail, err := DecryptAccountDetail(accountID); err == nil && detail != nil && detail.Token.RefreshToken != "" {
+	detail, dErr := DecryptAccountDetail(accountID)
+	if dErr == nil && detail != nil && detail.Token.RefreshToken != "" {
 		freshTok, refreshed, _ := EnsureFreshToken(&detail.Token)
 		if refreshed {
 			detail.Token = *freshTok
@@ -396,6 +418,7 @@ func fetchAccountOAuth(accountID string) (*parsedOAuth, error) {
 		if freshTok.IsGCPToS != nil {
 			isGCP = *freshTok.IsGCPToS
 		}
+		authMeta := classifyCockpitTokenAuth(freshTok.OAuthClientKey, freshTok.IDToken, freshTok.IsGCPToS, freshTok.GrantedScopes, false)
 		return &parsedOAuth{
 			AccessToken:  freshTok.AccessToken,
 			RefreshToken: freshTok.RefreshToken,
@@ -404,7 +427,13 @@ func fetchAccountOAuth(accountID string) (*parsedOAuth, error) {
 			Expiry:       exp,
 			ExpiresIn:    freshTok.ExpiresIn,
 			IsGCPToS:     &isGCP,
+			AuthMethod:   authMeta.AuthMethod,
+			Scope:        authMeta.Scope,
+			Unified:      authMeta.Unified,
 		}, nil
+	}
+	if dErr != nil && !errors.Is(dErr, os.ErrNotExist) {
+		slog.Warn("[Cockpit] Local encrypted account decrypt failed in fetchAccountOAuth; falling back to Cockpit Tools WS", "account_id", logx.MaskEmail(accountID), "err", dErr)
 	}
 
 	serverInfo, err := GetCockpitServerInfo()
@@ -465,12 +494,30 @@ func fetchAccountOAuth(accountID string) (*parsedOAuth, error) {
 				v := *acc.IsGCPToS
 				isGCP = &v
 			}
+			scopes := []string(acc.GrantedScopes)
+			if len(scopes) == 0 && strings.TrimSpace(acc.Scope) != "" {
+				scopes = strings.Fields(acc.Scope)
+			}
+			// Cockpit Tools' WS response.accounts_with_tokens omits oauth_client_key, id_token,
+			// is_gcp_tos, granted_scopes, and unified. Track when auth metadata is absent so
+			// post-WS relaunch never blindly clobbers a Cockpit-written unified session slot.
+			metadataIncomplete := strings.TrimSpace(acc.OAuthClientKey) == "" &&
+				strings.TrimSpace(acc.IDToken) == "" &&
+				acc.IsGCPToS == nil &&
+				len(scopes) == 0 &&
+				!acc.Unified
+			authMeta := classifyCockpitTokenAuth(acc.OAuthClientKey, acc.IDToken, isGCP, scopes, acc.Unified)
 			return &parsedOAuth{
-				AccessToken:  acc.AccessToken,
-				RefreshToken: acc.RefreshToken,
-				Email:        strings.ToLower(strings.TrimSpace(acc.Email)),
-				Expiry:       exp,
-				IsGCPToS:     isGCP,
+				AccessToken:            acc.AccessToken,
+				RefreshToken:           acc.RefreshToken,
+				IDToken:                acc.IDToken,
+				Email:                  strings.ToLower(strings.TrimSpace(acc.Email)),
+				Expiry:                 exp,
+				IsGCPToS:               isGCP,
+				AuthMethod:             authMeta.AuthMethod,
+				Scope:                  authMeta.Scope,
+				Unified:                authMeta.Unified,
+				AuthMetadataIncomplete: metadataIncomplete,
 			}, nil
 		}
 		return nil, fmt.Errorf("account %s not in cockpit token list", accountID)

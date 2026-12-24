@@ -7,7 +7,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="color-scheme" content="light dark" />
   <link rel="manifest" href="/manifest-en.json" />
-  <script src="/js/boot.js?v=28"></script>
+  <script src="/js/boot.js?v=33"></script>
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f2f2f7" />
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f172a" />
   <meta name="theme-color" id="meta-theme-color" content="#0f172a" />
@@ -16,7 +16,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=4" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png?v=4" />
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=4" />
-  <link rel="stylesheet" href="/style.css?v=131" />
+  <link rel="stylesheet" href="/style.css?v=139" />
   <link rel="stylesheet" href="/js/vendor/katex/katex.min.css?v=1" data-mgy-katex-css="1" />
 </head>
 <body>
@@ -123,9 +123,77 @@
           </div>
         </div>
 
-        <!-- iOS Pull to Refresh Bar -->
-        <div id="pull-refresh-bar" class="pull-refresh-bar">
-          <div class="pull-refresh-spinner ios-spinner"></div>
+        <!-- Antigravity M Pull to Refresh Bar (Rainbow Multi-Device Phantom Convergence + Plan B Lift-Off) -->
+        <div id="pull-refresh-bar" class="pull-refresh-bar" aria-hidden="true">
+          <svg id="ptr-antigravity-svg" class="ptr-antigravity-svg" viewBox="0 0 360 74" aria-hidden="true">
+            <defs>
+              <linearGradient id="ptr-m-gtop" gradientUnits="userSpaceOnUse" x1="-416" y1="-152" x2="416" y2="-127">
+                <stop offset="0%" stop-color="#00d390" />
+                <stop offset="26%" stop-color="#90d874" />
+                <stop offset="50%" stop-color="#f8cc46" />
+                <stop offset="72%" stop-color="#fb925b" />
+                <stop offset="100%" stop-color="#e34365" />
+              </linearGradient>
+              <linearGradient id="ptr-m-gbot" gradientUnits="userSpaceOnUse" x1="0" y1="-61" x2="50" y2="264">
+                <stop offset="0%" stop-color="#2ea6fb" stop-opacity="0" />
+                <stop offset="48%" stop-color="#2ea6fb" stop-opacity="0.74" />
+                <stop offset="80%" stop-color="#5b87e8" stop-opacity="0.90" />
+                <stop offset="100%" stop-color="#788cf0" stop-opacity="0.94" />
+              </linearGradient>
+              <radialGradient id="ptr-m-gleft" gradientUnits="userSpaceOnUse" cx="-150" cy="224" r="383">
+                <stop offset="0%" stop-color="#2fa6fc" stop-opacity="0.96" />
+                <stop offset="55%" stop-color="#28a3f6" stop-opacity="0.48" />
+                <stop offset="100%" stop-color="#28a3f6" stop-opacity="0" />
+              </radialGradient>
+              <linearGradient id="ptr-brand-ring-grad" gradientUnits="userSpaceOnUse" x1="-416" y1="-254" x2="416" y2="254">
+                <stop offset="0%" stop-color="#00d390" />
+                <stop offset="28%" stop-color="#2ea6fb" />
+                <stop offset="52%" stop-color="#f8cc46" />
+                <stop offset="76%" stop-color="#fb925b" />
+                <stop offset="100%" stop-color="#788cf0" />
+              </linearGradient>
+              <linearGradient id="ptr-shimmer-grad" gradientUnits="userSpaceOnUse" x1="-300" y1="-300" x2="300" y2="300">
+                <stop offset="0%" stop-color="#ffffff" stop-opacity="0" />
+                <stop offset="50%" stop-color="#ffffff" stop-opacity="0.82" />
+                <stop offset="100%" stop-color="#ffffff" stop-opacity="0" />
+              </linearGradient>
+              <clipPath id="ptr-m-clip">
+                <path transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+              </clipPath>
+            </defs>
+            <g id="ptr-phantom-7" opacity="0">
+              <path class="ptr-phantom-path ptr-phantom-violet" stroke-width="0.60" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-phantom-6" opacity="0">
+              <path class="ptr-phantom-path ptr-phantom-blue" stroke-width="0.65" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-phantom-5" opacity="0">
+              <path class="ptr-phantom-path ptr-phantom-cyan" stroke-width="0.70" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-phantom-4" opacity="0">
+              <path class="ptr-phantom-path ptr-phantom-green" stroke-width="0.76" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-phantom-3" opacity="0">
+              <path class="ptr-phantom-path ptr-phantom-yellow" stroke-width="0.81" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-phantom-2" opacity="0">
+              <path class="ptr-phantom-path ptr-phantom-orange" stroke-width="0.86" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-phantom-1" opacity="0">
+              <path class="ptr-phantom-path ptr-phantom-red" stroke-width="0.92" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-ring" opacity="0">
+              <path id="ptr-ring-path" class="ptr-echo-path" stroke-width="1.4" vector-effect="non-scaling-stroke" transform="translate(-511.73 -529.30)" d="M512.47 477.14C511.09 476.69 509.66 476.94 508.24 476.26C501.57 473.04 497.44 464.73 493.98 458.56C485.52 443.49 479.88 426.73 474.02 410.53C460.61 373.44 444.74 324.78 414.55 297.93C407.28 291.46 398.81 286.42 389.9 282.56C385.86 280.81 381.8 278.93 377.51 277.9C368.89 275.84 360.34 275.35 351.5 275.68C340.8 276.09 330.33 278.84 320.48 282.98C286.23 297.37 266.23 335.73 252.53 368.07C246.29 382.81 241.32 397.75 236.48 412.99C216.98 474.35 205.17 537.82 185.61 599.15C175.02 632.33 162.72 665.92 143.94 695.46C137.67 705.32 130.77 714.8 123.22 723.72C117.56 730.39 111.29 736.57 106.28 743.78C98.14 755.47 95.49 771.57 110.89 778.65C121.56 783.56 133.28 781.28 143.86 777.46C164.08 770.16 181.39 755.97 196.3 740.78C234.69 701.7 256.27 652.43 283.06 605.54C295.97 582.95 315.86 550.28 341.43 540.95C374.62 528.86 394.32 564.21 405.46 589.01C423.53 629.25 433.91 672.6 456.89 710.6C468.79 730.28 487.19 748.52 511.5 749.15C534.65 749.75 552.12 732.5 564.24 714.73C582.67 687.7 592.78 655.89 603.89 625.39C608.02 614.05 612.56 602.8 617.16 591.64C625.82 570.58 642.83 537.77 669.5 538.25C696.91 538.75 717.92 567.17 731.11 588.39C763.18 639.95 785.66 697.69 828.97 741.52C844.56 757.29 862.78 771.44 884.04 778.45C894.62 781.94 907.96 782.96 917.27 775.76C927.97 767.48 923.73 753.7 917.28 744.23C909.93 733.43 900.2 724.57 892.4 714.1C878.42 695.33 867.2 675.07 857.9 653.61C819.32 564.64 810.21 465.83 774.67 376.83C758.44 336.19 736.5 290.29 690.31 278.15C681.29 275.78 672.17 275.03 662.86 275.46C652.74 275.93 643.21 278.37 633.93 282.42C628.1 284.96 622.25 287.82 617.09 291.57C581.9 317.13 563.71 371.62 549.68 411.23C544.11 426.94 538.05 445.68 529.31 459.84C525.92 465.33 522.32 472.7 516.47 475.96C515.17 476.69 513.75 476.61 512.47 477.14Z" />
+            </g>
+            <g id="ptr-m-main" opacity="0">
+              <g clip-path="url(#ptr-m-clip)">
+                <rect x="-417" y="-255" width="834" height="510" fill="url(#ptr-m-gtop)" />
+                <rect x="-417" y="-255" width="834" height="510" fill="url(#ptr-m-gbot)" />
+                <rect x="-417" y="-255" width="834" height="510" fill="url(#ptr-m-gleft)" />
+                <rect id="ptr-shimmer-rect" x="-417" y="-255" width="834" height="510" fill="url(#ptr-shimmer-grad)" opacity="0" style="mix-blend-mode: screen;" />
+              </g>
+            </g>
+          </svg>
         </div>
 
         <!-- Scrollable Conversations Area: Quota scrolls away; Workspace + Filter bar sticks to top -->
@@ -676,6 +744,9 @@
             <button id="btn-launch-upstream-settings" class="ios-cell-button hidden" type="button">
               <span>启动电脑端 Antigravity</span>
             </button>
+            <button id="btn-stop-upstream-settings" class="ios-cell-button destructive hidden" type="button">
+              <span>退出电脑端 Antigravity</span>
+            </button>
             <div id="settings-launch-feedback" class="settings-launch-feedback hidden" role="alert"></div>
             <button id="btn-rescan-gateway" class="ios-cell-button">
               <span>重新嗅探 Antigravity 实例</span>
@@ -802,7 +873,7 @@
                 <svg class="settings-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
               </span>
             </button>
-            <button id="btn-open-chat-interface-settings" class="ios-cell-button between settings-nav-row" type="button" data-search-keywords="chat interface tool details context meter launchpad model picker quota window 对话 界面 工具 详情 上下文 胶囊 启动台 模型 余量 窗口">
+            <button id="btn-open-chat-interface-settings" class="ios-cell-button between settings-nav-row" type="button" data-search-keywords="chat interface bubble color theme indigo gray blue iceblue sage teal warm tool details context meter launchpad model picker quota window 对话 界面 消息 气泡 配色 颜色 经典靛蓝 柔和灰 沉稳蓝 雾蓝灰 松雾绿 深松石 暖沙纸 工具 详情 上下文 胶囊 启动台 模型 余量 窗口">
               <span class="cell-label" data-i18n="对话界面">对话界面</span>
               <span class="settings-nav-trailing">
                 <span id="settings-chat-interface-summary" class="cell-value">默认</span>
@@ -928,7 +999,60 @@
 
           <div id="settings-sub-chat-interface" class="hidden">
             <div class="quota-section-header" style="margin: 6px 4px 6px;" data-i18n="消息与顶栏">消息与顶栏</div>
-            <div class="ios-grouped-section compact-subpanel">
+            <div class="ios-grouped-section compact-subpanel has-bubble-style-menu">
+              <div id="settings-bubble-style-row" class="ios-cell between compact-subcell-page bubble-style-row">
+                <div class="compact-subtext">
+                  <span class="cell-label" data-i18n="消息气泡配色">消息气泡配色</span>
+                  <span class="compact-subdesc" data-i18n="切换自己发出消息的气泡背景色（深浅模式自动适配）">切换自己发出消息的气泡背景色（深浅模式自动适配）</span>
+                </div>
+                <div class="bubble-style-picker-wrap">
+                  <button type="button" id="settings-bubble-style-trigger" class="bubble-style-trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="settings-bubble-style-menu" aria-label="消息气泡配色">
+                    <span id="settings-bubble-style-trigger-swatch" class="bubble-style-swatch" data-swatch-style="indigo" aria-hidden="true"></span>
+                    <span id="settings-bubble-style-trigger-label" class="bubble-style-trigger-label">经典靛蓝</span>
+                    <svg class="bubble-style-trigger-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="m7 15 5 5 5-5"></path>
+                      <path d="m7 9 5-5 5 5"></path>
+                    </svg>
+                  </button>
+                  <div id="settings-bubble-style-menu" class="bubble-style-menu hidden" role="listbox" aria-label="消息气泡配色">
+                    <button type="button" class="bubble-style-option active" role="option" aria-selected="true" data-bubble-style="indigo">
+                      <span class="bubble-style-swatch" data-swatch-style="indigo" aria-hidden="true"></span>
+                      <span class="bubble-style-option-label" data-i18n="经典靛蓝">经典靛蓝</span>
+                      <span class="bubble-style-option-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button type="button" class="bubble-style-option" role="option" aria-selected="false" data-bubble-style="gray">
+                      <span class="bubble-style-swatch" data-swatch-style="gray" aria-hidden="true"></span>
+                      <span class="bubble-style-option-label" data-i18n="柔和灰">柔和灰</span>
+                      <span class="bubble-style-option-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button type="button" class="bubble-style-option" role="option" aria-selected="false" data-bubble-style="blue">
+                      <span class="bubble-style-swatch" data-swatch-style="blue" aria-hidden="true"></span>
+                      <span class="bubble-style-option-label" data-i18n="沉稳蓝">沉稳蓝</span>
+                      <span class="bubble-style-option-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button type="button" class="bubble-style-option" role="option" aria-selected="false" data-bubble-style="iceblue">
+                      <span class="bubble-style-swatch" data-swatch-style="iceblue" aria-hidden="true"></span>
+                      <span class="bubble-style-option-label" data-i18n="雾蓝灰">雾蓝灰</span>
+                      <span class="bubble-style-option-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button type="button" class="bubble-style-option" role="option" aria-selected="false" data-bubble-style="sage">
+                      <span class="bubble-style-swatch" data-swatch-style="sage" aria-hidden="true"></span>
+                      <span class="bubble-style-option-label" data-i18n="松雾绿">松雾绿</span>
+                      <span class="bubble-style-option-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button type="button" class="bubble-style-option" role="option" aria-selected="false" data-bubble-style="teal">
+                      <span class="bubble-style-swatch" data-swatch-style="teal" aria-hidden="true"></span>
+                      <span class="bubble-style-option-label" data-i18n="深松石">深松石</span>
+                      <span class="bubble-style-option-check" aria-hidden="true">✓</span>
+                    </button>
+                    <button type="button" class="bubble-style-option" role="option" aria-selected="false" data-bubble-style="warm">
+                      <span class="bubble-style-swatch" data-swatch-style="warm" aria-hidden="true"></span>
+                      <span class="bubble-style-option-label" data-i18n="暖沙纸">暖沙纸</span>
+                      <span class="bubble-style-option-check" aria-hidden="true">✓</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
               <label class="ios-cell between compact-subcell-page" for="settings-display-tool-details" style="cursor: pointer;">
                 <div class="compact-subtext">
                   <span class="cell-label">工具执行详情</span>
@@ -1181,6 +1305,37 @@
               </label>
             </div>
             <div id="settings-alerts-footer" class="settings-note" style="margin: 6px 4px 14px;">浏览器通知为本机独立设置；任务与额度提醒开关及其他漫游界面偏好经由本机网关实时同步至多端。</div>
+            <div id="settings-alert-quiet-hours-wrap" class="hidden">
+              <div class="quota-section-header" style="margin: 14px 4px 6px;">夜间免打扰</div>
+              <div class="ios-grouped-section compact-subpanel">
+                <label class="ios-cell between compact-subcell-page" for="settings-alert-quiet-hours-enabled" style="cursor: pointer;">
+                  <div class="compact-subtext">
+                    <span class="cell-label">夜间免打扰时段</span>
+                    <span class="compact-subdesc">指定时段内静音推送（同时覆盖 App 与外部推送渠道）</span>
+                  </div>
+                  <input type="checkbox" id="settings-alert-quiet-hours-enabled" class="ios-switch-input" />
+                </label>
+                <div id="settings-alert-quiet-hours-panel" class="hidden">
+                  <div class="ios-cell between">
+                    <span id="settings-alert-quiet-hours-start-label" class="cell-label">开始时间</span>
+                    <input type="time" id="settings-alert-quiet-hours-start" class="ai-engine-select" value="23:00" aria-labelledby="settings-alert-quiet-hours-start-label" style="width: auto; min-width: 108px;" />
+                  </div>
+                  <div class="ios-cell between">
+                    <span id="settings-alert-quiet-hours-end-label" class="cell-label">结束时间</span>
+                    <input type="time" id="settings-alert-quiet-hours-end" class="ai-engine-select" value="08:00" aria-labelledby="settings-alert-quiet-hours-end-label" style="width: auto; min-width: 108px;" />
+                  </div>
+                  <div class="ios-cell between">
+                    <span id="settings-alert-quiet-hours-allow-label" class="cell-label">免打扰期间放行</span>
+                    <select id="settings-alert-quiet-hours-allow" class="ai-engine-select" aria-labelledby="settings-alert-quiet-hours-allow-label">
+                      <option value="high_risk_only">仅放行高危审批</option>
+                      <option value="approvals">放行所有待审批</option>
+                      <option value="none">全部静默</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+              <div class="settings-note" style="margin: 6px 4px 14px;">支持跨午夜时段（如 23:00 至 08:00）；自动按当前设备时区生效，审批消除等静默控制消息不受影响。</div>
+            </div>
             <div class="quota-section-header push-ch-section-header" style="margin: 14px 4px 6px;">
               <span data-i18n="外部推送渠道">外部推送渠道</span>
               <span id="push-channels-enabled-badge" class="push-ch-enabled-badge hidden" data-i18n-skip="1"></span>
@@ -1221,6 +1376,93 @@
 
             <div class="quota-section-header" style="margin: 6px 4px 6px;">长对话防失忆</div>
             <div class="ios-grouped-section compact-subpanel">
+              <div class="ios-cell between compact-subcell-page">
+                <div class="compact-subtext">
+                  <span id="settings-ai-auto-compact-mode-label" class="cell-label">自动压缩上下文</span>
+                  <span class="compact-subdesc">上下文达阈值或闲置缓存冷却后自动提醒或压缩，共享下方项目范围</span>
+                </div>
+                <select id="settings-ai-auto-compact-mode" class="ai-engine-select" aria-labelledby="settings-ai-auto-compact-mode-label">
+                  <option value="off">已关闭</option>
+                  <option value="notify">仅推送提醒</option>
+                  <option value="auto">自动压缩</option>
+                </select>
+              </div>
+              <div id="settings-ai-auto-compact-panel" class="hidden">
+                <div class="ios-cell between">
+                  <span id="settings-ai-auto-compact-preset-label" class="cell-label">触发预设</span>
+                  <select id="settings-ai-auto-compact-preset" class="ai-engine-select" aria-labelledby="settings-ai-auto-compact-preset-label">
+                    <option value="saver">省额度 (60% / 150K)</option>
+                    <option value="balanced">均衡推荐 (75% / 200K)</option>
+                    <option value="long">长上下文 (85% / 350K)</option>
+                    <option value="custom">自定义</option>
+                  </select>
+                </div>
+                <div id="settings-ai-auto-compact-custom-wrap" class="hidden">
+                  <div class="ios-cell between">
+                    <span id="settings-ai-auto-compact-pct-label" class="cell-label">占比上限</span>
+                    <select id="settings-ai-auto-compact-pct" class="ai-engine-select" aria-labelledby="settings-ai-auto-compact-pct-label">
+                      <option value="50">50%</option>
+                      <option value="55">55%</option>
+                      <option value="60">60%</option>
+                      <option value="65">65%</option>
+                      <option value="70">70%</option>
+                      <option value="75">75%</option>
+                      <option value="80">80%</option>
+                      <option value="85">85%</option>
+                      <option value="90">90%</option>
+                    </select>
+                  </div>
+                  <div class="ios-cell between">
+                    <span id="settings-ai-auto-compact-tokens-label" class="cell-label">Token 封顶</span>
+                    <select id="settings-ai-auto-compact-tokens" class="ai-engine-select" aria-labelledby="settings-ai-auto-compact-tokens-label">
+                      <option value="0">不限</option>
+                      <option value="120000">120K</option>
+                      <option value="150000">150K</option>
+                      <option value="200000">200K</option>
+                      <option value="300000">300K</option>
+                      <option value="350000">350K</option>
+                      <option value="400000">400K</option>
+                      <option value="500000">500K</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="ios-cell between">
+                  <span id="settings-ai-auto-compact-settle-label" class="cell-label">回合后静置等待</span>
+                  <select id="settings-ai-auto-compact-settle" class="ai-engine-select" aria-labelledby="settings-ai-auto-compact-settle-label">
+                    <option value="60">60 秒</option>
+                    <option value="90">90 秒（推荐）</option>
+                    <option value="180">180 秒</option>
+                  </select>
+                </div>
+                <label class="ios-cell between compact-subcell-page" for="settings-ai-auto-compact-idle-enabled" style="cursor: pointer;">
+                  <div class="compact-subtext">
+                    <span class="cell-label">闲置冷缓存预压缩</span>
+                    <span class="compact-subdesc">高上下文离开超过热缓存窗时预先压缩，省冷缓存重算</span>
+                  </div>
+                  <input type="checkbox" id="settings-ai-auto-compact-idle-enabled" class="ios-switch-input" />
+                </label>
+                <div id="settings-ai-auto-compact-idle-wrap" class="hidden">
+                  <div class="ios-cell between">
+                    <span id="settings-ai-auto-compact-idle-mins-label" class="cell-label">闲置时长</span>
+                    <select id="settings-ai-auto-compact-idle-mins" class="ai-engine-select" aria-labelledby="settings-ai-auto-compact-idle-mins-label">
+                      <option value="10">10 分钟</option>
+                      <option value="15">15 分钟</option>
+                      <option value="30">30 分钟</option>
+                    </select>
+                  </div>
+                  <div class="ios-cell between">
+                    <span id="settings-ai-auto-compact-idle-tokens-label" class="cell-label">最低上下文</span>
+                    <select id="settings-ai-auto-compact-idle-tokens" class="ai-engine-select" aria-labelledby="settings-ai-auto-compact-idle-tokens-label">
+                      <option value="100000">100K</option>
+                      <option value="120000">120K</option>
+                      <option value="150000">150K</option>
+                    </select>
+                  </div>
+                </div>
+                <div id="settings-ai-auto-compact-rehydrate-hint" class="compact-subcell-page hidden" style="padding: 8px 16px 10px;">
+                  <span class="compact-subdesc">建议同时开启下方「压缩后自动回灌上下文」，压缩后自动保留目标与关键文件脉络。</span>
+                </div>
+              </div>
               <label class="ios-cell between compact-subcell-page" for="settings-ai-rehydrate" style="cursor: pointer;">
                 <div class="compact-subtext">
                   <span class="cell-label">压缩后自动回灌上下文</span>
@@ -1403,6 +1645,14 @@
 
               <div id="ai-engine-form-title" class="quota-section-header" style="margin: 10px 4px 6px;">凭据与接口</div>
               <div id="ai-engine-form" class="ios-grouped-section ai-engine-form-card">
+                <div id="ai-engine-appid-field" class="ai-engine-field hidden">
+                  <div class="ai-engine-field-head">
+                    <label id="ai-engine-appid-label" for="settings-ai-app-id" class="ai-engine-label" data-i18n-skip="1">应用 ID (AppKey)</label>
+                    <div id="ai-engine-appid-meta" class="ai-engine-key-meta"></div>
+                  </div>
+                  <input type="text" id="settings-ai-app-id" class="ai-engine-input" autocomplete="off" spellcheck="false" dir="ltr" data-i18n-skip="1" />
+                </div>
+
                 <div id="ai-engine-key-field" class="ai-engine-field">
                   <div class="ai-engine-field-head">
                     <label id="ai-engine-key-label" for="settings-ai-api-key" class="ai-engine-label" data-i18n-skip="1">API Key</label>
@@ -1919,7 +2169,10 @@
               <div class="audit-kpi-val"><span id="audit-stream-duration">--</span> <span class="audit-kpi-unit">s</span></div>
             </div>
           </div>
-          <div class="audit-section-title">Token 结构分布 (本轮)</div>
+          <div class="audit-section-header">
+            <div class="audit-section-title">Token 结构分布 (本轮)</div>
+            <span id="audit-cache-ttl-pill" class="audit-cache-ttl-pill hidden" data-i18n-skip="1"></span>
+          </div>
           <div class="audit-breakdown-card">
             <div class="audit-breakdown-row"><span>输入 Tokens (Prompt)</span><strong id="audit-input-tokens">0</strong></div>
             <div class="audit-breakdown-row"><span>缓存命中 (Cache Read)</span><strong id="audit-cache-tokens">0</strong></div>
@@ -2421,38 +2674,38 @@
     </form>
   </dialog>
 
-  <script defer src="/js/i18n.js?v=70"></script>
+  <script defer src="/js/i18n.js?v=76"></script>
   <script defer src="/js/shared/mgy_dialog.js?v=5"></script>
-  <script defer src="/js/shared/text_interactions.js?v=3"></script>
-  <script defer src="/js/shared/browser_alerts.js?v=7"></script>
+  <script defer src="/js/shared/text_interactions.js?v=4"></script>
+  <script defer src="/js/shared/browser_alerts.js?v=8"></script>
   <script defer src="/js/shared/events_bus.js?v=1"></script>
-  <script defer src="/js/shared/turn_outline.js?v=7"></script>
-  <script defer src="/js/shared/ai_assist_extras.js?v=8"></script>
-  <script defer src="/js/shared/composer_extras.js?v=4"></script>
+  <script defer src="/js/shared/turn_outline.js?v=8"></script>
+  <script defer src="/js/shared/ai_assist_extras.js?v=9"></script>
+  <script defer src="/js/shared/composer_extras.js?v=5"></script>
   <script defer src="/js/shared/power_ux.js?v=4"></script>
   <script defer src="/js/shared/ui_prefs_sync.js?v=14"></script>
-  <script defer src="/js/shared/drafts_sync.js?v=7"></script>
-  <script defer src="/js/e2ee.js?v=17"></script>
-  <script defer src="/js/error_diagnostics.js?v=14"></script>
-  <script defer src="/js/core.js?v=79"></script>
-  <script defer src="/js/nav.js?v=93"></script>
+  <script defer src="/js/shared/drafts_sync.js?v=8"></script>
+  <script defer src="/js/e2ee.js?v=19"></script>
+  <script defer src="/js/error_diagnostics.js?v=15"></script>
+  <script defer src="/js/core.js?v=83"></script>
+  <script defer src="/js/nav.js?v=101"></script>
   <script defer src="/js/wechat_archive.js?v=4"></script>
-  <script defer src="/js/chat.js?v=88"></script>
+  <script defer src="/js/chat.js?v=93"></script>
   <script defer src="/js/actions.js?v=73"></script>
   <script defer src="/js/vendor/katex/katex.min.js?v=1"></script>
   <script defer src="/js/vendor/katex/mhchem.min.js?v=1"></script>
-  <script defer src="/js/media.js?v=62"></script>
-  <script defer src="/js/msgmenu.js?v=15"></script>
-  <script defer src="/js/slash.js?v=11"></script>
-  <script defer src="/js/models.js?v=12"></script>
+  <script defer src="/js/media.js?v=64"></script>
+  <script defer src="/js/msgmenu.js?v=17"></script>
+  <script defer src="/js/slash.js?v=12"></script>
+  <script defer src="/js/models.js?v=11"></script>
   <script defer src="/js/subagents.js?v=8"></script>
   <script defer src="/js/swarm.js?v=17"></script>
-  <script defer src="/js/phase3.js?v=43"></script>
-  <script defer src="/js/v233.js?v=33"></script>
+  <script defer src="/js/phase3.js?v=46"></script>
+  <script defer src="/js/v233.js?v=34"></script>
   <script defer src="/js/push_channels.js?v=8"></script>
-  <script defer src="/js/guest_share_host.js?v=3"></script>
+  <script defer src="/js/guest_share_host.js?v=4"></script>
   <!-- init.js 必须最后加载：它在执行时就会调用 initApp()，依赖前面所有脚本里的函数 -->
-  <script defer src="/js/init.js?v=105"></script>
+  <script defer src="/js/init.js?v=109"></script>
   <script src="/js/engine_switcher.js?v=5" defer></script>
 </body>
 </html>

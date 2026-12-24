@@ -217,7 +217,7 @@ func ComputeCanonicalSummaryState(s map[string]interface{}, queuedCount int, now
 	}
 
 	isArchived := isSummaryArchivedMap(s)
-	isSubagent := isSummarySubagentMap(s)
+	isSubagent := isSummarySubagentMap(s) || isHiddenConversationMap(s, "")
 	isSideQuestion := summaryBool(s, "isSideQuestion")
 
 	rawStatus, _ := s["status"].(string)
@@ -241,6 +241,7 @@ func ComputeCanonicalSummaryState(s map[string]interface{}, queuedCount int, now
 
 	isWorking := st == "CASCADE_RUN_STATUS_RUNNING" ||
 		st == "RUNNING" ||
+		st == "CASCADE_RUN_STATUS_BUSY" ||
 		st == "CASCADE_RUN_STATUS_TASK_RUNNING" ||
 		hasRunningTasks ||
 		hasRunningSubagents ||

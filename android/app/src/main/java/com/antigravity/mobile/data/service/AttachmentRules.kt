@@ -12,7 +12,7 @@ import java.util.Locale
 object AttachmentRules {
     const val MAX_FILE_BYTES: Long = 50L * 1024 * 1024
     const val MAX_MEDIA_FILE_BYTES: Long = 200L * 1024 * 1024
-    const val MAX_RELAY_MEDIA_FILE_BYTES: Long = 64L * 1024 * 1024
+    const val MAX_RELAY_MEDIA_FILE_BYTES: Long = 128L * 1024 * 1024
     const val DEFAULT_MAX_UPLOAD_MB: Int = 200
     const val MIN_MAX_UPLOAD_MB: Int = 10
     const val MAX_CONFIGURABLE_UPLOAD_MB: Int = 4096

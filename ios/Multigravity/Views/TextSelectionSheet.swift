@@ -225,7 +225,7 @@ public struct TextSelectionSheet: View {
                         HStack(spacing: 5) {
                             Image(systemName: "quote.opening")
                                 .font(.system(size: 12.5, weight: .semibold))
-                            Text(String(localized: "引用"))
+                            Text(String(localized: "引用回复"))
                                 .font(.system(size: 14, weight: .semibold))
                         }
                         .frame(maxWidth: .infinity)
@@ -316,6 +316,9 @@ struct SelectableTextViewRepresentable: UIViewRepresentable {
         textView.textContainerInset = UIEdgeInsets(top: 14, left: 16, bottom: 24, right: 16)
         textView.text = text
         textView.delegate = context.coordinator
+        if #available(iOS 18.0, *) {
+            textView.writingToolsBehavior = .none
+        }
         return textView
     }
 
@@ -355,12 +358,19 @@ struct SelectableTextViewRepresentable: UIViewRepresentable {
                   let textRange = textView.selectedTextRange,
                   let selected = textView.text(in: textRange)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !selected.isEmpty else {
-                return UIMenu(children: suggestedActions)
+                return UIMenu(children: [])
             }
-            var customActions: [UIMenuElement] = []
+            var actions: [UIMenuElement] = [
+                UIAction(
+                    title: String(localized: "复制"),
+                    image: UIImage(systemName: "doc.on.doc")
+                ) { [weak textView] _ in
+                    textView?.copy(nil)
+                }
+            ]
             if let onQuote = parent.onQuote {
-                customActions.append(UIAction(
-                    title: String(localized: "引用"),
+                actions.append(UIAction(
+                    title: String(localized: "引用回复"),
                     image: UIImage(systemName: "quote.opening")
                 ) { _ in
                     UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -368,7 +378,7 @@ struct SelectableTextViewRepresentable: UIViewRepresentable {
                 })
             }
             if let onSideQuestion = parent.onSideQuestion {
-                customActions.append(UIAction(
+                actions.append(UIAction(
                     title: String(localized: "旁路提问"),
                     image: UIImage(systemName: "questionmark.bubble")
                 ) { _ in
@@ -376,10 +386,7 @@ struct SelectableTextViewRepresentable: UIViewRepresentable {
                     onSideQuestion(selected)
                 })
             }
-            guard !customActions.isEmpty else {
-                return UIMenu(children: suggestedActions)
-            }
-            return UIMenu(children: customActions + suggestedActions)
+            return UIMenu(children: actions)
         }
     }
 }
@@ -387,6 +394,13 @@ struct SelectableTextViewRepresentable: UIViewRepresentable {
 // MARK: - Custom UITextView Intercepting Selection Copy with Linebreak
 
 final class CustomSelectableTextView: UITextView {
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(copy(_:)) {
+            return selectedRange.length > 0
+        }
+        return false
+    }
+
     override func copy(_ sender: Any?) {
         guard let selectedRange = selectedTextRange,
               let selectedText = text(in: selectedRange),

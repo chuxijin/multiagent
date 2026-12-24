@@ -43,6 +43,7 @@ type NotificationConfig struct {
 	LiveActivityPushEnabled bool   // Enable remote Dynamic Island / Live Activity updates via APNs
 	PushStorePath           string // Persisted push token store path (defaults to ~/.multigravity/push_devices.json)
 	PushRedact              bool   // Strip session titles, commands, paths, and text previews from outgoing push relays
+	PushRichCompletion      bool   // Opt-in (MGY_PUSH_RICH_COMPLETION=1): show task title, subtitle, and cleaned final agent reply preview on completion pushes (suppressed when PushRedact is enabled)
 
 	// FCM (Android Push) fields
 	FCMEnabled          bool   // Eagerly instantiate FCM client on startup (auto-activates on Android registration unless FCMDisabled)
@@ -373,6 +374,21 @@ func syncLoadedDotEnvUpdates(updates map[string]string) {
 	}
 }
 
+func syncLoadedDotEnvRemovals(keys []string) {
+	if len(keys) == 0 {
+		return
+	}
+	scope := currentDotEnvScope()
+	dotEnvMu.Lock()
+	defer dotEnvMu.Unlock()
+	if !dotEnvState.loaded || dotEnvState.scope != scope || len(dotEnvState.values) == 0 {
+		return
+	}
+	for _, k := range keys {
+		delete(dotEnvState.values, k)
+	}
+}
+
 // isLegacyUnprefixedPushEnvKey reports whether key is a legacy unprefixed external push
 // channel variable name. These keys are accepted ONLY when explicitly declared inside a
 // trusted Multigravity .env file (loaded via LoadDotEnv) and are kept out of os.Environ
@@ -559,7 +575,7 @@ func parseEnvFile(filename string, loadedValues map[string]string) {
 // that is eligible for automatic failover to DefaultPushRelayFallbackURL.
 func isOfficialPushRelayURL(u string) bool {
 	norm := strings.ToLower(strings.TrimRight(strings.TrimSpace(u), "/"))
-	return norm == "https://push.multigravity.app" || norm == "https://push.jiuge.space"
+	return norm == "https://push.multigravity.app"
 }
 
 func resolvePushRelayFallbackURL(primaryURL string, envKeys ...string) string {
@@ -675,6 +691,7 @@ func GetNotificationConfig() NotificationConfig {
 	pushWebBaseURL := strings.TrimRight(resolvePrefixedEnv("MGY_PUSH_WEB_URL", "MULTIGRAVITY_PUSH_WEB_URL"), "/")
 
 	pushRedact := envBoolAny("MGY_PUSH_REDACT", "PUSH_REDACT", "APNS_REDACT")
+	pushRichCompletion := envBoolAny("MGY_PUSH_RICH_COMPLETION", "PUSH_RICH_COMPLETION")
 
 	return NotificationConfig{
 		Enabled:                 enabled,
@@ -689,6 +706,7 @@ func GetNotificationConfig() NotificationConfig {
 		LiveActivityPushEnabled: liveActivityPushEnabled,
 		PushStorePath:           pushStorePath,
 		PushRedact:              pushRedact,
+		PushRichCompletion:      pushRichCompletion,
 		FCMEnabled:              fcmEnabled,
 		FCMDisabled:             fcmDisabled,
 		FCMRelayURL:             fcmRelayURL,
@@ -1328,6 +1346,25 @@ func GetAllowRemoteLaunch() bool {
 		}
 	}
 	return true
+}
+
+// GetAllowRemoteStop reports whether paired clients may trigger POST /gateway/upstream/stop
+// to gracefully quit the local Antigravity Desktop / CLI upstream. Defaults to false (opt-in);
+// set MGY_ALLOW_REMOTE_STOP=1 (or true/yes/on) to enable remote graceful stopping.
+func GetAllowRemoteStop() bool {
+	for _, key := range []string{"MGY_ALLOW_REMOTE_STOP", "MULTIGRAVITY_ALLOW_REMOTE_STOP"} {
+		raw := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+		if raw == "" {
+			continue
+		}
+		switch raw {
+		case "0", "false", "no", "off":
+			return false
+		case "1", "true", "yes", "on":
+			return true
+		}
+	}
+	return false
 }
 
 // GetAutoLaunchUpstream returns the opt-in automatic upstream launch policy when an active

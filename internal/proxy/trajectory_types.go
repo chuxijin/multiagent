@@ -380,8 +380,10 @@ type ApprovalPreviewDetails struct {
 }
 
 type PendingInteraction struct {
-	Type                    string                   `json:"type"` // "permission", "ask_question", "file_permission", "run_command"
+	Type                    string                   `json:"type"` // "permission", "ask_question", "file_permission", "run_command", etc.
 	TrajectoryID            string                   `json:"trajectoryId"`
+	SourceCascadeID         string                   `json:"sourceCascadeId,omitempty"`
+	SourceRole              string                   `json:"sourceRole,omitempty"`
 	StepIndex               int                      `json:"stepIndex"`
 	Title                   string                   `json:"title"`
 	Target                  string                   `json:"target,omitempty"`
@@ -425,28 +427,29 @@ type ContextBreakdownSummary struct {
 
 // ContextMeterItem represents the real-time context window usage and generation speed for the session.
 type ContextMeterItem struct {
-	UsedTokens                 int64                    `json:"usedTokens"`
-	MaxTokens                  int64                    `json:"maxTokens"`
-	Percentage                 float64                  `json:"percentage"`
-	InputTokens                int64                    `json:"inputTokens"`
-	OutputTokens               int64                    `json:"outputTokens"`
-	CacheReadTokens            int64                    `json:"cacheReadTokens"`
-	ThinkingTokens             int64                    `json:"thinkingTokens"`
-	TimeToFirstToken           float64                  `json:"timeToFirstTokenSec,omitempty"`
-	StreamingDuration          float64                  `json:"streamingDurationSec,omitempty"`
-	TurnDuration               float64                  `json:"turnDurationSec,omitempty"`
-	SessionDuration            float64                  `json:"sessionDurationSec,omitempty"`
-	TokensPerSecond            float64                  `json:"tokensPerSecond,omitempty"`
-	IsOverflow                 bool                     `json:"isOverflow"`
-	ErrorKind                  string                   `json:"errorKind,omitempty"`
-	CacheHitRate               *float64                 `json:"cacheHitRate,omitempty"`
-	CacheMissStreak            int                      `json:"cacheMissStreak,omitempty"`
-	CacheMissTokens            int64                    `json:"cacheMissTokens,omitempty"`
-	CacheStatus                string                   `json:"cacheStatus,omitempty"`
-	ModelName                  string                   `json:"modelName,omitempty"`
-	RequestedModel             string                   `json:"requestedModel,omitempty"`
-	ResponseModel              string                   `json:"responseModel,omitempty"`
-	LastActivityAt             string                   `json:"lastActivityAt,omitempty"`
+	UsedTokens             int64                    `json:"usedTokens"`
+	MaxTokens              int64                    `json:"maxTokens"`
+	Percentage             float64                  `json:"percentage"`
+	InputTokens            int64                    `json:"inputTokens"`
+	OutputTokens           int64                    `json:"outputTokens"`
+	CacheReadTokens        int64                    `json:"cacheReadTokens"`
+	ThinkingTokens         int64                    `json:"thinkingTokens"`
+	TimeToFirstToken       float64                  `json:"timeToFirstTokenSec,omitempty"`
+	StreamingDuration      float64                  `json:"streamingDurationSec,omitempty"`
+	TurnDuration           float64                  `json:"turnDurationSec,omitempty"`
+	SessionDuration        float64                  `json:"sessionDurationSec,omitempty"`
+	TokensPerSecond        float64                  `json:"tokensPerSecond,omitempty"`
+	IsOverflow             bool                     `json:"isOverflow"`
+	ErrorKind              string                   `json:"errorKind,omitempty"`
+	CacheHitRate           *float64                 `json:"cacheHitRate,omitempty"`
+	CacheMissStreak        int                      `json:"cacheMissStreak,omitempty"`
+	CacheMissTokens        int64                    `json:"cacheMissTokens,omitempty"`
+	CacheStatus            string                   `json:"cacheStatus,omitempty"`
+	ModelName              string                   `json:"modelName,omitempty"`
+	RequestedModel         string                   `json:"requestedModel,omitempty"`
+	ResponseModel          string                   `json:"responseModel,omitempty"`
+	LastActivityAt         string                   `json:"lastActivityAt,omitempty"`
+	LastModelCallAt        string                   `json:"lastModelCallAt,omitempty"`
 	SessionSteps               int                      `json:"sessionSteps,omitempty"`
 	SessionInputTokens         int64                    `json:"sessionInputTokens,omitempty"`
 	SessionOutputTokens        int64                    `json:"sessionOutputTokens,omitempty"`
@@ -539,62 +542,63 @@ type SideQuestionCardItem struct {
 }
 
 type CascadeMessagesResponse struct {
-	CascadeID               string                 `json:"cascadeId"`
-	Title                   string                 `json:"title,omitempty"`
-	Status                  string                 `json:"status"`
-	HasError                bool                   `json:"hasError"`
-	ErrorMessage            string                 `json:"errorMessage,omitempty"`
-	Duration                string                 `json:"duration"`
-	TotalSteps              int                    `json:"totalSteps"`
-	TotalTools              int                    `json:"totalTools"`
-	TotalMessages           int                    `json:"totalMessages"`
-	HasMore                 bool                   `json:"hasMore"`
-	NextOffset              int                    `json:"nextOffset"`
-	HistoryEpoch            string                 `json:"historyEpoch,omitempty"`
-	Incremental             bool                   `json:"incremental,omitempty"`
-	DeltaFromOffset         int                    `json:"deltaFromOffset,omitempty"`
-	Truncated               bool                   `json:"truncated,omitempty"`
-	Messages                []CascadeMessageItem   `json:"messages"`
-	TurnOutline             []TurnOutlineItem      `json:"turnOutline,omitempty"`
-	QueuedMessages          []QueuedMessageItem    `json:"queuedMessages"`
-	QueueMode               string                 `json:"queueMode,omitempty"`
-	ManagedQueueEnabled     bool                   `json:"managedQueueEnabled"`
-	DeliveryStrategy        string                 `json:"deliveryStrategy,omitempty"`
-	RunningTasks            []RunningTaskItem      `json:"runningTasks,omitempty"`
-	Subagents               []SubagentItem         `json:"subagents,omitempty"`
-	HasRunningSubagents     bool                   `json:"hasRunningSubagents,omitempty"`
-	ParentConversation      string                 `json:"parentConversationId,omitempty"`
-	SubagentRole            string                 `json:"subagentRole,omitempty"`
-	SubagentModel           string                 `json:"subagentModel,omitempty"`
-	BranchOrigin            *SideQuestionOrigin    `json:"branchOrigin,omitempty"`
-	SideQuestions           []SideQuestionCardItem `json:"sideQuestions,omitempty"`
-	ActiveModel             string                 `json:"activeModel,omitempty"`
-	ActiveModelName         string                 `json:"activeModelName,omitempty"` // full display name, e.g. "Gemini 3.8 Flash (High)"
-	ModelDisplayName        string                 `json:"modelDisplayName,omitempty"`
-	DesktopActiveModel      string                 `json:"desktopActiveModel,omitempty"`
-	DesktopActiveModelName  string                 `json:"desktopActiveModelName,omitempty"`
-	StartedAt               string                 `json:"startedAt,omitempty"` // when the conversation started (first step)
-	CascadeConfig           json.RawMessage        `json:"cascadeConfig,omitempty"`
-	CascadeConfigRaw        string                 `json:"cascadeConfigRaw,omitempty"`
-	CanProceed              bool                   `json:"canProceed"`
-	ProceedDismissed        bool                   `json:"proceedDismissed,omitempty"`
-	ErrorDismissed          bool                   `json:"errorDismissed,omitempty"`
-	InteractionDismissed    bool                   `json:"interactionDismissed,omitempty"`
-	AttentionDismissed      bool                   `json:"attentionDismissed,omitempty"`
-	AttentionRev            int64                  `json:"attentionRev,omitempty"`
-	ProceedArtifactURI      string                 `json:"proceedArtifactUri,omitempty"`
-	PendingInteraction      *PendingInteraction    `json:"pendingInteraction,omitempty"`
-	Swarm                   *SwarmBrief            `json:"swarm,omitempty"`
-	ContextMeter            *ContextMeterItem      `json:"contextMeter,omitempty"`
-	SuggestedResponses      []string               `json:"suggestedResponses,omitempty"`
-	SuggestedResponseSource string                 `json:"suggestedResponseSource,omitempty"`
-	TaskProgress            *TaskProgressItem      `json:"taskProgress,omitempty"`
-	ActiveFocus             string                 `json:"activeFocus,omitempty"`
-	ActiveFocusStarted      string                 `json:"activeFocusStartedAt,omitempty"`
-	ActivePlan              *StepPlanItem          `json:"activePlan,omitempty"`
-	LiveTextTranslations    map[string]string      `json:"liveTextTranslations,omitempty"`
-	IsScheduledTask         bool                   `json:"isScheduledTask,omitempty"`
-	IsCloud                 bool                   `json:"isCloud,omitempty"`
+	CascadeID          string                 `json:"cascadeId"`
+	Title              string                 `json:"title,omitempty"`
+	Status             string                 `json:"status"`
+	HasError           bool                   `json:"hasError"`
+	ErrorMessage       string                 `json:"errorMessage,omitempty"`
+	Duration           string                 `json:"duration"`
+	TotalSteps         int                    `json:"totalSteps"`
+	TotalTools         int                    `json:"totalTools"`
+	TotalMessages      int                    `json:"totalMessages"`
+	HasMore            bool                   `json:"hasMore"`
+	NextOffset         int                    `json:"nextOffset"`
+	HistoryEpoch       string                 `json:"historyEpoch,omitempty"`
+	Incremental        bool                   `json:"incremental,omitempty"`
+	DeltaFromOffset    int                    `json:"deltaFromOffset,omitempty"`
+	Truncated          bool                   `json:"truncated,omitempty"`
+	Messages           []CascadeMessageItem   `json:"messages"`
+	TurnOutline        []TurnOutlineItem      `json:"turnOutline,omitempty"`
+	QueuedMessages      []QueuedMessageItem    `json:"queuedMessages"`
+	QueueMode           string                 `json:"queueMode,omitempty"`
+	ManagedQueueEnabled bool                   `json:"managedQueueEnabled"`
+	DeliveryStrategy    string                 `json:"deliveryStrategy,omitempty"`
+	RunningTasks       []RunningTaskItem      `json:"runningTasks,omitempty"`
+	Subagents          []SubagentItem         `json:"subagents,omitempty"`
+	HasRunningSubagents bool                  `json:"hasRunningSubagents,omitempty"`
+	ParentConversation string                 `json:"parentConversationId,omitempty"`
+	SubagentRole       string                 `json:"subagentRole,omitempty"`
+	SubagentModel      string                 `json:"subagentModel,omitempty"`
+	BranchOrigin       *SideQuestionOrigin    `json:"branchOrigin,omitempty"`
+	SideQuestions      []SideQuestionCardItem `json:"sideQuestions,omitempty"`
+	ActiveModel            string             `json:"activeModel,omitempty"`
+	ActiveModelName        string             `json:"activeModelName,omitempty"` // full display name, e.g. "Gemini 3.8 Flash (High)"
+	ModelDisplayName       string             `json:"modelDisplayName,omitempty"`
+	DesktopActiveModel     string             `json:"desktopActiveModel,omitempty"`
+	DesktopActiveModelName string             `json:"desktopActiveModelName,omitempty"`
+	StartedAt          string                 `json:"startedAt,omitempty"` // when the conversation started (first step)
+	CascadeConfig      json.RawMessage        `json:"cascadeConfig,omitempty"`
+	CascadeConfigRaw   string                 `json:"cascadeConfigRaw,omitempty"`
+	CanProceed           bool                `json:"canProceed"`
+	ProceedDismissed     bool                `json:"proceedDismissed,omitempty"`
+	ErrorDismissed       bool                `json:"errorDismissed,omitempty"`
+	InteractionDismissed bool                `json:"interactionDismissed,omitempty"`
+	AttentionDismissed   bool                `json:"attentionDismissed,omitempty"`
+	AttentionRev         int64               `json:"attentionRev,omitempty"`
+	ProceedArtifactURI   string              `json:"proceedArtifactUri,omitempty"`
+	PendingInteraction *PendingInteraction    `json:"pendingInteraction,omitempty"`
+	Swarm              *SwarmBrief            `json:"swarm,omitempty"`
+	ContextMeter            *ContextMeterItem `json:"contextMeter,omitempty"`
+	SuggestedResponses      []string          `json:"suggestedResponses,omitempty"`
+	SuggestedResponseSource string            `json:"suggestedResponseSource,omitempty"`
+	TaskProgress            *TaskProgressItem `json:"taskProgress,omitempty"`
+	ActiveFocus          string                 `json:"activeFocus,omitempty"`
+	ActiveFocusStarted   string                 `json:"activeFocusStartedAt,omitempty"`
+	ActivePlan           *StepPlanItem          `json:"activePlan,omitempty"`
+	LiveTextTranslations map[string]string      `json:"liveTextTranslations,omitempty"`
+	IsScheduledTask      bool                   `json:"isScheduledTask,omitempty"`
+	IsCloud              bool                   `json:"isCloud,omitempty"`
+	CIRuns               []CIRunItem            `json:"ciRuns,omitempty"`
 }
 
 type TrajectoryMediaItem struct {
@@ -1094,49 +1098,7 @@ type TrajectoryStep struct {
 			} `json:"deleteFile,omitempty"`
 		} `json:"actionSpec"`
 	} `json:"codeAction"`
-	RequestedInteraction *struct {
-		Permission *struct {
-			Resource struct {
-				Action string `json:"action"`
-				Target string `json:"target"`
-			} `json:"resource"`
-			ActionDescription       string   `json:"actionDescription"`
-			ApprovalScopeFilter     []string `json:"approvalScopeFilter,omitempty"`
-			PersistSuggestionType   string   `json:"persistSuggestionType,omitempty"`
-			SuggestedPersistPattern string   `json:"suggestedPersistPattern,omitempty"`
-		} `json:"permission"`
-		AskQuestion *struct {
-			Questions []struct {
-				Question      string `json:"question"`
-				IsMultiSelect bool   `json:"isMultiSelect"`
-				Options       []struct {
-					ID   string `json:"id"`
-					Text string `json:"text"`
-				} `json:"options"`
-			} `json:"questions"`
-		} `json:"askQuestion"`
-		RunCommand *struct {
-			CommandLine string `json:"commandLine"`
-		} `json:"runCommand"`
-		FilePermission *struct {
-			AbsolutePathURI string `json:"absolutePathUri"`
-		} `json:"filePermission"`
-		ApprovalInteraction *struct {
-			Title       string `json:"title,omitempty"`
-			Description string `json:"description,omitempty"`
-			Confirm     bool   `json:"confirm,omitempty"`
-		} `json:"approvalInteraction,omitempty"`
-		Mcp *struct {
-			Confirm bool `json:"confirm,omitempty"`
-		} `json:"mcp,omitempty"`
-		Elicitation *struct {
-			ServerName          string `json:"serverName,omitempty"`
-			Mode                string `json:"mode,omitempty"`
-			Message             string `json:"message,omitempty"`
-			RequestedSchemaJSON string `json:"requestedSchemaJson,omitempty"`
-			URL                 string `json:"url,omitempty"`
-		} `json:"elicitation,omitempty"`
-	} `json:"requestedInteraction"`
+	RequestedInteraction *StepRequestedInteraction `json:"requestedInteraction"`
 	AskQuestion *struct {
 		Questions []struct {
 			Question      string `json:"question"`
@@ -1332,6 +1294,77 @@ type upstreamTrajectoryResp struct {
 	Status               string                        `json:"status"`
 	NumTotalSteps        int                           `json:"numTotalSteps,omitempty"`
 	PendingAgentMessages []upstreamPendingAgentMessage `json:"pendingAgentMessages"`
+}
+
+// StepConfirmInteractionSpec represents the payload of upstream confirm-style
+// RequestedInteraction oneof variants (e.g. sendCommandInput, openBrowserUrl, browserAction).
+type StepConfirmInteractionSpec struct {
+	Confirm     bool   `json:"confirm,omitempty"`
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	CommandLine string `json:"commandLine,omitempty"`
+	URL         string `json:"url,omitempty"`
+}
+
+// StepDeployInteractionSpec represents upstream exa.cortex_pb.CascadeDeployInteractionSpec.
+type StepDeployInteractionSpec struct {
+	DeployTargetOptions []string `json:"deployTargetOptions,omitempty"`
+}
+
+// StepRequestedInteraction mirrors all 18 oneof variants of upstream exa.cortex_pb.RequestedInteraction.
+type StepRequestedInteraction struct {
+	Permission *struct {
+		Resource struct {
+			Action string `json:"action"`
+			Target string `json:"target"`
+		} `json:"resource"`
+		ActionDescription       string   `json:"actionDescription"`
+		ApprovalScopeFilter     []string `json:"approvalScopeFilter,omitempty"`
+		PersistSuggestionType   string   `json:"persistSuggestionType,omitempty"`
+		SuggestedPersistPattern string   `json:"suggestedPersistPattern,omitempty"`
+	} `json:"permission,omitempty"`
+	AskQuestion *struct {
+		Questions []struct {
+			Question      string `json:"question"`
+			IsMultiSelect bool   `json:"isMultiSelect"`
+			Options       []struct {
+				ID   string `json:"id"`
+				Text string `json:"text"`
+			} `json:"options"`
+		} `json:"questions"`
+	} `json:"askQuestion,omitempty"`
+	RunCommand *struct {
+		CommandLine string `json:"commandLine"`
+	} `json:"runCommand,omitempty"`
+	FilePermission *struct {
+		AbsolutePathURI string `json:"absolutePathUri"`
+	} `json:"filePermission,omitempty"`
+	ApprovalInteraction *struct {
+		Title       string `json:"title,omitempty"`
+		Description string `json:"description,omitempty"`
+		Confirm     bool   `json:"confirm,omitempty"`
+	} `json:"approvalInteraction,omitempty"`
+	Mcp *struct {
+		Confirm bool `json:"confirm,omitempty"`
+	} `json:"mcp,omitempty"`
+	Elicitation *struct {
+		ServerName          string `json:"serverName,omitempty"`
+		Mode                string `json:"mode,omitempty"`
+		Message             string `json:"message,omitempty"`
+		RequestedSchemaJSON string `json:"requestedSchemaJson,omitempty"`
+		URL                 string `json:"url,omitempty"`
+	} `json:"elicitation,omitempty"`
+	SendCommandInput         *StepConfirmInteractionSpec `json:"sendCommandInput,omitempty"`
+	OpenBrowserUrl           *StepConfirmInteractionSpec `json:"openBrowserUrl,omitempty"`
+	BrowserAction            *StepConfirmInteractionSpec `json:"browserAction,omitempty"`
+	OpenBrowserSetup         *StepConfirmInteractionSpec `json:"openBrowserSetup,omitempty"`
+	ConfirmBrowserSetup      *StepConfirmInteractionSpec `json:"confirmBrowserSetup,omitempty"`
+	ExecuteBrowserJavascript *StepConfirmInteractionSpec `json:"executeBrowserJavascript,omitempty"`
+	CaptureBrowserScreenshot *StepConfirmInteractionSpec `json:"captureBrowserScreenshot,omitempty"`
+	ClickBrowserPixel        *StepConfirmInteractionSpec `json:"clickBrowserPixel,omitempty"`
+	ReadUrlContent           *StepConfirmInteractionSpec `json:"readUrlContent,omitempty"`
+	RunExtensionCode         *StepConfirmInteractionSpec `json:"runExtensionCode,omitempty"`
+	Deploy                   *StepDeployInteractionSpec  `json:"deploy,omitempty"`
 }
 
 // TrajectoryDetails represents parsed and processed trajectory information.

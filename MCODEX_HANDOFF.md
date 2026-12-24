@@ -9,6 +9,17 @@
 - **Android 原生客户端是当前首要使用与验收平台**。Web 只维护必要的配套能力，不作为近期主验收目标；当前没有 iOS 构建环境，不安排 iOS 发包。
 - 本地化按用户已确认的个人使用范围保留简体中文应用资源。上游合并时不要恢复已移除的其他应用语言资源。
 
+### MCG 项目、MCG 网关与 MGY 网关的关系（必须先读）
+- **本仓库 `mcodex` 就是 MultiAgent/MCG 项目**。这里的源码、功能修改和构建产物以 MCG 为准；本项目不是官方 Multigravity 仓库。
+- **MCG** 是本项目的魔改网关运行实例：可执行文件为 `mcg.exe`，Windows 计划任务为 `MCGGateway`，数据目录为 `C:\Users\19396\.multiagent`，默认监听端口为 `58910`。
+- **MGY** 是上游 Multigravity 的官方网关运行实例：可执行文件为 `mgy.exe`，Windows 计划任务为 `MultigravityGateway`，数据目录为 `C:\Users\19396\.multigravity`，默认监听端口为 `58900`。
+- 两个实例是**独立进程、独立配置、独立网关 ID、独立配对设备和独立日志**。它们可能连接同一台电脑上的 Antigravity 上游服务，但一个实例的代码、配置或配对状态不会自动同步到另一个实例。
+- 当前电脑可以同时运行 MGY 和 MCG。排查或部署时必须先确认目标：
+  - 修改并测试本项目功能，默认构建和部署到 **MCG / `mcg.exe` / `58910`**。
+  - iOS 当前没有本地 Xcode 构建环境，iOS 端需要连接电脑上的 **MGY / `58900`**。如果用户要求让 iOS 也使用本项目的新功能，必须明确把本项目构建结果部署到 MGY 目标，并先备份 MGY 原二进制；不能只更新 MCG 后声称 iOS 已更新。
+  - 用户说“修改 MCG”时，通常指本仓库的 MultiAgent/MCG 源码与 MCG 产物，不等于官方 MGY 安装目录。任何把构建结果复制到 MGY 的操作都必须在回执中单独说明。
+- **2026-12-22 当前状态记录**：本项目构建结果已部署到 MCG（`mcg.exe`，版本 `1.3.8`），MCG 端口 `58910` 的 Codex 状态已确认在线。此前曾误将同一构建结果替换到 MGY（`mgy.exe`）；MGY 原文件已保留备份 `C:\Users\19396\.local\bin\mgy.exe.backup-20261222-193036`。在恢复 MGY 原版或继续让 MGY 使用本项目构建前，必须先与用户确认目标。
+
 ### 版本规则（强制）
 - 所有由本项目发布或展示的 **Android 客户端版本名/版本码、网关默认版本、Windows MCG 构建参数和安装包版本标识**，必须与当前集成的上游 `upstream/main` 版本完全一致。以被集成上游提交中的 Android `versionName`、`versionCode` 及网关版本定义为准，并核对它们彼此同步。
 - 只增加 MultiAgent/MCG 功能、改品牌、构建、安装或提交代码，**都不能自行递增版本号或版本码**；不得另造 `1.3.7`、`-mcg` 等本地版本。尚未合并上游的新版本时，继续使用当前集成基线的上游版本。合并新上游版本后，才随上游值一起更新。
@@ -22,7 +33,19 @@
 - 不覆盖或提交用户本地配置、密钥、签名材料、Firebase 配置和未跟踪个人文件；提交前检查 `git status` 与暂存区，确保只包含本次明确要交付的文件。
 - 合并完成后更新本文件中的基线提交、版本、已验证能力和待办，再创建描述清晰的提交。未经用户要求，不推送远端或发布 Release。
 
-## 最近同步（2026-12-18）
+## 最近同步（2026-12-24）
+
+- 已合并上游正式标签 `v1.3.9`：标签对象 `11cbd5308ef7880343d23d37231b26aaa8a01ae4`，发布提交 `1ecb41a9f3e03f0f38f6b875f24a9f8523e3e9d7`，本地合并提交 `fc52e3ee073cf28ff0f0ccbd92bddc667e32ebed`，合并前检查点 `37a97667453af71b34ee8985dd3eb15f157d766e`。
+- Android `versionName=1.3.9`、`versionCode=109`；网关默认版本 `1.3.9`。E2EE 中继请求与响应上限均保留 `128 << 20`。
+- 2026-12-24 用户要求验证、重建、重启本机 MCG 并发布到自有仓库，供手机应用内更新。发布源为 `chuxijin/multiagent`；其 `main` 使用独立源码快照历史，后续发布应保留该历史并快进更新，不强推。本地开发分支继续保留上游合并历史。发布快照提交须注明对应本地源码提交。
+- 已以 `scripts/package-mcg-windows.ps1 -Version 1.3.9` 构建并部署本机 MCG，`/healthz` 为 `ok / 1.3.9`，`/gateway/status` 为 `connected / 1.3.9`，连接 Antigravity `2.43.0`。仅重启 `MCGGateway`，未重启或替换 MGY、Antigravity、language server。
+- 部署前备份：`C:\Users\19396\AppData\Local\Programs\Multiagent\mcg.exe.backup-20261224-094152`。已部署 EXE SHA-256：`7aa59e70b95d3b2f077a74057e303b574d8332fdc6a9ccb03cc4b58b9fa202eb`。
+- 自有 1.3.8 Release APK 签名证书 SHA-256 已由 apksigner 核验为 `c1d550eb639265e303b00634feafffa5fb0f7e8b3c800018b3b01bf5775a80d8`，与 Android 更新器和发布流程的固定值一致。手机未连接 ADB，不能据此认定手机当前安装包的签名或端到端更新已通过。
+- 继承合并阶段验证：`go test ./internal/e2ee` 通过；19 份 Web i18n JSON/gzip 一致性通过。`go test ./cmd/gateway ./internal/proxy` 失败项仍在，详见本次发布说明；不得声称全量测试通过或无改动重复运行已成功用例。Cockpit 集成测试曾进入停止本机 Antigravity 的路径，后续需先隔离测试环境再执行。
+- 本次发布流程增加草稿选项，Android 仅增加更新解析器及安装包安全校验定向单测；Windows Release 改为独立 MCG 安装包。发布前先核对新 APK 包名、版本码、签名和 checksums，再将草稿设为正式最新版。源码快照提交使用 `[skip ci]`，避免未经同意触发全仓回归；手动发布流程单独执行。
+- 发布准备发现根目录 `google-services (2).json` 已在旧开发提交及自有仓库 1.3.8 快照中受版本控制。本次取消跟踪并扩展忽略规则，本地文件保留；未重写远端历史，旧提交仍含该 Firebase 客户端配置。
+
+## 历史同步（2026-12-18）
 - 本次上游合并提交为 `c0a77a36`，目标 `upstream/main` 提交 `f1af782bb7441dae609bc6f3533438ad1e968ca1`，上游标签 `v1.3.7-beta.4`。Android `versionName=1.3.7-beta.4`、`versionCode=95`，MCG 默认版本为 `1.3.7-beta.4`；本地功能未自行递增版本。
 - 本次合并保留 MultiAgent 品牌、AGY/Codex/OpenCode 隔离和 Android 定制，并接入上游更新。备份分支为 `codex/backup-before-upstream-beta4-20261218`。合并前恢复的本地功能改动已在 2026-12-18 经用户要求分批提交；当前分支相对 `upstream/main` ahead 14，未经用户要求不推送。
 - `google-services (2).json` 是本机未跟踪 Firebase 配置，禁止提交；保持为未跟踪文件。

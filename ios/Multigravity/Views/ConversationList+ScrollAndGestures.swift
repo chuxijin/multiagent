@@ -613,12 +613,14 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
     let state: ListEdgeJumpState
     let workbenchPinState: WorkbenchChromePinState
     let workbenchRowIndex: Int?
+    var onPullRefresh: (() async -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             state: state,
             workbenchPinState: workbenchPinState,
-            workbenchRowIndex: workbenchRowIndex
+            workbenchRowIndex: workbenchRowIndex,
+            onPullRefresh: onPullRefresh
         )
     }
 
@@ -635,8 +637,10 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
         context.coordinator.state = state
         context.coordinator.workbenchPinState = workbenchPinState
         context.coordinator.workbenchRowIndex = workbenchRowIndex
+        context.coordinator.updatePullRefreshHandler(onPullRefresh)
         uiView.coordinator = context.coordinator
         uiView.scheduleAttachIfNeeded()
+        context.coordinator.ensureRefreshControlInstalledIfAttached()
         if rowIndexChanged {
             context.coordinator.scheduleRecomputePinStateIfAttached()
         }
@@ -731,6 +735,8 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
         var state: ListEdgeJumpState
         var workbenchPinState: WorkbenchChromePinState
         var workbenchRowIndex: Int?
+        private var onPullRefresh: (() async -> Void)?
+        private var refreshControl: AntigravityRefreshControl?
         private weak var scrollView: UIScrollView?
         private weak var observedNavBar: UINavigationBar?
         private var contentOffsetObs: NSKeyValueObservation?
@@ -739,12 +745,54 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
         private var navBarBoundsObs: NSKeyValueObservation?
         private var lastMetrics: ListScrollMetrics? = nil
         private var lastPinned: Bool = false
+        private var restingTopInset: CGFloat = 0
         private let recomputeCoalescer = NextFrameCoalescer()
 
-        init(state: ListEdgeJumpState, workbenchPinState: WorkbenchChromePinState, workbenchRowIndex: Int?) {
+        init(
+            state: ListEdgeJumpState,
+            workbenchPinState: WorkbenchChromePinState,
+            workbenchRowIndex: Int?,
+            onPullRefresh: (() async -> Void)?
+        ) {
             self.state = state
             self.workbenchPinState = workbenchPinState
             self.workbenchRowIndex = workbenchRowIndex
+            self.onPullRefresh = onPullRefresh
+        }
+
+        func updatePullRefreshHandler(_ handler: (() async -> Void)?) {
+            onPullRefresh = handler
+            refreshControl?.onRefresh = handler
+        }
+
+        func ensureRefreshControlInstalledIfAttached() {
+            guard let sv = scrollView, sv.window != nil else { return }
+            installRefreshControlIfNeeded(on: sv)
+        }
+
+        private func installRefreshControlIfNeeded(on sv: UIScrollView) {
+            guard let handler = onPullRefresh else {
+                if let rc = refreshControl {
+                    rc.detachOverlay()
+                    if sv.refreshControl === rc {
+                        sv.refreshControl = nil
+                    }
+                    refreshControl = nil
+                }
+                return
+            }
+            let rc: AntigravityRefreshControl
+            if let existing = refreshControl {
+                rc = existing
+            } else {
+                rc = AntigravityRefreshControl()
+                refreshControl = rc
+            }
+            rc.onRefresh = handler
+            if sv.refreshControl !== rc {
+                sv.refreshControl = rc
+            }
+            rc.attachOverlay(to: sv)
         }
 
         func scheduleRecomputePinStateIfAttached() {
@@ -771,12 +819,14 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
 
         func attach(to sv: UIScrollView) {
             if scrollView === sv {
+                installRefreshControlIfNeeded(on: sv)
                 attachNavBarIfNeeded(for: sv)
                 emitMetrics(from: sv)
                 return
             }
             detach()
             scrollView = sv
+            installRefreshControlIfNeeded(on: sv)
             contentOffsetObs = sv.observe(\.contentOffset, options: [.new]) { [weak self] scrollView, _ in
                 guard Thread.isMainThread else { return }
                 MainActor.assumeIsolated {
@@ -815,6 +865,13 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
 
         func detach() {
             recomputeCoalescer.cancel()
+            if let rc = refreshControl {
+                rc.detachOverlay()
+                if scrollView?.refreshControl === rc {
+                    scrollView?.refreshControl = nil
+                }
+                refreshControl = nil
+            }
             contentOffsetObs?.invalidate()
             contentSizeObs?.invalidate()
             boundsObs?.invalidate()
@@ -827,15 +884,78 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
             scrollView = nil
             lastMetrics = nil
             lastPinned = false
+            restingTopInset = 0
             workbenchPinState.reset()
         }
 
         private func emitMetrics(from sv: UIScrollView) {
             let visibleH = sv.bounds.height
             guard visibleH > 1 else { return }
+            installRefreshControlIfNeeded(on: sv)
             let minY = -sv.adjustedContentInset.top
             let maxY = max(minY, sv.contentSize.height + sv.adjustedContentInset.bottom - visibleH)
             let rawY = sv.contentOffset.y
+
+            if let rc = refreshControl {
+                let nav = sv.agy_nearestViewController?.navigationController
+                let isSearchActive = nav?.topViewController?.navigationItem.searchController?.isActive == true
+                let isNotRootTop = (nav != nil) && (nav!.viewControllers.count > 1) && (nav!.topViewController !== sv.agy_nearestViewController)
+                let suppressDisplay = isSearchActive || isNotRootTop
+
+                if !rc.isHoldingRefresh && !rc.isRecentlyEnded {
+                    restingTopInset = sv.adjustedContentInset.top
+                }
+
+                let rawPull = max(0, minY - rawY)
+                let baseTopInset = restingTopInset > 0 ? restingTopInset : sv.adjustedContentInset.top
+                let signedScrollPull = rc.isHoldingRefresh ? (-baseTopInset - rawY) : (minY - rawY)
+
+                let (slotFrame, signedSlotGap): (CGRect, CGFloat) = {
+                    guard let host = sv.superview else { return (.zero, 0) }
+                    let navBar = observedNavBar ?? nav?.navigationBar
+                    let slotTop: CGFloat
+                    var signedLargeTitleGap: CGFloat? = nil
+                    if let navBar, navBar.window != nil, navBar.bounds.height > 1 {
+                        let contentRowMaxY = navBar.agy_topContentRowMaxY()
+                        slotTop = max(0, navBar.convert(CGPoint(x: 0, y: contentRowMaxY), to: host).y)
+                        if let ltFrame = navBar.agy_visibleLargeTitleContainerFrame(minY: contentRowMaxY) {
+                            let ltTopInHost = navBar.convert(ltFrame, to: host).minY
+                            signedLargeTitleGap = ltTopInHost - slotTop
+                        }
+                    } else {
+                        slotTop = sv.safeAreaInsets.top
+                    }
+
+                    // Signed vertical gap from the top toolbar row (`slotTop`) to the list's real visual top:
+                    // positive when pulled down / holding refresh space, 0 at resting top, negative as the list
+                    // scrolls upward past the nav bar so the brand M tracks the list Y-axis 1:1 and hides cleanly.
+                    let resolvedSignedGap: CGFloat
+                    if let ltGap = signedLargeTitleGap {
+                        resolvedSignedGap = ltGap > 0
+                            ? max(signedScrollPull, ltGap)
+                            : min(signedScrollPull, ltGap)
+                    } else {
+                        let contentGap = (sv.frame.minY - rawY) - slotTop
+                        resolvedSignedGap = min(signedScrollPull, contentGap)
+                    }
+
+                    let visibleSlotH = max(0, resolvedSignedGap)
+                    return (
+                        CGRect(x: sv.frame.minX, y: slotTop, width: sv.bounds.width, height: visibleSlotH),
+                        resolvedSignedGap
+                    )
+                }()
+
+                let effectivePull = max(0, signedSlotGap)
+                rc.updateScrollState(
+                    pullDistance: effectivePull,
+                    rawPullDistance: rawPull,
+                    signedSlotGap: signedSlotGap,
+                    slotFrame: slotFrame,
+                    isDragging: sv.isDragging,
+                    suppressDisplay: suppressDisplay
+                )
+            }
 
             updateWorkbenchPinState(for: sv, rawY: rawY, minY: minY)
 
@@ -854,6 +974,13 @@ struct ListScrollMetricsBridge: UIViewRepresentable {
         }
 
         private func updateWorkbenchPinState(for sv: UIScrollView, rawY: CGFloat, minY: CGFloat) {
+            if refreshControl?.isRefreshing == true {
+                if lastPinned {
+                    lastPinned = false
+                    workbenchPinState.update(isPinned: false)
+                }
+                return
+            }
             guard let rowIndex = workbenchRowIndex else {
                 if lastPinned {
                     lastPinned = false

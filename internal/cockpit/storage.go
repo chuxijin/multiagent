@@ -1,6 +1,7 @@
 package cockpit
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/rand"
@@ -36,17 +37,78 @@ type EncryptedAccountEnvelope struct {
 	EncryptedAt int64  `json:"encrypted_at"`
 }
 
+// CockpitScopeList represents OAuth granted_scopes in Cockpit Tools account files.
+// Modern Cockpit Tools (Rust serde) stores granted_scopes as a space-delimited JSON string
+// (Option<String>), while some integrations and tests emit a JSON string array.
+// UnmarshalJSON accepts both formats (and null), and MarshalJSON emits the canonical
+// space-delimited JSON string so SaveAccountDetail remains compatible with Cockpit Tools.
+type CockpitScopeList []string
+
+// UnmarshalJSON accepts either a space-delimited JSON string, a JSON array of strings, or null.
+func (s *CockpitScopeList) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*s = nil
+		return nil
+	}
+	if trimmed[0] == '"' {
+		var raw string
+		if err := json.Unmarshal(trimmed, &raw); err != nil {
+			return err
+		}
+		fields := strings.Fields(raw)
+		if len(fields) == 0 {
+			*s = nil
+		} else {
+			*s = CockpitScopeList(fields)
+		}
+		return nil
+	}
+	var list []string
+	if err := json.Unmarshal(trimmed, &list); err != nil {
+		return err
+	}
+	out := make([]string, 0, len(list))
+	for _, item := range list {
+		out = append(out, strings.Fields(item)...)
+	}
+	if len(out) == 0 {
+		*s = nil
+	} else {
+		*s = CockpitScopeList(out)
+	}
+	return nil
+}
+
+// MarshalJSON encodes scopes as a space-delimited JSON string matching Cockpit Tools' Option<String>.
+func (s CockpitScopeList) MarshalJSON() ([]byte, error) {
+	if len(s) == 0 {
+		return []byte("null"), nil
+	}
+	out := make([]string, 0, len(s))
+	for _, item := range s {
+		out = append(out, strings.Fields(item)...)
+	}
+	if len(out) == 0 {
+		return []byte("null"), nil
+	}
+	return json.Marshal(strings.Join(out, " "))
+}
+
 // CockpitTokenData holds OAuth token information for an account.
 type CockpitTokenData struct {
-	AccessToken     string `json:"access_token"`
-	RefreshToken    string `json:"refresh_token"`
-	IDToken         string `json:"id_token,omitempty"`
-	ExpiryTimestamp int64  `json:"expiry_timestamp"`
-	ExpiresIn       int64  `json:"expires_in,omitempty"`
-	TokenType       string `json:"token_type,omitempty"`
-	OAuthClientKey  string `json:"oauth_client_key,omitempty"`
-	IsGCPToS        *bool  `json:"is_gcp_tos,omitempty"`
-	ProjectID       string `json:"project_id,omitempty"`
+	AccessToken     string           `json:"access_token"`
+	RefreshToken    string           `json:"refresh_token"`
+	IDToken         string           `json:"id_token,omitempty"`
+	ExpiryTimestamp int64            `json:"expiry_timestamp"`
+	ExpiresIn       int64            `json:"expires_in,omitempty"`
+	TokenType       string           `json:"token_type,omitempty"`
+	Email           string           `json:"email,omitempty"`
+	OAuthClientKey  string           `json:"oauth_client_key,omitempty"`
+	IsGCPToS        *bool            `json:"is_gcp_tos,omitempty"`
+	ProjectID       string           `json:"project_id,omitempty"`
+	GrantedScopes   CockpitScopeList `json:"granted_scopes,omitempty"`
+	SessionID       string           `json:"session_id,omitempty"`
 }
 
 // CockpitAccountDetail represents the full decrypted account document stored in ~/.antigravity_cockpit/accounts/<id>.json.
@@ -250,7 +312,47 @@ func DecryptAccountByExactID(accountID string) (*CockpitAccountDetail, error) {
 	return &detail, nil
 }
 
-// SaveAccountDetail encrypts and writes account details back to ~/.antigravity_cockpit/accounts/<id>.json.
+func decryptRawAccountMap(targetPath string, key []byte) (map[string]any, bool) {
+	docBytes, err := os.ReadFile(targetPath)
+	if err != nil {
+		return nil, false
+	}
+	var plain []byte
+	var envelope EncryptedAccountEnvelope
+	if json.Unmarshal(docBytes, &envelope) == nil && envelope.Algorithm == storageAlgo && envelope.Ciphertext != "" {
+		nonce, nErr := base64.StdEncoding.DecodeString(strings.TrimSpace(envelope.Nonce))
+		ciphertext, cErr := base64.StdEncoding.DecodeString(strings.TrimSpace(envelope.Ciphertext))
+		if nErr != nil || len(nonce) != 12 || cErr != nil {
+			return nil, false
+		}
+		block, bErr := aes.NewCipher(key)
+		if bErr != nil {
+			return nil, false
+		}
+		aesgcm, gErr := cipher.NewGCM(block)
+		if gErr != nil {
+			return nil, false
+		}
+		decrypted, dErr := aesgcm.Open(nil, nonce, ciphertext, nil)
+		if dErr != nil {
+			return nil, false
+		}
+		plain = decrypted
+	} else {
+		plain = docBytes
+	}
+	dec := json.NewDecoder(strings.NewReader(string(plain)))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil || doc == nil {
+		return nil, false
+	}
+	return doc, true
+}
+
+// SaveAccountDetail encrypts and writes account details back to ~/.antigravity_cockpit/accounts/<id>.json,
+// preserving any unknown Cockpit Tools fields (tags, notes, protected_models, egress_proxy_url, token.email, etc.)
+// already stored in the existing account document.
 func SaveAccountDetail(acc *CockpitAccountDetail) error {
 	if acc == nil || !isSafeAccountFileID(acc.ID) {
 		return errors.New("cannot save nil account or invalid account ID")
@@ -270,7 +372,49 @@ func SaveAccountDetail(acc *CockpitAccountDetail) error {
 		return fmt.Errorf("get storage key for encryption: %w", err)
 	}
 
-	plainBytes, err := json.Marshal(acc)
+	targetPath := filepath.Join(accountsDir, acc.ID+".json")
+
+	var plainBytes []byte
+	if existingDoc, ok := decryptRawAccountMap(targetPath, key); ok {
+		existingDoc["id"] = acc.ID
+		if strings.TrimSpace(acc.Email) != "" {
+			existingDoc["email"] = acc.Email
+		}
+		if acc.Name != nil {
+			existingDoc["name"] = *acc.Name
+		}
+		existingDoc["disabled"] = acc.Disabled
+		if acc.CreatedAt > 0 {
+			existingDoc["created_at"] = acc.CreatedAt
+		}
+		if acc.LastUsed > 0 {
+			existingDoc["last_used"] = acc.LastUsed
+		}
+		if acc.Quota != nil {
+			existingDoc["quota"] = acc.Quota
+		}
+		tokMap, _ := existingDoc["token"].(map[string]any)
+		if tokMap == nil {
+			tokMap = make(map[string]any)
+		}
+		if rawTok, mErr := json.Marshal(acc.Token); mErr == nil {
+			dec := json.NewDecoder(strings.NewReader(string(rawTok)))
+			dec.UseNumber()
+			var updatedTok map[string]any
+			if dec.Decode(&updatedTok) == nil {
+				for k, v := range updatedTok {
+					if v == nil {
+						continue
+					}
+					tokMap[k] = v
+				}
+			}
+		}
+		existingDoc["token"] = tokMap
+		plainBytes, err = json.Marshal(existingDoc)
+	} else {
+		plainBytes, err = json.Marshal(acc)
+	}
 	if err != nil {
 		return fmt.Errorf("marshal account detail: %w", err)
 	}
@@ -306,7 +450,6 @@ func SaveAccountDetail(acc *CockpitAccountDetail) error {
 		return fmt.Errorf("marshal encrypted envelope: %w", err)
 	}
 
-	targetPath := filepath.Join(accountsDir, acc.ID+".json")
 	if err := securefile.WriteFileAtomic(targetPath, append(envelopeBytes, '\n')); err != nil {
 		return fmt.Errorf("write account file: %w", err)
 	}

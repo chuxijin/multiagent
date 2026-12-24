@@ -18,7 +18,7 @@ nonisolated public enum QRImageDecodeOutcome: Equatable, Sendable {
 /// phone screenshots, and images containing multiple QR codes).
 nonisolated public enum QRImageDecoder {
     private static let maxDecodeEdge: CGFloat = 2400
-    private static let pairingPrefixes = ["agy://pair?", "multigravity://pair?", "antigravity://pair?"]
+    private static let pairingPrefixes = ["agy://pair?", "multiagent://pair?", "multigravity://pair?", "antigravity://pair?"]
 
     /// Decodes QR codes from raw image bytes (PNG, JPEG, HEIC, WebP, etc.).
     nonisolated public static func decodeQRCodes(from data: Data) -> QRImageDecodeOutcome {

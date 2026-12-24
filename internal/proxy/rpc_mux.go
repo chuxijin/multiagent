@@ -51,6 +51,7 @@ const (
 	muxMaxConcurrentStreams = 64
 	muxMaxSidecarStreams    = 16
 	sidecarUIPrefix         = "/gateway/sidecar-ui/"
+	devPreviewUIPrefix      = "/gateway/dev-preview/"
 )
 
 type muxOpenMeta struct {
@@ -87,7 +88,13 @@ func validateRPCMuxOpen(method, rawPath string, bodyLen int, wsNode string) (nor
 		return "", "", false, "path not allowed"
 	}
 
+	matchedPrefix := ""
 	if strings.HasPrefix(rawPath, sidecarUIPrefix) {
+		matchedPrefix = sidecarUIPrefix
+	} else if strings.HasPrefix(rawPath, devPreviewUIPrefix) {
+		matchedPrefix = devPreviewUIPrefix
+	}
+	if matchedPrefix != "" {
 		if normMethod != http.MethodGet {
 			return "", "", true, "method not allowed"
 		}
@@ -119,8 +126,23 @@ func validateRPCMuxOpen(method, rawPath string, bodyLen int, wsNode string) (nor
 			}
 		}
 		cleaned := path.Clean(u.Path)
-		if !strings.HasPrefix(cleaned, sidecarUIPrefix) || len(cleaned) <= len(sidecarUIPrefix) {
+		if !strings.HasPrefix(cleaned, matchedPrefix) || len(cleaned) <= len(matchedPrefix) {
 			return "", "", true, "path not allowed"
+		}
+		if matchedPrefix == devPreviewUIPrefix {
+			rest := strings.TrimPrefix(cleaned, devPreviewUIPrefix)
+			portSeg := rest
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				portSeg = rest[:slash]
+			}
+			if portSeg == "" || len(portSeg) > 5 {
+				return "", "", true, "path not allowed"
+			}
+			for i := 0; i < len(portSeg); i++ {
+				if portSeg[i] < '0' || portSeg[i] > '9' {
+					return "", "", true, "path not allowed"
+				}
+			}
 		}
 		if reqNode := strings.TrimSpace(u.Query().Get("mgy_node")); reqNode != "" {
 			if wsNode == "" || !strings.EqualFold(reqNode, wsNode) {
@@ -143,6 +165,7 @@ func validateRPCMuxOpen(method, rawPath string, bodyLen int, wsNode string) (nor
 type muxConn struct {
 	conn    *websocket.Conn
 	writeMu sync.Mutex
+	closed  bool
 }
 
 func (m *muxConn) send(typ byte, id uint32, payload []byte) error {
@@ -152,6 +175,9 @@ func (m *muxConn) send(typ byte, id uint32, payload []byte) error {
 
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	if m.closed {
+		return websocket.ErrCloseSent
+	}
 	_ = m.conn.SetWriteDeadline(time.Now().Add(muxWriteTimeout))
 	w, err := m.conn.NextWriter(websocket.BinaryMessage)
 	if err != nil {
@@ -173,8 +199,22 @@ func (m *muxConn) send(typ byte, id uint32, payload []byte) error {
 func (m *muxConn) sendPing() error {
 	m.writeMu.Lock()
 	defer m.writeMu.Unlock()
+	if m.closed {
+		return websocket.ErrCloseSent
+	}
 	_ = m.conn.SetWriteDeadline(time.Now().Add(muxWriteTimeout))
 	return m.conn.WriteMessage(websocket.PingMessage, nil)
+}
+
+func (m *muxConn) sendClose(code int, text string) error {
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
+	if m.closed {
+		return websocket.ErrCloseSent
+	}
+	m.closed = true
+	_ = m.conn.SetWriteDeadline(time.Now().Add(500 * time.Millisecond))
+	return m.conn.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(code, text))
 }
 
 // muxResponseWriter adapts a proxied RPC response onto mux frames.
@@ -256,6 +296,9 @@ func (p *Proxy) HandleRPCMux(w http.ResponseWriter, r *http.Request) {
 	_ = conn.SetCompressionLevel(flate.BestSpeed)
 	defer p.trackWSConnForDevice(conn, deviceID)()
 	defer conn.Close()
+	if deviceID != "" && !p.isDeviceValid(deviceID) {
+		return
+	}
 	conn.SetReadLimit(muxMaxFrame)
 
 	mc := &muxConn{conn: conn}
@@ -325,11 +368,19 @@ func (p *Proxy) HandleRPCMux(w http.ResponseWriter, r *http.Request) {
 					c.cancel()
 				}
 				mu.Unlock()
-				_ = conn.WriteControl(
-					websocket.CloseMessage,
-					websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "device revoked"),
-					time.Now().Add(500*time.Millisecond),
-				)
+				_ = mc.sendClose(websocket.ClosePolicyViolation, "device revoked")
+				// Half-close write direction (TCP FIN) and briefly wait for the peer to drain
+				// muxErr + CloseMessage and close its side, preventing Windows loopback TCP from
+				// aborting unread frames with WSAECONNABORTED on immediate closesocket().
+				if cw, ok := conn.UnderlyingConn().(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
+				_ = conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+				for {
+					if _, _, rErr := conn.ReadMessage(); rErr != nil {
+						break
+					}
+				}
 				_ = conn.Close()
 				return
 			}
@@ -436,6 +487,7 @@ func (p *Proxy) HandleRPCMux(w http.ResponseWriter, r *http.Request) {
 				if req.Header.Get("Accept-Language") == "" && wsAcceptLang != "" {
 					req.Header.Set("Accept-Language", wsAcceptLang)
 				}
+				req.Host = r.Host
 				req.RemoteAddr = r.RemoteAddr
 				abortWedgedWS := func() {
 					cancelAll()

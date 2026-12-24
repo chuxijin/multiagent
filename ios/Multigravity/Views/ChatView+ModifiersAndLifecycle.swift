@@ -167,6 +167,7 @@ extension ChatView {
                     extraImages: presentation.extraImages
                 )
                 .environment(\.currentCascadeId, viewModel.cascadeId)
+                .environment(\.rootBrowserCascadeId, viewModel.rootBrowserCascadeId)
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
             }
@@ -210,6 +211,7 @@ extension ChatView {
                 viewModel.addQuote(snippet)
             }
             .environment(\.currentCascadeId, viewModel.cascadeId)
+            .environment(\.rootBrowserCascadeId, viewModel.rootBrowserCascadeId)
     }
 
     @ViewBuilder
@@ -513,7 +515,14 @@ extension ChatView {
                     openExternalWebURLInDefaultBrowser(url)
                 },
                 onPreviewInApp: { url in
-                    openExternalWebURLDirectly(url)
+                    if let launch = DevPreviewURLBuilder.buildLaunch(from: url) {
+                        activeDevPreviewLaunch = launch
+                    } else {
+                        openExternalWebURLDirectly(url)
+                    }
+                },
+                onTakeoverInHostBrowser: { url in
+                    hostBrowserTakeoverURL = IdentifiableURL(url: url)
                 }
             )
             .sheet(item: $btwSheetPresentation) { ctx in
@@ -560,6 +569,7 @@ extension ChatView {
                 McpSkillsSheet(
                     initialTab: mcpSkillsInitialTabOverride ?? (viewModel.hasAnyBackgroundTasks ? .tasks : .mcp),
                     currentConversationId: viewModel.cascadeId,
+                    browserConversationId: viewModel.rootBrowserCascadeId,
                     hasActiveSwarm: viewModel.isSwarmActive,
                     onSelectConversation: { targetId in
                         NotificationCenter.default.post(
@@ -574,6 +584,14 @@ extension ChatView {
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                             showSwarmSheet = true
                         }
+                    },
+                    onAddElementQuote: { snippet in
+                        preserveScrollOnReturn = true
+                        viewModel.addQuote(snippet)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.28) {
+                            viewModel.focusInputTrigger &+= 1
+                        }
+                        CopiedHUD.show(String(localized: "已添加网页元素到对话"))
                     }
                 )
                 .presentationDetents([.large])
@@ -596,6 +614,29 @@ extension ChatView {
                 SidecarBrowserSheet(launch: launch)
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $activeDevPreviewLaunch) { launch in
+                DevPreviewSheet(
+                    launch: launch,
+                    onAddElementQuote: { snippet in
+                        preserveScrollOnReturn = true
+                        viewModel.addQuote(snippet)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                            viewModel.focusInputTrigger &+= 1
+                        }
+                        CopiedHUD.show(String(localized: "已添加网页元素到对话"))
+                    }
+                )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $hostBrowserTakeoverURL) { item in
+                BrowserViewerSheet(
+                    cascadeId: viewModel.rootBrowserCascadeId,
+                    initialNavigateURL: item.url.absoluteString
+                )
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
             }
             .sheet(isPresented: $showContextAuditSheet) {
                 if let meter = viewModel.contextMeter {
@@ -935,6 +976,7 @@ extension ChatView {
             scrollHUD: scrollHUD
         )
         scrollHUD.viewLifecycleEpoch &+= 1
+        scrollHUD.viewAppearTimestamp = CACurrentMediaTime()
         if isPoppingBack { isPoppingBack = false }
         if !isViewAppeared { isViewAppeared = true }
         if scrollHUD.pendingPreserveScrollOnReturn {
@@ -986,6 +1028,13 @@ extension ChatView {
                     guard !Task.isCancelled else { return }
                     handlePushTransitionComplete()
                 }
+            }
+        }
+        if !hasExpandedInitialMessageWindow && initialWindowExpandTask == nil {
+            initialWindowExpandTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 450_000_000)
+                guard !Task.isCancelled else { return }
+                expandInitialMessageWindowIfNeeded()
             }
         }
         // 仅在从子页面返回当前已启动会话时恢复流与增量同步；首次进入由 `.task { runInitialChatTask() }` 单路径负责，避免并发双拉与强重连。
@@ -1218,6 +1267,7 @@ extension ChatView {
 
     @MainActor
     func handlePushTransitionComplete() {
+        expandInitialMessageWindowIfNeeded(deferOneFrameForSplit: isSplitDetail)
         guard shouldAutoFocus, !hasAutoFocused, isViewAppeared, initialKeyboardLatch,
               viewModel.messages.isEmpty, viewModel.pendingInteraction == nil,
               !(AppSettings.shared.isWeChatHoldToTalkEnabled && AppSettings.shared.wechatVoiceBarActive && viewModel.inputText.isEmpty) else {
@@ -1263,6 +1313,8 @@ extension ChatView {
         guard !isPoppingBack else { return }
         isPoppingBack = true
         autoFocusTask?.cancel()
+        initialWindowExpandTask?.cancel()
+        initialWindowExpandTask = nil
         pendingLaunchActionTask?.cancel()
         activeTurnJumpTask?.cancel()
         modelLongPressTipTask?.cancel()
@@ -1352,6 +1404,8 @@ extension ChatView {
         scrollHUD.stepperHideTask?.cancel()
         scrollHUD.stepperHideTask = nil
         autoFocusTask?.cancel()
+        initialWindowExpandTask?.cancel()
+        initialWindowExpandTask = nil
         pendingLaunchActionTask?.cancel()
         modelLongPressTipTask?.cancel()
         favoriteModelsTipTask?.cancel()
@@ -1390,6 +1444,8 @@ extension ChatView {
                 }
                 if activeHUD.isUserDragging { activeHUD.isUserDragging = false }
                 if activeHUD.isScrollMoving { activeHUD.isScrollMoving = false }
+                _ = activeHUD.endGestureFreeze()
+                activeHUD.pendingRefillCompensation = nil
                 if activeHUD.lastKeyboardOverlapHeight != 0 { activeHUD.lastKeyboardOverlapHeight = 0 }
                 if activeTurnJumpTask != nil { activeTurnJumpTask = nil }
                 if jumpTransitionDimmed { jumpTransitionDimmed = false }

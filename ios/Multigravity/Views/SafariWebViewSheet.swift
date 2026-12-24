@@ -213,7 +213,7 @@ private final class OpenInDefaultBrowserActivity: UIActivity {
     }
 
     override var activityType: UIActivity.ActivityType? {
-        UIActivity.ActivityType("com.ghsaimo.antigravity.openInDefaultBrowser")
+        UIActivity.ActivityType("com.chuxijin.multiagent.openInDefaultBrowser")
     }
 
     override var activityTitle: String? {

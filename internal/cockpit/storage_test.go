@@ -84,3 +84,167 @@ func TestStorage_RoundtripEncryptionAndDecryption(t *testing.T) {
 		t.Fatalf("account ID mismatch: got %q", decryptedByEmail.ID)
 	}
 }
+
+func TestStorage_SaveAccountDetailPreservesUnknownCockpitFields(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("COCKPIT_DATA_DIR", tmpDir)
+
+	rawKey := make([]byte, 32)
+	_, _ = rand.Read(rawKey)
+	if err := os.WriteFile(filepath.Join(tmpDir, storageKeyFile), []byte(base64.StdEncoding.EncodeToString(rawKey)), 0600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmpDir, "accounts"), 0700); err != nil {
+		t.Fatalf("mkdir accounts: %v", err)
+	}
+
+	// Seed a plaintext account file containing rich Cockpit Tools v1.6 metadata.
+	seed := `{
+  "id": "acc-rich",
+  "email": "rich@example.com",
+  "name": "Rich User",
+  "tags": ["pro", "work"],
+  "notes": "primary account",
+  "protected_models": ["gemini-4-neon"],
+  "egress_proxy_url": "socks5://127.0.0.1:1080",
+  "usage_updated_at": 1798000000,
+  "disabled": false,
+  "created_at": 1700000000,
+  "last_used": 1797999999,
+  "token": {
+    "access_token": "old-access",
+    "refresh_token": "1//old-refresh",
+    "expiry_timestamp": 1700003600,
+    "expires_in": 3600,
+    "token_type": "Bearer",
+    "email": "rich@example.com",
+    "oauth_client_key": "antigravity_enterprise",
+    "custom_vendor_field": "keep-me"
+  }
+}`
+	accPath := filepath.Join(tmpDir, "accounts", "acc-rich.json")
+	if err := os.WriteFile(accPath, []byte(seed), 0600); err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+
+	detail, err := DecryptAccountByExactID("acc-rich")
+	if err != nil {
+		t.Fatalf("DecryptAccountByExactID: %v", err)
+	}
+	detail.Token.AccessToken = "new-access"
+	detail.Token.ExpiryTimestamp = 2000000000
+	if err := SaveAccountDetail(detail); err != nil {
+		t.Fatalf("SaveAccountDetail: %v", err)
+	}
+
+	key, err := GetStorageKey()
+	if err != nil {
+		t.Fatalf("GetStorageKey: %v", err)
+	}
+	merged, ok := decryptRawAccountMap(accPath, key)
+	if !ok {
+		t.Fatalf("expected encrypted account file to decrypt back to JSON map")
+	}
+	if merged["notes"] != "primary account" {
+		t.Fatalf("notes lost on save: %v", merged["notes"])
+	}
+	if merged["egress_proxy_url"] != "socks5://127.0.0.1:1080" {
+		t.Fatalf("egress_proxy_url lost on save: %v", merged["egress_proxy_url"])
+	}
+	tags, _ := merged["tags"].([]any)
+	if len(tags) != 2 || tags[0] != "pro" || tags[1] != "work" {
+		t.Fatalf("tags lost on save: %#v", merged["tags"])
+	}
+	tokMap, _ := merged["token"].(map[string]any)
+	if tokMap["access_token"] != "new-access" {
+		t.Fatalf("access_token not updated: %v", tokMap["access_token"])
+	}
+	if tokMap["email"] != "rich@example.com" || tokMap["custom_vendor_field"] != "keep-me" {
+		t.Fatalf("token extra fields lost on save: %#v", tokMap)
+	}
+	if tokMap["oauth_client_key"] != "antigravity_enterprise" {
+		t.Fatalf("oauth_client_key lost on save: %v", tokMap["oauth_client_key"])
+	}
+}
+
+func TestStorage_GrantedScopesStringAndArrayCompatibility(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("COCKPIT_DATA_DIR", tmpDir)
+
+	rawKey := make([]byte, 32)
+	_, _ = rand.Read(rawKey)
+	if err := os.WriteFile(filepath.Join(tmpDir, storageKeyFile), []byte(base64.StdEncoding.EncodeToString(rawKey)), 0600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(tmpDir, "accounts"), 0700); err != nil {
+		t.Fatalf("mkdir accounts: %v", err)
+	}
+
+	// Real Cockpit Tools v1.6 format: granted_scopes is a space-delimited JSON string (Rust Option<String>).
+	unifiedSeed := `{
+  "id": "antigravity_fb74798e739e5979cef685d79eb0e7cd",
+  "email": "unified-user@gmail.com",
+  "name": "Unified User",
+  "disabled": false,
+  "created_at": 1790000000,
+  "last_used": 1798000000,
+  "token": {
+    "access_token": "ya29.unified-old",
+    "refresh_token": "1//unified-refresh",
+    "expiry_timestamp": 1798003600,
+    "expires_in": 3600,
+    "token_type": "Bearer",
+    "email": null,
+    "oauth_client_key": "antigravity_unified",
+    "granted_scopes": "openid https://www.googleapis.com/auth/flexible-api https://www.googleapis.com/auth/userinfo.email"
+  }
+}`
+	unifiedPath := filepath.Join(tmpDir, "accounts", "antigravity_fb74798e739e5979cef685d79eb0e7cd.json")
+	if err := os.WriteFile(unifiedPath, []byte(unifiedSeed), 0600); err != nil {
+		t.Fatalf("seed unified account: %v", err)
+	}
+
+	detail, err := DecryptAccountByExactID("antigravity_fb74798e739e5979cef685d79eb0e7cd")
+	if err != nil {
+		t.Fatalf("DecryptAccountByExactID failed for Cockpit Tools string granted_scopes: %v", err)
+	}
+	if len(detail.Token.GrantedScopes) != 3 {
+		t.Fatalf("expected 3 parsed scopes, got %v", detail.Token.GrantedScopes)
+	}
+	authMeta := classifyCockpitTokenAuth(detail.Token.OAuthClientKey, detail.Token.IDToken, detail.Token.IsGCPToS, detail.Token.GrantedScopes, false)
+	if !authMeta.Unified || !authMeta.UseCloudClient {
+		t.Fatalf("expected unified classification for Cockpit Tools string granted_scopes, got %+v", authMeta)
+	}
+
+	// SaveAccountDetail must re-serialize granted_scopes as a space-delimited JSON string so Cockpit Tools (Rust serde) still parses it.
+	detail.Token.AccessToken = "ya29.unified-new"
+	if err := SaveAccountDetail(detail); err != nil {
+		t.Fatalf("SaveAccountDetail: %v", err)
+	}
+	key, err := GetStorageKey()
+	if err != nil {
+		t.Fatalf("GetStorageKey: %v", err)
+	}
+	saved, ok := decryptRawAccountMap(unifiedPath, key)
+	if !ok {
+		t.Fatalf("decryptRawAccountMap failed after save")
+	}
+	tokMap, _ := saved["token"].(map[string]any)
+	scopeStr, isString := tokMap["granted_scopes"].(string)
+	if !isString || scopeStr != "openid https://www.googleapis.com/auth/flexible-api https://www.googleapis.com/auth/userinfo.email" {
+		t.Fatalf("expected granted_scopes saved as canonical space-delimited string, got (%T) %#v", tokMap["granted_scopes"], tokMap["granted_scopes"])
+	}
+
+	// Also accept JSON array and null forms on unmarshal.
+	var arrScopes CockpitScopeList
+	if err := json.Unmarshal([]byte(`["openid", "https://www.googleapis.com/auth/aicode https://www.googleapis.com/auth/cclog"]`), &arrScopes); err != nil {
+		t.Fatalf("unmarshal array scopes: %v", err)
+	}
+	if len(arrScopes) != 3 || arrScopes[1] != "https://www.googleapis.com/auth/aicode" {
+		t.Fatalf("unexpected array scopes: %v", arrScopes)
+	}
+	var nullScopes CockpitScopeList
+	if err := json.Unmarshal([]byte(`null`), &nullScopes); err != nil || nullScopes != nil {
+		t.Fatalf("expected nil for null scopes, got err=%v val=%v", err, nullScopes)
+	}
+}

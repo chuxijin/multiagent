@@ -322,6 +322,14 @@
       "ios": "supported",
       "android": "supported"
     },
+    "/gateway/auto-compact/trigger": {
+      "category": "ai_assist",
+      "desktop_web": "exempt",
+      "web_pwa": "exempt",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Authenticated mobile push notification quick-action trigger; Desktop and Web PWA users trigger /compact directly or via automatic watcher dispatch."
+    },
     "/gateway/artifacts/snapshots": {
       "category": "artifacts",
       "desktop_web": "native_upstream",
@@ -656,6 +664,22 @@
       "android": "exempt",
       "note": "Combined, ETag-cached Desktop Web enhancement script bundle served exclusively to Desktop Web."
     },
+    "/gateway/dev-preview": {
+      "category": "browser_agent",
+      "desktop_web": "native_upstream",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Reverse-proxies allowlisted loopback localhost dev server ports (HTTP + WebSocket HMR) over direct LAN or E2EE relay for mobile & PWA live frontend preview."
+    },
+    "/gateway/dev-preview/ports": {
+      "category": "browser_agent",
+      "desktop_web": "native_upstream",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Probes allowlisted host localhost dev server ports and reports active framework/title metadata to mobile & PWA clients."
+    },
     "/gateway/diagnostics/client-reports": {
       "category": "diagnostics",
       "desktop_web": "exempt",
@@ -812,6 +836,22 @@
       "ios": "supported",
       "android": "supported",
       "note": "Desktop Web has native Git panel."
+    },
+    "/gateway/github/actions/runs": {
+      "category": "git",
+      "desktop_web": "exempt",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Inline GitHub Actions CI live progress cards for mobile and Web PWA; Desktop Web relies on native IDE/terminal workflows."
+    },
+    "/gateway/github/actions/watch": {
+      "category": "git",
+      "desktop_web": "exempt",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Background CI run completion notification subscription for mobile and Web PWA push channels."
     },
     "/gateway/github/pull-requests": {
       "category": "git",
@@ -1323,6 +1363,14 @@
       "ios": "supported",
       "android": "supported",
       "note": "Remote/auto Antigravity upstream launch on error recovery (added in v1.3.1)."
+    },
+    "/gateway/upstream/stop": {
+      "category": "gateway",
+      "desktop_web": "exempt",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Opt-in (MGY_ALLOW_REMOTE_STOP=1) graceful remote quit of Antigravity Desktop / managed CLI from Settings (Issue #203)."
     },
     "/gateway/voice/settings": {
       "category": "voice",

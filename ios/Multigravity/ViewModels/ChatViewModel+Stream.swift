@@ -175,6 +175,10 @@ extension ChatViewModel {
         }
     }
 
+    static func isRunningCascadeStatus(_ status: String?) -> Bool {
+        status == "CASCADE_RUN_STATUS_RUNNING" || status == "CASCADE_RUN_STATUS_BUSY"
+    }
+
     /// Coalesce high-frequency streaming `update` frames to at most once per 50ms (~20Hz; `PacedAgentRow`
     /// already interpolates text at 60Hz via CADisplayLink) and strictly at most once per CoreAnimation
     /// VSync display frame via `StreamDisplayLinkFence`, preventing multiple `messages` mutations in one
@@ -189,7 +193,7 @@ extension ChatViewModel {
             || payload.hasError == true
             || payload.status == "CASCADE_RUN_STATUS_ERROR"
             || payload.pendingInteraction != nil
-            || payload.status != "CASCADE_RUN_STATUS_RUNNING"
+            || !Self.isRunningCascadeStatus(payload.status)
             || self.messages.isEmpty
         streamFrameFence.enqueue(payload, isUrgent: isUrgent)
     }
@@ -344,6 +348,10 @@ extension ChatViewModel {
         let incomingSides = payload.sideQuestions ?? []
         if self.sideQuestions != incomingSides {
             self.sideQuestions = incomingSides
+        }
+        let incomingCIRuns = payload.ciRuns ?? []
+        if self.ciRuns != incomingCIRuns {
+            self.ciRuns = incomingCIRuns
         }
         
         if let title = payload.title?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -646,14 +654,15 @@ extension ChatViewModel {
         
         let statusString: String
         let isStreamError: Bool
-        if payload.status == "CASCADE_RUN_STATUS_RUNNING" {
+        let hasActiveIncomingInteraction = (payload.pendingInteraction != nil) && !self.interactionDismissed
+        if Self.isRunningCascadeStatus(payload.status) {
             if !self.isRunning { self.isRunning = true }
             if self.hasError { self.hasError = false }
             if self.trajectoryErrorMessage != nil { self.trajectoryErrorMessage = nil }
             isStreamError = false
-            statusString = "CASCADE_RUN_STATUS_RUNNING"
+            statusString = payload.status ?? "CASCADE_RUN_STATUS_RUNNING"
         } else {
-            isStreamError = payload.hasError == true || payload.status == "CASCADE_RUN_STATUS_ERROR" || latestEndedInError
+            isStreamError = payload.hasError == true || payload.status == "CASCADE_RUN_STATUS_ERROR" || (latestEndedInError && !hasActiveIncomingInteraction)
             if self.hasError != isStreamError { self.hasError = isStreamError }
             if isStreamError {
                 let errMsg = payload.errorMessage ?? latestTurn.last(where: { $0.isError })?.content
@@ -664,7 +673,7 @@ extension ChatViewModel {
                 statusString = "CASCADE_RUN_STATUS_ERROR"
             } else {
                 statusString = payload.status ?? (previouslyRunning ? "CASCADE_RUN_STATUS_RUNNING" : "CASCADE_RUN_STATUS_DONE")
-                if statusString == "CASCADE_RUN_STATUS_RUNNING" {
+                if Self.isRunningCascadeStatus(statusString) {
                     if !self.isRunning { self.isRunning = true }
                 } else if !self.isAwaitingResponse {
                     if self.isRunning { self.isRunning = false }
@@ -695,14 +704,14 @@ extension ChatViewModel {
                 if hasAgentResponse || hasErrorResponse {
                     self.isAwaitingResponse = false
                     self.awaitingResponseSince = nil
-                    if statusString != "CASCADE_RUN_STATUS_RUNNING" {
+                    if !Self.isRunningCascadeStatus(statusString) {
                         if self.isRunning { self.isRunning = false }
                         if let cp = payload.canProceed {
                             self.updateProceedState(canProceed: cp && !self.proceedDismissed, artifactUri: payload.proceedArtifactUri)
                         }
                     }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                } else if statusString != "CASCADE_RUN_STATUS_RUNNING" && !subsequent.isEmpty {
+                } else if !Self.isRunningCascadeStatus(statusString) && !subsequent.isEmpty {
                     self.isAwaitingResponse = false
                     self.awaitingResponseSince = nil
                     if self.isRunning { self.isRunning = false }
@@ -718,13 +727,14 @@ extension ChatViewModel {
             }
         }
         
-        
-        if self.isRunning && !self.interactionDismissed {
+        // Trust gateway-filtered pendingInteraction independently of isRunning so
+        // WAITING_FOR_USER / BUSY / non-RUNNING waiting frames never wipe active approval cards.
+        if !self.interactionDismissed && !isStreamError {
             let prevInteraction = self.pendingInteraction
             if prevInteraction != payload.pendingInteraction {
                 self.pendingInteraction = payload.pendingInteraction
                 if let incoming = payload.pendingInteraction,
-                   prevInteraction?.stepIndex != incoming.stepIndex || prevInteraction?.type != incoming.type,
+                   prevInteraction?.stepIndex != incoming.stepIndex || prevInteraction?.type != incoming.type || prevInteraction?.sourceCascadeId != incoming.sourceCascadeId,
                    self.parentConversationId == nil,
                    !self.cascadeId.isEmpty,
                    Self.activeCascadeId == self.cascadeId {
@@ -878,6 +888,7 @@ extension ChatViewModel {
         do {
             try await apiClient.submitInteraction(
                 cascadeId: cascadeId,
+                sourceCascadeId: interaction.sourceCascadeId,
                 trajectoryId: interaction.trajectoryId,
                 stepIndex: interaction.stepIndex,
                 type: interaction.type,
@@ -923,6 +934,7 @@ extension ChatViewModel {
         do {
             try await apiClient.submitInteraction(
                 cascadeId: cascadeId,
+                sourceCascadeId: interaction.sourceCascadeId,
                 trajectoryId: interaction.trajectoryId,
                 stepIndex: interaction.stepIndex,
                 type: interaction.type,
@@ -983,10 +995,13 @@ extension ChatViewModel {
                     guard ConnectionManager.shared.isVpnActive, !ConnectionManager.shared.isDirectWifi else {
                         return false
                     }
-                    guard let lanKey = NetworkStatus.normalizedEndpointKey(settings.lanServerURL) else {
+                    let hasDirectCandidate = (NetworkStatus.normalizedEndpointKey(settings.lanServerURL) != nil)
+                        || (settings.customServerURL.map { NetworkTransport.isLocalOrPrivateHost($0) } ?? false)
+                    guard hasDirectCandidate else {
                         return false
                     }
-                    return NetworkStatus.normalizedEndpointKey(settings.activeServerURL) != lanKey
+                    let activeIsPrivateDirect = settings.activeServerURL.map { NetworkTransport.isLocalOrPrivateHost($0) } ?? false
+                    return !activeIsPrivateDirect
                 }()
                 if probeStale || needsVpnLanCheck || (!cascadeId.isEmpty && streamClient.status != .connected) {
                     Task {

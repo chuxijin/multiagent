@@ -175,6 +175,17 @@ func TestCleanCodexUserMessageDecodesEscapedLineBreaks(t *testing.T) {
 	}
 }
 
+func TestNormalizeCodexFileCitation(t *testing.T) {
+	raw := `查看结果 :codex-file-citation{path="D:/100 Work/output/浙江行测A卷-手写作答.pdf" purpose="output"}`
+	got := normalizeCodexMarkdownLinks(raw)
+	if strings.Contains(got, ":codex-file-citation") {
+		t.Fatalf("Codex citation tag leaked into rendered text: %q", got)
+	}
+	if !strings.Contains(got, `[下载 浙江行测A卷-手写作答.pdf](file:///D:/100%20Work/output/浙江行测A卷-手写作答.pdf)`) {
+		t.Fatalf("Codex citation was not converted to a file link: %q", got)
+	}
+}
+
 func TestCodexMobileRPC(t *testing.T) {
 	calls := make(chan map[string]any, 12)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

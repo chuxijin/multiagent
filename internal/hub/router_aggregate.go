@@ -189,6 +189,11 @@ func (h *Hub) handleAggregatedStatus(w http.ResponseWriter, r *http.Request, loc
 			out.LaunchState = ""
 		}
 	}
+	// Multi-node / headless / dual-upstream aggregated status never advertises unscoped remote stop
+	// so clients cannot accidentally quit Antigravity on an unintended host or upstream.
+	out.CanStopUpstream = false
+	out.StopTarget = ""
+	out.StopState = ""
 	if hasSummary || wantSummary {
 		out.Summary = aggSummary
 	}
@@ -558,7 +563,14 @@ func (h *Hub) handleAggregatedTrajectories(w http.ResponseWriter, r *http.Reques
 	totalArchivedCount := 0
 
 	// Batch all cascade/workspace/project indexing across all sources under ONE indexMu.Lock().
+	// Precompute activeNodes and per-node prefix flags outside indexMu so store.mu is never acquired under indexMu.
 	activeNodes := h.activeNodeSetSnapshot()
+	prefixNode := make(map[string]bool, len(results))
+	for _, res := range results {
+		if res.ok {
+			prefixNode[res.nodeID] = h.shouldPrefixNode(res.nodeID)
+		}
+	}
 	h.indexMu.Lock()
 	for _, res := range results {
 		if !res.ok {
@@ -567,8 +579,9 @@ func (h *Hub) handleAggregatedTrajectories(w http.ResponseWriter, r *http.Reques
 		if res.archivedCount != nil {
 			totalArchivedCount += *res.archivedCount
 		}
+		shouldPrefix := prefixNode[res.nodeID]
 		for cid, summary := range res.summaries {
-			if summary == nil {
+			if summary == nil || isHubSummarySubagent(summary) {
 				continue
 			}
 			if !h.indexSummaryMetadataLocked(cid, summary, res.nodeID, activeNodes) {
@@ -588,7 +601,7 @@ func (h *Hub) handleAggregatedTrajectories(w http.ResponseWriter, r *http.Reques
 				}
 			}
 
-			if h.shouldPrefixNode(res.nodeID) {
+			if shouldPrefix {
 				curWS, _ := summary["workspaceName"].(string)
 				summary["workspaceName"] = prefixWorkspaceWithNode(res.nodeName, curWS)
 			}
@@ -647,12 +660,50 @@ func isHubSummaryArchived(summary map[string]any) bool {
 	return false
 }
 
+func isHubSummaryHiddenSourceMeta(sm map[string]any) bool {
+	if len(sm) == 0 {
+		return false
+	}
+	if b, _ := sm["hideFromConversationList"].(bool); b {
+		return true
+	}
+	if b, _ := sm["hide_from_conversation_list"].(bool); b {
+		return true
+	}
+	for _, k := range []string{"cliInvocationMode", "cli_invocation_mode"} {
+		switch v := sm[k].(type) {
+		case string:
+			up := strings.ToUpper(strings.TrimSpace(v))
+			if up == "CLI_INVOCATION_MODE_PRINT" || up == "CLI_INVOCATION_MODE_STREAM_JSON" || up == "PRINT" || up == "STREAM_JSON" {
+				return true
+			}
+		case float64:
+			if int(v) == 1 || int(v) == 2 {
+				return true
+			}
+		}
+	}
+	if payload, ok := sm["payload"].(map[string]any); ok && payload != nil {
+		return isHubSummaryHiddenSourceMeta(payload)
+	}
+	return false
+}
+
 func isHubSummarySubagent(summary map[string]any) bool {
 	if summary == nil {
 		return false
 	}
 	if isSQ, _ := summary["isSideQuestion"].(bool); isSQ {
 		return false
+	}
+	if b, _ := summary["hideFromConversationList"].(bool); b {
+		return true
+	}
+	if src, ok := summary["source"].(string); ok {
+		up := strings.ToUpper(strings.TrimSpace(src))
+		if up == "CORTEX_TRAJECTORY_SOURCE_SUBAGENT" || up == "SUBAGENT" {
+			return true
+		}
 	}
 	if parent, _ := summary["parentConversationId"].(string); strings.TrimSpace(parent) != "" {
 		return true
@@ -672,6 +723,25 @@ func isHubSummarySubagent(summary map[string]any) bool {
 		}
 		if meta["subagentSpec"] != nil || meta["agentScript"] != nil {
 			return true
+		}
+		if sm, ok := meta["sourceMetadata"].(map[string]any); ok && isHubSummaryHiddenSourceMeta(sm) {
+			return true
+		}
+		if src, ok := summary["source"].(string); ok {
+			upSrc := strings.ToUpper(strings.TrimSpace(src))
+			if upSrc == "CORTEX_TRAJECTORY_SOURCE_CLI" || upSrc == "CLI" {
+				switch im := meta["interactionMode"].(type) {
+				case string:
+					upIM := strings.ToUpper(strings.TrimSpace(im))
+					if upIM == "INTERACTION_MODE_NON_INTERACTIVE" || upIM == "NON_INTERACTIVE" {
+						return true
+					}
+				case float64:
+					if int(im) == 2 {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
@@ -965,17 +1035,24 @@ func (h *Hub) handleAggregatedArchivedConversations(w http.ResponseWriter, r *ht
 	items := make([]mergedArchivedItem, 0, perNodeLimit)
 	totalAcrossNodes := 0
 	seen := make(map[string]bool)
+	activeNodes := h.activeNodeSetSnapshot()
+	prefixNode := make(map[string]bool, len(results))
+	for _, res := range results {
+		prefixNode[res.nodeID] = h.shouldPrefixNode(res.nodeID)
+	}
+	h.indexMu.Lock()
 	for _, res := range results {
 		totalAcrossNodes += res.total
+		shouldPrefix := prefixNode[res.nodeID]
 		for cid, summary := range res.summaries {
 			if summary == nil || seen[cid] {
 				continue
 			}
-			if !h.indexCascade(cid, res.nodeID) {
+			if !h.indexCascadeLocked(cid, res.nodeID, activeNodes) {
 				continue
 			}
 			seen[cid] = true
-			if h.shouldPrefixNode(res.nodeID) {
+			if shouldPrefix {
 				curWS, _ := summary["workspaceName"].(string)
 				summary["workspaceName"] = prefixWorkspaceWithNode(res.nodeName, curWS)
 			}
@@ -993,6 +1070,16 @@ func (h *Hub) handleAggregatedArchivedConversations(w http.ResponseWriter, r *ht
 			}
 			items = append(items, mergedArchivedItem{id: cid, summary: summary, sortTS: ts})
 		}
+	}
+	h.indexMu.Unlock()
+	if len(seen) > 0 {
+		h.probeMu.Lock()
+		if len(h.probeNeg) > 0 {
+			for cid := range seen {
+				delete(h.probeNeg, strings.TrimSpace(cid))
+			}
+		}
+		h.probeMu.Unlock()
 	}
 
 	sort.Slice(items, func(i, j int) bool {

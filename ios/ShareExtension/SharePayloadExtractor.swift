@@ -10,7 +10,7 @@ import UniformTypeIdentifiers
 /// symlink, regular-file (`S_IFREG`), and memory/size-cap invariants.
 nonisolated enum SharePayloadExtractor {
     private static let logger = Logger(
-        subsystem: Bundle.main.bundleIdentifier ?? "com.ghsaimo.antigravity.ShareExtension",
+        subsystem: Bundle.main.bundleIdentifier ?? "com.chuxijin.multiagent.ShareExtension",
         category: "ShareExtension"
     )
 

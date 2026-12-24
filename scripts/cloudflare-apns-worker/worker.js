@@ -12,6 +12,8 @@
  */
 
 const WORKER_VERSION = "1.4.0";
+const TEXT_ENCODER = new TextEncoder();
+const TEXT_DECODER = new TextDecoder();
 const APNS_PROD_HOST = "https://api.push.apple.com";
 const APNS_SANDBOX_HOST = "https://api.sandbox.push.apple.com";
 const FCM_DEFAULT_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -29,6 +31,35 @@ const SAFE_APP_SCHEME_RE = /^(?:agy|antigravity|multigravity):\/\/[A-Za-z0-9._~:
 const SAFE_BG_ACTION_RE = /^[a-z0-9][a-z0-9_.-]{0,63}$/i;
 const SAFE_FCM_DATA_KEY_RE = /^[A-Za-z0-9_.-]{1,64}$/;
 const SAFE_COLLAPSE_KEY_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const MAX_RAW_COLLAPSE_ID_BYTES = 256;
+
+async function normalizeAPNsCollapseId(raw) {
+  if (raw === undefined || raw === null || raw === "") {
+    return { ok: true, value: "" };
+  }
+  const str = String(raw);
+  if (CONTROL_CHAR_RE.test(str)) {
+    return { ok: false, value: "" };
+  }
+  const trimmed = str.trim();
+  if (!trimmed) {
+    return { ok: true, value: "" };
+  }
+  const encoded = TEXT_ENCODER.encode(trimmed);
+  if (encoded.byteLength > MAX_RAW_COLLAPSE_ID_BYTES) {
+    return { ok: false, value: "" };
+  }
+  if (SAFE_COLLAPSE_KEY_RE.test(trimmed)) {
+    return { ok: true, value: trimmed };
+  }
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", encoded));
+  let hex = "";
+  for (let i = 0; i < 16; i++) {
+    hex += digest[i].toString(16).padStart(2, "0");
+  }
+  return { ok: true, value: `norm-${hex}` };
+}
 
 // Isolate-level in-memory cache (zero persistence, zero PII)
 let cachedSigningKey = null;
@@ -42,6 +73,12 @@ let cachedFCMKeyFingerprint = "";
 let cachedFCMAccessToken = "";
 let cachedFCMAccessTokenExpiresAt = 0;
 let inflightFCMRefresh = null;
+
+// Isolate-level parsed config caches (avoids JSON.parse(FIREBASE_SERVICE_ACCOUNT_JSON) on every FCM push)
+let cachedFCMConfigRaw = "";
+let cachedFCMConfigParsed = null;
+let cachedAPNsConfigKey = "";
+let cachedAPNsConfigObj = null;
 
 // Per-token coalescing & tiered rate limits
 const TOKEN_THROTTLE_MAX_ENTRIES = 2000;
@@ -212,15 +249,25 @@ function newTokenEntry(now) {
   };
 }
 
-async function sha256Hex(str) {
-  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(str));
-  return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+// Fast non-reversible 64-bit dual FNV-1a hash for ephemeral in-memory throttle keys
+// (avoids async WebCrypto SHA-256 + TextEncoder allocation on every single push request).
+function fastTokenKeyHash(str) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x050c5d1f;
+  for (let i = 0; i < str.length; i++) {
+    const c = str.charCodeAt(i);
+    h1 ^= c;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= c ^ (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return (h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0");
 }
 
 async function readRequestTextLimited(request, maxBytes) {
   if (!request.body || typeof request.body.getReader !== "function") {
     const text = await request.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) {
+    if (TEXT_ENCODER.encode(text).byteLength > maxBytes) {
       return { tooLarge: true, text: "" };
     }
     return { tooLarge: false, text };
@@ -243,19 +290,25 @@ async function readRequestTextLimited(request, maxBytes) {
   } finally {
     try { reader.releaseLock(); } catch {}
   }
+  if (chunks.length === 0) {
+    return { tooLarge: false, text: "" };
+  }
+  if (chunks.length === 1) {
+    return { tooLarge: false, text: TEXT_DECODER.decode(chunks[0]) };
+  }
   const combined = new Uint8Array(totalBytes);
   let offset = 0;
   for (const c of chunks) {
     combined.set(c, offset);
     offset += c.byteLength;
   }
-  return { tooLarge: false, text: new TextDecoder().decode(combined) };
+  return { tooLarge: false, text: TEXT_DECODER.decode(combined) };
 }
 
 async function checkTokenThrottle(rawToken, event, priority, dedupSig = "", keyPrefix = "") {
   const now = Date.now();
   const kind = keyPrefix || (event === "alert" ? "a" : event === "background" ? "bg" : "la");
-  const digest = await sha256Hex(rawToken);
+  const digest = fastTokenKeyHash(rawToken);
   const key = `${kind}:${digest}`;
   if (!tokenThrottleMap.has(key)) {
     evictMapFIFO(tokenThrottleMap, TOKEN_THROTTLE_MAX_ENTRIES, TOKEN_ENTRY_IDLE_EVICT_MS, now);
@@ -438,10 +491,9 @@ async function verifyOptionalRelayAuth(request, env) {
   if (!match || !match[1]) {
     return false;
   }
-  const enc = new TextEncoder();
   const [da, db] = await Promise.all([
-    crypto.subtle.digest("SHA-256", enc.encode(match[1].trim())),
-    crypto.subtle.digest("SHA-256", enc.encode(requiredSecret)),
+    crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(match[1].trim())),
+    crypto.subtle.digest("SHA-256", TEXT_ENCODER.encode(requiredSecret)),
   ]);
   if (typeof crypto.subtle.timingSafeEqual === "function") {
     return crypto.subtle.timingSafeEqual(da, db);
@@ -552,6 +604,13 @@ export default {
   },
 };
 
+function resolveAPNsTopic(bundleId, rawSuffix) {
+  const suffix = String(rawSuffix || "").trim().toLowerCase();
+  if (suffix === "") return bundleId;
+  if (suffix === ".watchkitapp") return `${bundleId}.watchkitapp`;
+  return null;
+}
+
 async function handleAlertPush(body, env, clientIP) {
   const apnsEnv = normalizeAPNsEnv(body.env);
   const cfg = readAPNsConfig(env);
@@ -561,12 +620,13 @@ async function handleAlertPush(body, env, clientIP) {
 
   const deviceToken = String(body.device_token || "").trim().toLowerCase();
   if (!HEX_TOKEN_RE.test(deviceToken)) {
-    return jsonResponse({ ok: false, error: "invalid device_token" }, 400);
+    return jsonResponse({ ok: false, status: 400, error: "invalid device_token", reason: "BadDeviceToken", source: "relay", unregistered: true }, 400);
   }
-  const alertCollapseId = body.collapse_id ? String(body.collapse_id).trim() : "";
-  if (alertCollapseId && !SAFE_COLLAPSE_KEY_RE.test(alertCollapseId)) {
+  const normAlertCollapse = await normalizeAPNsCollapseId(body.collapse_id);
+  if (!normAlertCollapse.ok) {
     return jsonResponse({ ok: false, error: "invalid collapse_id" }, 400);
   }
+  const alertCollapseId = normAlertCollapse.value;
 
   const title = String(body.title || "").trim();
   const bodyText = String(body.body || "").trim();
@@ -637,14 +697,19 @@ async function handleAlertPush(body, env, clientIP) {
   }
 
   const payloadStr = JSON.stringify(apnsPayload);
-  if (new TextEncoder().encode(payloadStr).byteLength > MAX_APNS_PAYLOAD_BYTES) {
+  if (TEXT_ENCODER.encode(payloadStr).byteLength > MAX_APNS_PAYLOAD_BYTES) {
     return jsonResponse({ ok: false, error: "apns payload exceeds 4KB limit" }, 400);
+  }
+
+  const apnsTopic = resolveAPNsTopic(cfg.bundleId, body.topic_suffix);
+  if (!apnsTopic) {
+    return jsonResponse({ ok: false, error: "disallowed topic_suffix" }, 400);
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
   const extraHeaders = {
     "apns-push-type": "alert",
-    "apns-topic": cfg.bundleId,
+    "apns-topic": apnsTopic,
     "apns-priority": "10",
     "apns-expiration": String(nowSec + APNS_TTL_ALERT_SEC),
   };
@@ -668,7 +733,7 @@ async function handleBackgroundPush(body, env, clientIP) {
 
   const deviceToken = String(body.device_token || "").trim().toLowerCase();
   if (!HEX_TOKEN_RE.test(deviceToken)) {
-    return jsonResponse({ ok: false, error: "invalid device_token" }, 400);
+    return jsonResponse({ ok: false, status: 400, error: "invalid device_token", reason: "BadDeviceToken", source: "relay", unregistered: true }, 400);
   }
 
   const action = String(body.action || "").trim();
@@ -677,10 +742,11 @@ async function handleBackgroundPush(body, env, clientIP) {
   }
 
   const bgCascadeId = body.cascade_id ? String(body.cascade_id).trim().slice(0, 128) : "";
-  const bgCollapseId = body.collapse_id ? String(body.collapse_id).trim() : "";
-  if (bgCollapseId && !SAFE_COLLAPSE_KEY_RE.test(bgCollapseId)) {
+  const normBgCollapse = await normalizeAPNsCollapseId(body.collapse_id);
+  if (!normBgCollapse.ok) {
     return jsonResponse({ ok: false, error: "invalid collapse_id" }, 400);
   }
+  const bgCollapseId = normBgCollapse.value;
   const bgSig = `${action}|${bgCascadeId}|${bgCollapseId}`;
 
   if (
@@ -731,14 +797,19 @@ async function handleBackgroundPush(body, env, clientIP) {
   }
 
   const payloadStr = JSON.stringify(apnsPayload);
-  if (new TextEncoder().encode(payloadStr).byteLength > MAX_APNS_PAYLOAD_BYTES) {
+  if (TEXT_ENCODER.encode(payloadStr).byteLength > MAX_APNS_PAYLOAD_BYTES) {
     return jsonResponse({ ok: false, error: "apns payload exceeds 4KB limit" }, 400);
+  }
+
+  const apnsTopic = resolveAPNsTopic(cfg.bundleId, body.topic_suffix);
+  if (!apnsTopic) {
+    return jsonResponse({ ok: false, error: "disallowed topic_suffix" }, 400);
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
   const extraHeaders = {
     "apns-push-type": "background",
-    "apns-topic": cfg.bundleId,
+    "apns-topic": apnsTopic,
     "apns-priority": "5",
     "apns-expiration": String(nowSec + APNS_TTL_BACKGROUND_SEC),
   };
@@ -762,19 +833,23 @@ async function handleLiveActivityPush(body, env, clientIP) {
 
   const pushToken = String(body.push_token || "").trim().toLowerCase();
   if (!HEX_TOKEN_RE.test(pushToken)) {
-    return jsonResponse({ ok: false, error: "invalid push_token" }, 400);
+    return jsonResponse({ ok: false, status: 400, error: "invalid push_token", reason: "BadDeviceToken", source: "relay", unregistered: true }, 400);
   }
 
   const event = String(body.event || "").trim().toLowerCase();
   if (event !== "start" && event !== "update" && event !== "end") {
     return jsonResponse({ ok: false, error: "event must be start, update, or end" }, 400);
   }
-  const laCollapseId = event !== "start" && body.collapse_id ? String(body.collapse_id).trim() : "";
-  if (laCollapseId && !SAFE_COLLAPSE_KEY_RE.test(laCollapseId)) {
-    return jsonResponse({ ok: false, error: "invalid collapse_id" }, 400);
+  let laCollapseId = "";
+  if (event !== "start") {
+    const normLaCollapse = await normalizeAPNsCollapseId(body.collapse_id);
+    if (!normLaCollapse.ok) {
+      return jsonResponse({ ok: false, error: "invalid collapse_id" }, 400);
+    }
+    laCollapseId = normLaCollapse.value;
   }
 
-  if (!body.content_state || typeof body.content_state !== "object") {
+  if (!body.content_state || typeof body.content_state !== "object" || Array.isArray(body.content_state)) {
     return jsonResponse({ ok: false, error: "content_state object is required" }, 400);
   }
 
@@ -791,7 +866,7 @@ async function handleLiveActivityPush(body, env, clientIP) {
 
   if (event === "start") {
     const attributesType = String(body.attributes_type || "").trim();
-    if (!attributesType || !body.attributes || typeof body.attributes !== "object") {
+    if (!attributesType || !body.attributes || typeof body.attributes !== "object" || Array.isArray(body.attributes)) {
       return jsonResponse({ ok: false, error: "start event requires attributes_type and attributes" }, 400);
     }
     aps["attributes-type"] = attributesType;
@@ -825,7 +900,7 @@ async function handleLiveActivityPush(body, env, clientIP) {
   }
 
   const payloadStr = JSON.stringify({ aps });
-  if (new TextEncoder().encode(payloadStr).byteLength > MAX_APNS_PAYLOAD_BYTES) {
+  if (TEXT_ENCODER.encode(payloadStr).byteLength > MAX_APNS_PAYLOAD_BYTES) {
     return jsonResponse({ ok: false, error: "live activity payload exceeds 4KB limit" }, 400);
   }
 
@@ -909,7 +984,7 @@ async function handleFCMPush(body, env, clientIP) {
 
   const deviceToken = String(body.device_token || "").trim();
   if (!FCM_TOKEN_RE.test(deviceToken)) {
-    return jsonResponse({ ok: false, error: "invalid device_token" }, 400);
+    return jsonResponse({ ok: false, status: 400, error: "invalid device_token", reason: "INVALID_ARGUMENT", source: "relay", unregistered: true }, 400);
   }
 
   if (!body.data || typeof body.data !== "object" || Array.isArray(body.data)) {
@@ -1014,7 +1089,7 @@ async function handleFCMPush(body, env, clientIP) {
       android: androidCfg,
     },
   });
-  if (new TextEncoder().encode(payloadStr).byteLength > MAX_FCM_PAYLOAD_BYTES) {
+  if (TEXT_ENCODER.encode(payloadStr).byteLength > MAX_FCM_PAYLOAD_BYTES) {
     return jsonResponse({ ok: false, error: "fcm payload exceeds 4KB limit" }, 400);
   }
 
@@ -1157,19 +1232,32 @@ function parseFCMv1Error(statusCode, rawText) {
 }
 
 function readFCMConfig(env) {
-  const raw = String((env && env.FIREBASE_SERVICE_ACCOUNT_JSON) || "").trim();
+  const raw = String((env && env.FIREBASE_SERVICE_ACCOUNT_JSON) || "");
   if (!raw) return null;
+  if (raw === cachedFCMConfigRaw) {
+    return cachedFCMConfigParsed;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    cachedFCMConfigRaw = raw;
+    cachedFCMConfigParsed = null;
+    return null;
+  }
   try {
-    const parsed = JSON.parse(raw);
+    const parsed = JSON.parse(trimmed);
     const projectId = String(parsed.project_id || "").trim();
     const clientEmail = String(parsed.client_email || "").trim();
     const privateKey = String(parsed.private_key || "").trim();
     const tokenUri = String(parsed.token_uri || FCM_DEFAULT_TOKEN_URL).trim() || FCM_DEFAULT_TOKEN_URL;
-    if (!projectId || !clientEmail || !privateKey) {
-      return null;
-    }
-    return { projectId, clientEmail, privateKey, tokenUri };
+    const cfg = (!projectId || !clientEmail || !privateKey)
+      ? null
+      : { projectId, clientEmail, privateKey, tokenUri };
+    cachedFCMConfigRaw = raw;
+    cachedFCMConfigParsed = cfg;
+    return cfg;
   } catch {
+    cachedFCMConfigRaw = raw;
+    cachedFCMConfigParsed = null;
     return null;
   }
 }
@@ -1212,7 +1300,7 @@ async function getOrMintFCMAccessToken(cfg, failedToken = "") {
     const signature = await crypto.subtle.sign(
       { name: "RSASSA-PKCS1-v1_5" },
       cachedFCMSigningKey,
-      new TextEncoder().encode(signingInput)
+      TEXT_ENCODER.encode(signingInput)
     );
     const assertion = `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signature))}`;
 
@@ -1411,14 +1499,24 @@ function parseRetryAfterSeconds(raw) {
 }
 
 function readAPNsConfig(env) {
-  const privateKey = (env.APNS_PRIVATE_KEY || "").trim();
-  const keyId = (env.APNS_KEY_ID || "").trim();
-  const teamId = (env.APNS_TEAM_ID || "").trim();
-  const bundleId = (env.APNS_BUNDLE_ID || "").trim();
-  if (!privateKey || !keyId || !teamId || !bundleId) {
-    return null;
+  const rawKey = (env && env.APNS_PRIVATE_KEY) || "";
+  const rawKeyId = (env && env.APNS_KEY_ID) || "";
+  const rawTeamId = (env && env.APNS_TEAM_ID) || "";
+  const rawBundleId = (env && env.APNS_BUNDLE_ID) || "";
+  const cacheKey = `${rawTeamId}\0${rawKeyId}\0${rawBundleId}\0${rawKey.length}\0${rawKey.slice(0, 32)}\0${rawKey.slice(-32)}`;
+  if (cacheKey === cachedAPNsConfigKey && cachedAPNsConfigObj && cachedAPNsConfigObj._rawKey === rawKey) {
+    return cachedAPNsConfigObj.cfg;
   }
-  return { privateKey, keyId, teamId, bundleId };
+  const privateKey = String(rawKey).trim();
+  const keyId = String(rawKeyId).trim();
+  const teamId = String(rawTeamId).trim();
+  const bundleId = String(rawBundleId).trim();
+  const cfg = (!privateKey || !keyId || !teamId || !bundleId)
+    ? null
+    : { privateKey, keyId, teamId, bundleId };
+  cachedAPNsConfigKey = cacheKey;
+  cachedAPNsConfigObj = { _rawKey: rawKey, cfg };
+  return cfg;
 }
 
 function normalizeInterruptionLevel(raw) {
@@ -1460,7 +1558,7 @@ async function getOrMintAPNsJWT(cfg, failedToken = "") {
     const signature = await crypto.subtle.sign(
       { name: "ECDSA", hash: { name: "SHA-256" } },
       cachedSigningKey,
-      new TextEncoder().encode(signingInput)
+      TEXT_ENCODER.encode(signingInput)
     );
 
     const jwt = `${signingInput}.${base64UrlEncodeBytes(new Uint8Array(signature))}`;
@@ -1497,13 +1595,14 @@ async function importP8PrivateKey(pem) {
 }
 
 function base64UrlEncodeString(str) {
-  return base64UrlEncodeBytes(new TextEncoder().encode(str));
+  return base64UrlEncodeBytes(TEXT_ENCODER.encode(str));
 }
 
 function base64UrlEncodeBytes(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let binary = "";
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  for (let i = 0; i < u8.length; i += 0x8000) {
+    binary += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
   }
   return btoa(binary).replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
 }

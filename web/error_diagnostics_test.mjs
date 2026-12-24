@@ -435,4 +435,93 @@ test("Issue #173: probeUpstreamLaunchCapability and launchUpstreamAndWait handle
   const resDenied = await ED.launchUpstreamAndWait({ targetHint: "desktop" });
   assert.equal(resDenied.ok, false);
   assert.match(resDenied.message, /权限隔离/);
+
+  // 6. stopUpstreamAndWait: graceful stop success
+  const stopStatuses = [];
+  mockFetchImpl = async (url, init) => {
+    if (url === "/gateway/upstream/stop" && init?.method === "POST") {
+      return { ok: true, json: async () => ({ ok: true, status: "stopped", target: "desktop", message: "Antigravity quit cleanly" }) };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const stopOk = await ED.stopUpstreamAndWait({
+    targetHint: "desktop",
+    onStatus: (s) => stopStatuses.push(s),
+  });
+  assert.equal(stopOk.ok, true);
+  assert.equal(stopOk.status, "stopped");
+  assert.equal(stopStatuses[0], "正在退出电脑端 Antigravity...");
+
+  // 7. stopUpstreamAndWait: blocked by active tasks (409)
+  mockFetchImpl = async (url, init) => {
+    if (url === "/gateway/upstream/stop" && init?.method === "POST") {
+      return { ok: false, json: async () => ({ ok: false, code: "active_tasks_running", message: "Blocked quitting because 1 task is running" }) };
+    }
+    throw new Error(`unexpected fetch ${url}`);
+  };
+  const stopBusy = await ED.stopUpstreamAndWait({ targetHint: "desktop" });
+  assert.equal(stopBusy.ok, false);
+  assert.equal(stopBusy.code, "active_tasks_running");
+  assert.match(stopBusy.message, /1 task/);
+
+  // 8. stopUpstreamAndWait: singleflight 202 stopping polls until disconnected
+  let stopPolls = 0;
+  mockFetchImpl = async (url, init) => {
+    if (url === "/gateway/upstream/stop" && init?.method === "POST") {
+      return { ok: true, json: async () => ({ ok: true, status: "stopping", target: "cli" }) };
+    }
+    stopPolls += 1;
+    if (stopPolls === 1) {
+      return { ok: true, json: async () => ({ status: "connected", upstream: { is_healthy: true } }) };
+    }
+    return { ok: true, json: async () => ({ status: "disconnected", upstream_reason: "antigravity_not_running" }) };
+  };
+  const stopPolled = await ED.stopUpstreamAndWait({ targetHint: "cli" });
+  assert.equal(stopPolled.ok, true);
+  assert.equal(stopPolled.status, "stopped");
+  assert.equal(stopPolls, 2);
+});
+
+test("429 e2ee_decrypt_rate_limited returns dedicated E2EE protection guide (never model quota), e2ee_open_decrypt_failed maps to auth_expired, and e2ee_rpc_busy/ws_handshake_busy map to channel busy", () => {
+  const ED = loadErrorDiagnostics();
+
+  const decryptRlGuide = ED.diagnose({
+    statusCode: 429,
+    mgyError: "e2ee_decrypt_rate_limited",
+    rawMessage: "HTTP 429 [e2ee_decrypt_rate_limited]",
+  });
+  assert.equal(decryptRlGuide.category, "rate_limited");
+  assert.equal(decryptRlGuide.severity, "warning");
+  assert.equal(decryptRlGuide.title, "端到端加密触发临时保护");
+  assert.match(decryptRlGuide.summary, /非模型额度受限/);
+  assert.equal(decryptRlGuide.primaryAction, "dismiss");
+  assert.equal(decryptRlGuide.showsLinkDiagnostics, true);
+  assert.ok(Array.isArray(decryptRlGuide.checks) && decryptRlGuide.checks.length === 3);
+  assert.match(decryptRlGuide.checks[0], /60 秒/);
+  assert.match(decryptRlGuide.checks[2], /mgy pair/);
+
+  // Also works when passed only via raw string containing [e2ee_decrypt_rate_limited]
+  const fromRaw = ED.diagnoseError("列表同步失败：HTTP 429 [e2ee_decrypt_rate_limited]");
+  assert.equal(fromRaw.title, "端到端加密触发临时保护");
+
+  // Agent diagnostic report must NOT tell agent "instead of changing gateway pairing config"
+  const report = ED.formatReport(decryptRlGuide, []);
+  assert.match(report, /NOT an upstream model quota/i);
+  assert.match(report, /mgy pair/);
+  assert.equal(report.includes("instead of changing gateway pairing config"), false);
+
+  // e2ee_open_decrypt_failed maps to auth_expired
+  const openFailGuide = ED.diagnose({
+    statusCode: 1008,
+    mgyError: "e2ee_open_decrypt_failed",
+    rawMessage: "e2ee_open_decrypt_failed",
+  });
+  assert.equal(openFailGuide.category, "auth_expired");
+
+  // e2ee_rpc_busy & ws_handshake_busy map to transient channel busy, NOT model quota
+  for (const code of ["e2ee_rpc_busy", "ws_handshake_busy"]) {
+    const busyGuide = ED.diagnose({ statusCode: 429, mgyError: code, rawMessage: `HTTP 429 ${code}` });
+    assert.equal(busyGuide.category, "rate_limited");
+    assert.equal(busyGuide.title, "中继通道并发已满");
+  }
 });

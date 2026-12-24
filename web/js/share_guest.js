@@ -52,12 +52,16 @@
   let isCascadeRunning = false;
   let useE2EE = false;
   let activeWS = null;
+  let wsConnectSeq = 0;
+  let refreshSeq = 0;
+  let renewPollInFlight = false;
   let reconnectTimer = null;
   let renewPollTimer = null;
   let countdownTimer = null;
   let clockOffsetMs = 0;
   let toastTimer = null;
   let lastRenderedQuestionSig = "";
+  let lastRenderedMessagesHTML = "";
   const guestServerCaps = new Set();
 
   function parseGuestStrictIPv4(h) {
@@ -295,7 +299,8 @@
       .replace(/&/g, "&amp;")
       .replace(/</g, "&lt;")
       .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
   }
 
   function renderSimpleMarkdown(md) {
@@ -336,13 +341,20 @@
   }
 
   function inlineMd(text) {
-    return escHtml(text)
-      .replace(/`([^`]+)`/g, "<code>$1</code>")
+    const inlineCodes = [];
+    const escaped = escHtml(text).replace(/`([^`]+)`/g, (_, code) => {
+      const idx = inlineCodes.length;
+      inlineCodes.push(`<code>${code}</code>`);
+      return `\u0000ICODE${idx}\u0000`;
+    });
+    return escaped
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-      .replace(/\*([^*]+)\*/g, "<em>$1</em>");
+      .replace(/\*([^*]+)\*/g, "<em>$1</em>")
+      .replace(/\u0000ICODE(\d+)\u0000/g, (_, idx) => inlineCodes[Number(idx)] || "");
   }
 
   function setCenterState(kind, icon, title, desc, pillText) {
+    lastRenderedMessagesHTML = "";
     elMessages.classList.add("hidden");
     elBottom.classList.add("hidden");
     elClipNote.classList.add("hidden");
@@ -401,7 +413,6 @@
       elClipNote.textContent = tr("此对话从机主选定轮次起共享 · 更早历史已在服务端隐藏");
     }
 
-    const nearBottom = elMessages.scrollHeight - elMessages.scrollTop - elMessages.clientHeight < 90;
     const html = [];
     for (const m of lastMessages) {
       if (m.type === "user") {
@@ -418,9 +429,14 @@
     if (isCascadeRunning) {
       html.push(`<div class="tool-chip">● ${escHtml(tr("AI 正在思考与回复中…"))}</div>`);
     }
-    elMessages.innerHTML = html.join("");
-    if (nearBottom) {
-      elMessages.scrollTop = elMessages.scrollHeight;
+    const nextHTML = html.join("");
+    if (nextHTML !== lastRenderedMessagesHTML) {
+      const nearBottom = !lastRenderedMessagesHTML || (elMessages.scrollHeight - elMessages.scrollTop - elMessages.clientHeight < 90);
+      lastRenderedMessagesHTML = nextHTML;
+      elMessages.innerHTML = nextHTML;
+      if (nearBottom) {
+        elMessages.scrollTop = elMessages.scrollHeight;
+      }
     }
     renderBottomControls();
   }
@@ -583,6 +599,7 @@
   }
 
   function closeActiveWS() {
+    wsConnectSeq++;
     clearReconnectTimer();
     if (activeWS) {
       const ws = activeWS;
@@ -596,6 +613,7 @@
   }
 
   function enterExpiredState() {
+    refreshSeq++;
     closeActiveWS();
     if (shareState) {
       shareState.status = "expired";
@@ -613,6 +631,7 @@
   }
 
   function enterRevokedState() {
+    refreshSeq++;
     closeActiveWS();
     stopRenewPoller();
     stopCountdownTimer();
@@ -637,10 +656,14 @@
 
   function startRenewPoller() {
     stopRenewPoller();
-    renewPollTimer = setInterval(async () => {
+    const myTimer = setInterval(async () => {
+      if (renewPollTimer !== myTimer) return;
       if (!creds) { stopRenewPoller(); return; }
+      if (renewPollInFlight) return;
+      renewPollInFlight = true;
       try {
         const res = await guestFetch("/gateway/guest/state", { method: "GET" });
+        if (renewPollTimer !== myTimer || !creds) return;
         if (res.status === 401 || res.status === 403 || res.status === 404) {
           enterRevokedState();
           return;
@@ -654,12 +677,17 @@
             connectStream();
           }
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        renewPollInFlight = false;
+      }
     }, 4500);
+    renewPollTimer = myTimer;
   }
 
   async function connectStream() {
     closeActiveWS();
+    const mySeq = wsConnectSeq;
     if (!creds || !shareState || shareState.status !== "active") return;
     const cid = shareState.cascade_id || shareState.cascadeId;
     const wsProto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -718,7 +746,9 @@
             return;
           }
           if (activeWS === ws && parsedFrame) {
-            handleStreamFrame(parsedFrame);
+            try {
+              handleStreamFrame(parsedFrame);
+            } catch (_) {}
           }
         });
       };
@@ -746,7 +776,16 @@
     }
 
     // Direct HTTP LAN fallback: exchange one-time WS ticket
-    const tickRes = await guestFetch("/api/v1/auth/ws-ticket", { method: "POST" });
+    let tickRes;
+    try {
+      tickRes = await guestFetch("/api/v1/auth/ws-ticket", { method: "POST" });
+    } catch (_) {
+      if (mySeq === wsConnectSeq && creds && shareState && shareState.status === "active") {
+        scheduleReconnect(3500);
+      }
+      return;
+    }
+    if (mySeq !== wsConnectSeq || !creds || !shareState || shareState.status !== "active") return;
     if (tickRes.status === 410) { enterExpiredState(); return; }
     if (tickRes.status >= 500) { scheduleReconnect(3500); return; }
     if (tickRes.status !== 200 || !tickRes.json || !tickRes.json.ticket) { enterRevokedState(); return; }
@@ -767,6 +806,7 @@
 
   function handleStreamFrame(frame) {
     if (!frame || typeof frame !== "object") return;
+    if (frame.type === "noop" || frame.type === "progress") return;
     if (frame.type === "guest_state") {
       if (frame.status === "expired") { enterExpiredState(); return; }
       if (frame.status === "revoked") { enterRevokedState(); return; }
@@ -798,8 +838,10 @@
   async function refreshStateAndReconnect() {
     clearReconnectTimer();
     if (!creds) return;
+    const myRefreshSeq = ++refreshSeq;
     try {
       const res = await guestFetch("/gateway/guest/state", { method: "GET" });
+      if (myRefreshSeq !== refreshSeq || !creds) return;
       if (res.status === 410) {
         enterExpiredState();
         return;
@@ -822,7 +864,9 @@
         scheduleReconnect(3500);
       }
     } catch (_) {
-      scheduleReconnect(3500);
+      if (myRefreshSeq === refreshSeq && creds) {
+        scheduleReconnect(3500);
+      }
     }
   }
 

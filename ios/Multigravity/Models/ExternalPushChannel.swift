@@ -167,7 +167,7 @@ public nonisolated enum ExternalPushClickMode: String, CaseIterable, Identifiabl
     public var displayName: String {
         switch self {
         case .auto: return String(localized: "自动适配")
-        case .app: return String(localized: "原生 App (antigravity://)")
+        case .app: return String(localized: "原生 App (multiagent://)")
         case .web: return String(localized: "Web 控制台")
         case .none: return String(localized: "不跳转")
         }

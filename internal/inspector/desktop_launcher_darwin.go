@@ -60,7 +60,13 @@ func classifyDarwinOpenError(err error, out string) error {
 func launchDesktopAppOS(opts DesktopLaunchOptions, strictTarget string) error {
 	appPath := strictTarget
 	if appPath == "" {
-		appPath = DetectDesktopAppPath()
+		if custom := configuredDesktopAppPath(); custom != "" {
+			appPath = custom
+		} else if pref := validatedPreferredDesktopAppPath(opts.PreferredAppPath); pref != "" {
+			appPath = pref
+		} else {
+			appPath = DetectDesktopAppPath()
+		}
 	}
 	if appPath == "" {
 		return ErrDesktopAppNotFound
@@ -82,6 +88,13 @@ func launchDesktopAppOS(opts DesktopLaunchOptions, strictTarget string) error {
 			args = append(args, "--env", key+"="+proxy)
 		}
 		args = append(args, "--env", "no_proxy="+noProxy, "--env", "NO_PROXY="+noProxy)
+	}
+
+	if strings.TrimSpace(strictTarget) == "" {
+		if safeArgs := SanitizeDesktopExtraArgs(opts.ExtraArgs); len(safeArgs) > 0 {
+			args = append(args, "--args")
+			args = append(args, safeArgs...)
+		}
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)

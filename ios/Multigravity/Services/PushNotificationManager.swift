@@ -26,6 +26,12 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     public var desktopForegroundSupported: Bool
     public var muteAppPushWhenExternalActive: Bool
     public var supportsMuteAppPushWhenExternalActive: Bool
+    public var quietHoursEnabled: Bool
+    public var quietHoursStart: String
+    public var quietHoursEnd: String
+    public var quietHoursAllow: String
+    public var quietHoursTZ: String
+    public var supportsQuietHours: Bool
 
     public static let defaultValue = GatewayAlertPreferences(
         taskCompletion: true,
@@ -45,7 +51,13 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         desktopPresenceSupported: true,
         desktopForegroundSupported: true,
         muteAppPushWhenExternalActive: false,
-        supportsMuteAppPushWhenExternalActive: false
+        supportsMuteAppPushWhenExternalActive: false,
+        quietHoursEnabled: false,
+        quietHoursStart: "23:00",
+        quietHoursEnd: "08:00",
+        quietHoursAllow: "high_risk_only",
+        quietHoursTZ: "",
+        supportsQuietHours: true
     )
 
     public var isCacheMissLive: Bool {
@@ -103,6 +115,11 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         case desktopPresenceSupported = "desktop_presence_supported"
         case desktopForegroundSupported = "desktop_foreground_supported"
         case muteAppPushWhenExternalActive = "mute_app_push_when_external_active"
+        case quietHoursEnabled = "quiet_hours_enabled"
+        case quietHoursStart = "quiet_hours_start"
+        case quietHoursEnd = "quiet_hours_end"
+        case quietHoursAllow = "quiet_hours_allow"
+        case quietHoursTZ = "quiet_hours_tz"
     }
 
     public init(
@@ -123,7 +140,13 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         desktopPresenceSupported: Bool = true,
         desktopForegroundSupported: Bool = true,
         muteAppPushWhenExternalActive: Bool = false,
-        supportsMuteAppPushWhenExternalActive: Bool = false
+        supportsMuteAppPushWhenExternalActive: Bool = false,
+        quietHoursEnabled: Bool = false,
+        quietHoursStart: String = "23:00",
+        quietHoursEnd: String = "08:00",
+        quietHoursAllow: String = "high_risk_only",
+        quietHoursTZ: String = "",
+        supportsQuietHours: Bool = true
     ) {
         self.taskCompletion = taskCompletion
         self.taskStall = taskStall
@@ -143,6 +166,12 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         self.desktopForegroundSupported = desktopForegroundSupported
         self.muteAppPushWhenExternalActive = muteAppPushWhenExternalActive
         self.supportsMuteAppPushWhenExternalActive = supportsMuteAppPushWhenExternalActive
+        self.quietHoursEnabled = quietHoursEnabled
+        self.quietHoursStart = quietHoursStart
+        self.quietHoursEnd = quietHoursEnd
+        self.quietHoursAllow = quietHoursAllow
+        self.quietHoursTZ = quietHoursTZ
+        self.supportsQuietHours = supportsQuietHours
     }
 
     public init(from decoder: Decoder) throws {
@@ -158,9 +187,11 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         let hasDesktopMuteKey = c.contains(.desktopActiveMute)
         let hasDesktopApprovalDelayKey = c.contains(.desktopApprovalDelaySeconds)
         let hasMuteAppPushWhenExternalActiveKey = c.contains(.muteAppPushWhenExternalActive)
+        let hasQuietHoursKey = c.contains(.quietHoursEnabled)
         self.supportsDesktopActiveMute = hasDesktopMuteKey
         self.supportsDesktopApprovalDelay = hasDesktopApprovalDelayKey
         self.supportsMuteAppPushWhenExternalActive = hasMuteAppPushWhenExternalActiveKey
+        self.supportsQuietHours = hasQuietHoursKey
         self.desktopActiveMute = try c.decodeIfPresent(Bool.self, forKey: .desktopActiveMute) ?? false
         self.desktopIdleSeconds = try c.decodeIfPresent(Int.self, forKey: .desktopIdleSeconds) ?? 60
         self.desktopActiveMuteApprovals = try c.decodeIfPresent(Bool.self, forKey: .desktopActiveMuteApprovals) ?? false
@@ -168,6 +199,14 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         self.desktopPresenceSupported = try c.decodeIfPresent(Bool.self, forKey: .desktopPresenceSupported) ?? hasDesktopMuteKey
         self.desktopForegroundSupported = try c.decodeIfPresent(Bool.self, forKey: .desktopForegroundSupported) ?? hasDesktopApprovalDelayKey
         self.muteAppPushWhenExternalActive = try c.decodeIfPresent(Bool.self, forKey: .muteAppPushWhenExternalActive) ?? false
+        self.quietHoursEnabled = try c.decodeIfPresent(Bool.self, forKey: .quietHoursEnabled) ?? false
+        let rawStart = (try c.decodeIfPresent(String.self, forKey: .quietHoursStart) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.quietHoursStart = rawStart.isEmpty ? "23:00" : rawStart
+        let rawEnd = (try c.decodeIfPresent(String.self, forKey: .quietHoursEnd) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        self.quietHoursEnd = rawEnd.isEmpty ? "08:00" : rawEnd
+        let rawAllow = (try c.decodeIfPresent(String.self, forKey: .quietHoursAllow) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.quietHoursAllow = (rawAllow == "approvals" || rawAllow == "none") ? rawAllow : "high_risk_only"
+        self.quietHoursTZ = try c.decodeIfPresent(String.self, forKey: .quietHoursTZ) ?? ""
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -187,6 +226,11 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         try c.encode(desktopPresenceSupported, forKey: .desktopPresenceSupported)
         try c.encode(desktopForegroundSupported, forKey: .desktopForegroundSupported)
         try c.encode(muteAppPushWhenExternalActive, forKey: .muteAppPushWhenExternalActive)
+        try c.encode(quietHoursEnabled, forKey: .quietHoursEnabled)
+        try c.encode(quietHoursStart, forKey: .quietHoursStart)
+        try c.encode(quietHoursEnd, forKey: .quietHoursEnd)
+        try c.encode(quietHoursAllow, forKey: .quietHoursAllow)
+        try c.encode(quietHoursTZ, forKey: .quietHoursTZ)
     }
 }
 
@@ -199,6 +243,7 @@ public final class MultigravityAppDelegate: NSObject, UIApplicationDelegate {
         ConnectionManager.shared.ensureStarted()
         PushNotificationManager.shared.configureDelegate()
         ActivityManager.shared.startRemoteTokenObservers()
+        WatchPairingBridge.shared.activate()
         return true
     }
 
@@ -342,7 +387,7 @@ public final class PushNotificationManager: NSObject {
             return .success
         case "antigravity_error", "task_stall_alert":
             return .error
-        case "antigravity_action", "antigravity_action_high", "antigravity_action_review", "antigravity_proceed":
+        case "antigravity_action", "antigravity_action_high", "antigravity_action_review", "antigravity_action_question", "antigravity_proceed":
             return .warning
         default:
             return nil
@@ -401,12 +446,17 @@ public final class PushNotificationManager: NSObject {
     public static let categoryAction = "antigravity_action"
     public static let categoryActionHigh = "antigravity_action_high"
     public static let categoryActionReview = "antigravity_action_review"
+    public static let categoryActionQuestion = "antigravity_action_question"
     public static let categoryProceed = "antigravity_proceed"
+    public static let categoryAutoCompact = "antigravity_auto_compact"
     public static let categoryComplete = "antigravity_complete"
     public static let categoryError = "antigravity_error"
     public static let actionApproveId = "MULTIGRAVITY_APPROVE"
     public static let actionDenyId = "MULTIGRAVITY_DENY"
     public static let actionReviewId = "MULTIGRAVITY_REVIEW"
+    public static let actionReplyQuestionId = "MULTIGRAVITY_REPLY_QUESTION"
+    nonisolated public static let actionQuickReplyId = "MULTIGRAVITY_QUICK_REPLY"
+    public static let actionCompactNowId = "MULTIGRAVITY_COMPACT_NOW"
 
     public func configureDelegate() {
         UNUserNotificationCenter.current().delegate = self
@@ -464,9 +514,47 @@ public final class PushNotificationManager: NSObject {
             intentIdentifiers: [],
             options: []
         )
+        // Single-question AskQuestion allows authenticated lock-screen quick text reply alongside "Review in App".
+        let replyQuestionAction = UNTextInputNotificationAction(
+            identifier: Self.actionReplyQuestionId,
+            title: String(localized: "回复"),
+            options: [.authenticationRequired],
+            textInputButtonTitle: String(localized: "发送"),
+            textInputPlaceholder: String(localized: "输入回复内容...")
+        )
+        let questionCategory = UNNotificationCategory(
+            identifier: Self.categoryActionQuestion,
+            actions: [replyQuestionAction, reviewAction],
+            intentIdentifiers: [],
+            options: []
+        )
         let proceedCategory = UNNotificationCategory(
             identifier: Self.categoryProceed,
             actions: [proceedAction, viewPlanAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        let compactNowAction = UNNotificationAction(
+            identifier: Self.actionCompactNowId,
+            title: String(localized: "立即压缩"),
+            options: [.authenticationRequired]
+        )
+        let autoCompactCategory = UNNotificationCategory(
+            identifier: Self.categoryAutoCompact,
+            actions: [compactNowAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        let quickReplyAction = UNTextInputNotificationAction(
+            identifier: Self.actionQuickReplyId,
+            title: String(localized: "快捷回复"),
+            options: [.authenticationRequired],
+            textInputButtonTitle: String(localized: "发送"),
+            textInputPlaceholder: String(localized: "输入后续指令...")
+        )
+        let completeCategory = UNNotificationCategory(
+            identifier: Self.categoryComplete,
+            actions: [quickReplyAction],
             intentIdentifiers: [],
             options: []
         )
@@ -475,7 +563,10 @@ public final class PushNotificationManager: NSObject {
             standardApprovalCategory,
             highRiskApprovalCategory,
             reviewOnlyApprovalCategory,
+            questionCategory,
             proceedCategory,
+            autoCompactCategory,
+            completeCategory,
         ])
     }
 
@@ -825,6 +916,7 @@ public final class PushNotificationManager: NSObject {
                 guard lower == Self.categoryAction
                     || lower == Self.categoryActionHigh
                     || lower == Self.categoryActionReview
+                    || lower == Self.categoryActionQuestion
                     || lower == Self.categoryProceed else {
                     return nil
                 }
@@ -1056,6 +1148,33 @@ public final class PushNotificationManager: NSObject {
         }
     }
 
+    public func updateQuietHours(
+        enabled: Bool? = nil,
+        start: String? = nil,
+        end: String? = nil,
+        allow: String? = nil
+    ) async {
+        var fields: [String: Any] = [:]
+        if let enabled { fields["quiet_hours_enabled"] = enabled }
+        if let start { fields["quiet_hours_start"] = start }
+        if let end { fields["quiet_hours_end"] = end }
+        if let allow { fields["quiet_hours_allow"] = allow }
+        let tz = TimeZone.current.identifier
+        if !tz.isEmpty && (enabled == true || start != nil || end != nil) {
+            fields["quiet_hours_tz"] = tz
+        }
+        guard !fields.isEmpty else { return }
+        await postAlertPreferenceFields(fields) { prefs in
+            if let enabled { prefs.quietHoursEnabled = enabled }
+            if let start { prefs.quietHoursStart = start }
+            if let end { prefs.quietHoursEnd = end }
+            if let allow { prefs.quietHoursAllow = allow }
+            if let tzVal = fields["quiet_hours_tz"] as? String {
+                prefs.quietHoursTZ = tzVal
+            }
+        }
+    }
+
     private func postAlertPreferenceFields(
         _ fields: [String: Any],
         apply: (inout GatewayAlertPreferences) -> Void
@@ -1087,6 +1206,7 @@ public final class PushNotificationManager: NSObject {
                     let hasDesktopKey = fields.keys.contains { $0.hasPrefix("desktop_") }
                     let hasDelayKey = fields["desktop_approval_delay_seconds"] != nil
                     let hasMuteExternalKey = fields["mute_app_push_when_external_active"] != nil
+                    let hasQuietHoursKey = fields.keys.contains { $0.hasPrefix("quiet_hours_") }
                     if hasDesktopKey && !decoded.supportsDesktopActiveMute {
                         self.alertPreferences = previous
                         self.alertPreferencesSyncError = String(localized: "当前网关版本暂不支持此选项，请升级网关")
@@ -1098,6 +1218,11 @@ public final class PushNotificationManager: NSObject {
                         return
                     }
                     if hasMuteExternalKey && !decoded.supportsMuteAppPushWhenExternalActive {
+                        self.alertPreferences = previous
+                        self.alertPreferencesSyncError = String(localized: "当前网关版本暂不支持此选项，请升级网关")
+                        return
+                    }
+                    if hasQuietHoursKey && !decoded.supportsQuietHours {
                         self.alertPreferences = previous
                         self.alertPreferencesSyncError = String(localized: "当前网关版本暂不支持此选项，请升级网关")
                         return
@@ -1267,7 +1392,8 @@ public final class PushNotificationManager: NSObject {
         actionIdentifier: String,
         cascadeId: String,
         gatewayId: String? = nil,
-        expectedStepIndex: Int? = nil
+        expectedStepIndex: Int? = nil,
+        replyText: String? = nil
     ) async {
         let cid = cascadeId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cid.isEmpty else { return }
@@ -1308,6 +1434,25 @@ public final class PushNotificationManager: NSObject {
         defer { endBgTaskOnce() }
 
         let api = APIClient()
+        if actionIdentifier == Self.actionCompactNowId {
+            do {
+                try await api.triggerAutoCompact(
+                    cascadeId: cid,
+                    source: "ios_notif_compact",
+                    context: targetCtx
+                )
+            } catch {
+                print("[APNs] Quick compact action failed for \(cid): \(error.localizedDescription)")
+                await postLocalQuickActionNotice(
+                    cascadeId: cid,
+                    gatewayId: targetCtx.gatewayId ?? targetCtx.profileId,
+                    title: String(localized: "压缩上下文失败"),
+                    body: String(localized: "请打开 App 确认当前会话状态"),
+                    categoryIdentifier: Self.categoryComplete
+                )
+            }
+            return
+        }
         do {
             let snap = try await api.fetchMessages(cascadeId: cid, limit: 5, context: targetCtx)
             if actionIdentifier == Self.actionApproveId {
@@ -1466,16 +1611,89 @@ public final class PushNotificationManager: NSObject {
                     )
                 }
                 await clearDeliveredNotificationsAsync(for: cid, approvalOnly: true)
+            } else if actionIdentifier == Self.actionReplyQuestionId {
+                let trimmedReply = (replyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedReply.isEmpty else {
+                    route(.cascade(cascadeId: cid, gatewayId: gatewayId))
+                    return
+                }
+                guard let interaction = snap.pendingInteraction else {
+                    await clearDeliveredNotificationsAsync(for: cid, approvalOnly: true)
+                    return
+                }
+                // Guard against TOCTOU step drift between push dispatch and lock-screen reply submit.
+                if let expected = expectedStepIndex, interaction.stepIndex != expected {
+                    await clearDeliveredNotificationsAsync(for: cid, approvalOnly: true)
+                    await postLocalQuickActionNotice(
+                        cascadeId: cid,
+                        gatewayId: targetCtx.gatewayId ?? targetCtx.profileId,
+                        expectedStepIndex: interaction.stepIndex,
+                        title: String(localized: "⚠️ Antigravity 需要审批"),
+                        body: String(localized: "审批内容已更新，请重新确认"),
+                        categoryIdentifier: Self.categoryActionReview
+                    )
+                    return
+                }
+                let kind = interaction.type.lowercased()
+                let questionCount = interaction.questions?.count ?? 0
+                guard kind == "ask_question", questionCount <= 1 else {
+                    await postLocalQuickActionNotice(
+                        cascadeId: cid,
+                        gatewayId: targetCtx.gatewayId ?? targetCtx.profileId,
+                        expectedStepIndex: interaction.stepIndex,
+                        title: String(localized: "⚠️ Antigravity 需要审批"),
+                        body: String(localized: "请打开 App 查看完整详情并确认"),
+                        categoryIdentifier: Self.categoryActionReview
+                    )
+                    return
+                }
+                let responses: [QuestionResponse]? = questionCount == 1
+                    ? [QuestionResponse(questionIndex: 0, selectedOptionIds: [], writeInResponse: trimmedReply, skipped: false)]
+                    : nil
+                try await api.submitInteraction(
+                    cascadeId: cid,
+                    trajectoryId: interaction.trajectoryId,
+                    stepIndex: interaction.stepIndex,
+                    expectedStepIndex: expectedStepIndex,
+                    type: interaction.type,
+                    optionId: "__write_in__",
+                    scope: 1,
+                    allow: true,
+                    writeInResponse: trimmedReply,
+                    skipped: false,
+                    target: interaction.target,
+                    questionResponses: responses,
+                    source: "ios_notif_reply",
+                    context: targetCtx
+                )
+                AppReviewManager.shared.recordBackgroundDelight(.remoteQuickApproval, cascadeId: cid)
+                await clearDeliveredNotificationsAsync(for: cid, approvalOnly: true)
+            } else if actionIdentifier == Self.actionQuickReplyId {
+                let trimmedReply = (replyText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmedReply.isEmpty else {
+                    route(.cascade(cascadeId: cid, gatewayId: gatewayId))
+                    return
+                }
+                try await api.sendQuickReplyMessage(
+                    cascadeId: cid,
+                    text: trimmedReply,
+                    model: snap.activeModel,
+                    cascadeConfigRaw: snap.cascadeConfigRaw,
+                    context: targetCtx
+                )
+                AppReviewManager.shared.recordBackgroundDelight(.remoteQuickApproval, cascadeId: cid)
+                await clearDeliveredNotificationsAsync(for: cid, approvalOnly: false)
             }
         } catch {
             print("[APNs] Quick approval action \(actionIdentifier) failed for \(cid): \(error.localizedDescription)")
             AppReviewManager.shared.recordFriction()
+            let isReply = (actionIdentifier == Self.actionReplyQuestionId || actionIdentifier == Self.actionQuickReplyId)
             await postLocalQuickActionNotice(
                 cascadeId: cid,
                 gatewayId: targetCtx.gatewayId ?? targetCtx.profileId,
-                title: String(localized: "锁屏审批失败"),
+                title: isReply ? String(localized: "锁屏回复失败") : String(localized: "锁屏审批失败"),
                 body: String(localized: "请打开 App 确认当前操作"),
-                categoryIdentifier: Self.categoryActionHigh
+                categoryIdentifier: isReply ? Self.categoryActionReview : Self.categoryActionHigh
             )
         }
     }
@@ -1553,11 +1771,12 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
             } else {
                 sameGateway = true
             }
-            let isViewingSame = (
-                sameGateway
-                && cid != nil
-                && cid == PushNotificationManager.shared.activeViewingCascadeId
-                && !PushNotificationManager.shared.hasBlockingModalPresented
+            let isViewingSame = NotificationPresentationPolicy.shouldSuppressForegroundBanner(
+                isAppActive: UIApplication.shared.applicationState == .active,
+                sameGateway: sameGateway,
+                cascadeId: cid,
+                activeViewingCascadeId: PushNotificationManager.shared.activeViewingCascadeId,
+                hasBlockingModalPresented: PushNotificationManager.shared.hasBlockingModalPresented
             )
             if isViewingSame {
                 if let cid, let hapticType = Self.foregroundHapticType(for: rawCategory) {
@@ -1582,15 +1801,17 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
         let actionId = response.actionIdentifier
         let gwId = Self.extractGatewayId(from: content.userInfo)
         let expectedStepIndex = Self.extractExpectedStepIndex(from: content.userInfo)
-        if (actionId == Self.actionApproveId || actionId == Self.actionDenyId),
+        if (actionId == Self.actionApproveId || actionId == Self.actionDenyId || actionId == Self.actionReplyQuestionId || actionId == Self.actionQuickReplyId || actionId == Self.actionCompactNowId),
            let cid = Self.extractCascadeId(from: content.userInfo) {
+            let replyText = (response as? UNTextInputNotificationResponse)?.userText
             DispatchQueue.main.async {
                 Task { @MainActor in
                     await PushNotificationManager.shared.handleQuickAction(
                         actionIdentifier: actionId,
                         cascadeId: cid,
                         gatewayId: gwId,
-                        expectedStepIndex: expectedStepIndex
+                        expectedStepIndex: expectedStepIndex,
+                        replyText: replyText
                     )
                     completionHandler()
                 }

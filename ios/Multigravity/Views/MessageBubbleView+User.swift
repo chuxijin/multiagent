@@ -10,6 +10,10 @@ extension MessageBubbleView {
         let parsed = AttachmentRules.parseBlock(message.content)
         let isVoiceMessage = message.voiceChat != nil || VoiceTranscriptCleaner.isVoiceMessage(body: parsed.body, files: parsed.files)
         let isScheduledTaskMessage = !isVoiceMessage && (isScheduledTaskPrompt || message.isScheduledTask == true) && !parsed.body.isEmpty
+        let longPromptMeta = (!isVoiceMessage && !isScheduledTaskMessage && !parsed.body.isEmpty)
+            ? LongUserPromptPolicy.analyze(parsed.body)
+            : nil
+        let isCollapsibleLongPrompt = !isShareExport && (longPromptMeta?.shouldCollapse == true)
         let attachmentItems = userAttachmentItems
 
         return HStack(alignment: .bottom, spacing: 6) {
@@ -83,32 +87,155 @@ extension MessageBubbleView {
             } else if !parsed.body.isEmpty || !(message.quotes?.isEmpty ?? true) {
                 let scale = bodyScale
                 let messageQuotes = message.quotes ?? []
-                VStack(alignment: .leading, spacing: 8) {
-                    if !messageQuotes.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(messageQuotes) { q in
-                                UserBubbleQuotedTextCard(quote: q, scale: scale)
+                let bp = AppSettings.shared.userBubbleStyle.palette(for: colorScheme)
+                if isCollapsibleLongPrompt, let meta = longPromptMeta {
+                    let stickyTitle = meta.stickyTitle.isEmpty ? String(localized: "长提示词") : meta.stickyTitle
+                    VStack(alignment: .leading, spacing: 0) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !messageQuotes.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    ForEach(messageQuotes) { q in
+                                        UserBubbleQuotedTextCard(quote: q, scale: scale, palette: bp)
+                                    }
+                                }
+                            }
+                            if !parsed.body.isEmpty {
+                                if isLongPromptExpanded {
+                                    SlashCommandTextRenderer.render(
+                                        text: parsed.body,
+                                        mentions: message.slashCommands ?? [],
+                                        iconColor: bp.iconUIColor,
+                                        iconSize: 15 * scale,
+                                        enableSkillLinks: true
+                                    )
+                                    .font(.system(size: 15.5 * scale))
+                                    .foregroundColor(bp.foreground)
+                                    .tint(bp.foreground)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    ZStack(alignment: .bottom) {
+                                        SlashCommandTextRenderer.render(
+                                            text: parsed.body,
+                                            mentions: message.slashCommands ?? [],
+                                            iconColor: bp.iconUIColor,
+                                            iconSize: 15 * scale,
+                                            enableSkillLinks: true
+                                        )
+                                        .font(.system(size: 15.5 * scale))
+                                        .foregroundColor(bp.foreground)
+                                        .tint(bp.foreground)
+                                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                                        .frame(maxHeight: 136 * scale, alignment: .top)
+                                        .clipped()
+
+                                        LinearGradient(
+                                            stops: [
+                                                .init(color: bp.background.opacity(0.0), location: 0.0),
+                                                .init(color: bp.background.opacity(0.72), location: 0.58),
+                                                .init(color: bp.background, location: 1.0)
+                                            ],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                        .frame(height: 44 * scale)
+                                        .allowsHitTesting(false)
+                                    }
+                                }
                             }
                         }
+                        .padding(.horizontal, 14)
+                        .padding(.top, 10)
+                        .padding(.bottom, isLongPromptExpanded ? 10 : 4)
+
+                        Rectangle()
+                            .fill(bp.dividerColor)
+                            .frame(height: 0.5)
+                            .padding(.horizontal, 14)
+
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                                isLongPromptExpanded.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Text(
+                                    meta.lineCount == 1
+                                        ? String(localized: "1 行 · \(meta.formattedCharCount) 字", locale: AppUILanguage.westernDigitLocale)
+                                        : String(localized: "\(meta.lineCount) 行 · \(meta.formattedCharCount) 字", locale: AppUILanguage.westernDigitLocale)
+                                )
+                                    .font(.system(size: 11.5 * scale, weight: .medium).monospacedDigit())
+                                    .foregroundColor(bp.secondaryForeground)
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                HStack(spacing: 3.5) {
+                                    Text(isLongPromptExpanded ? String(localized: "收起") : String(localized: "展开全文"))
+                                        .font(.system(size: 12 * scale, weight: .semibold))
+                                    Image(systemName: isLongPromptExpanded ? "chevron.up" : "chevron.down")
+                                        .font(.system(size: 10 * scale, weight: .bold))
+                                }
+                                .foregroundColor(bp.foreground)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(bp.pillBackground, in: Capsule())
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8.5)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("mgy.longPromptToggleButton")
+                        .accessibilityLabel(isLongPromptExpanded ? String(localized: "折叠提示词") : String(localized: "展开提示词"))
                     }
-                    if !parsed.body.isEmpty {
-                        SlashCommandTextRenderer.render(
-                            text: parsed.body,
-                            mentions: message.slashCommands ?? [],
-                            iconColor: .white.withAlphaComponent(0.85),
-                            iconSize: 15 * scale,
-                            enableSkillLinks: true
-                        )
-                        .font(.system(size: 15.5 * scale))
-                        .foregroundColor(.white)
-                        .tint(.white)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .background(bp.background)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(bp.borderColor ?? .clear, lineWidth: 0.6)
+                    )
+                    .chatStickyCollapsible(
+                        id: "user-long-prompt-\(message.id)",
+                        title: stickyTitle,
+                        scrollAnchorID: message.id,
+                        depth: 0,
+                        isExpanded: isLongPromptExpanded
+                    ) {
+                        withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                            isLongPromptExpanded = false
+                        }
                     }
+                } else {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if !messageQuotes.isEmpty {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(messageQuotes) { q in
+                                    UserBubbleQuotedTextCard(quote: q, scale: scale, palette: bp)
+                                }
+                            }
+                        }
+                        if !parsed.body.isEmpty {
+                            SlashCommandTextRenderer.render(
+                                text: parsed.body,
+                                mentions: message.slashCommands ?? [],
+                                iconColor: bp.iconUIColor,
+                                iconSize: 15 * scale,
+                                enableSkillLinks: true
+                            )
+                            .font(.system(size: 15.5 * scale))
+                            .foregroundColor(bp.foreground)
+                            .tint(bp.foreground)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                    .background(bp.background)
+                    .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                            .strokeBorder(bp.borderColor ?? .clear, lineWidth: 0.6)
+                    )
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
-                .background(Color.indigo)
-                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             }
         }
         .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -123,6 +250,17 @@ extension MessageBubbleView {
                         Label(
                             isScheduledPromptExpanded ? String(localized: "折叠提示词") : String(localized: "展开提示词"),
                             systemImage: isScheduledPromptExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
+                        )
+                    }
+                } else if isCollapsibleLongPrompt {
+                    Button {
+                        withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                            isLongPromptExpanded.toggle()
+                        }
+                    } label: {
+                        Label(
+                            isLongPromptExpanded ? String(localized: "折叠提示词") : String(localized: "展开提示词"),
+                            systemImage: isLongPromptExpanded ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
                         )
                     }
                 }
@@ -937,6 +1075,7 @@ struct VoiceInteractionUserBubble: View {
     let onCopy: () -> Void
     @Environment(\.isShareExport) private var isShareExport
     @Environment(\.currentCascadeId) private var currentCascadeId
+    @Environment(\.colorScheme) private var colorScheme
     @State private var aiAssist = AIAssistManager.shared
     @State private var isExpanded: Bool = false
     @State private var voiceTranslationRevision: Int = 0
@@ -1095,15 +1234,23 @@ struct VoiceInteractionUserBubble: View {
         return df
     }()
 
+    private static let isoFractionalFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+
+    private static let isoStandardFormatter: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
     private static func parseISO(_ raw: String) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let f1 = ISO8601DateFormatter()
-        f1.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let d = f1.date(from: trimmed) { return d }
-        let f2 = ISO8601DateFormatter()
-        f2.formatOptions = [.withInternetDateTime]
-        return f2.date(from: trimmed)
+        if let d = isoFractionalFormatter.date(from: trimmed) { return d }
+        return isoStandardFormatter.date(from: trimmed)
     }
 
     private static func shortClock(_ raw: String?) -> String? {
@@ -1113,6 +1260,7 @@ struct VoiceInteractionUserBubble: View {
 
     var body: some View {
         let scale = bodyScale
+        let bp = AppSettings.shared.userBubbleStyle.palette(for: colorScheme)
         let copyableText = cleanedText.isEmpty ? (displayedSummaryLead ?? bodyText) : cleanedText
         Button {
             if canExpand {
@@ -1127,23 +1275,23 @@ struct VoiceInteractionUserBubble: View {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack(spacing: 6) {
                             AntigravityVoiceShape()
-                                .fill(Color.white)
+                                .fill(bp.foreground)
                                 .frame(width: 17 * scale, height: 17 * scale)
                             Text(collapsedHeaderTitle)
                                 .font(.system(size: 14 * scale, weight: .semibold))
-                                .foregroundColor(.white)
+                                .foregroundColor(bp.foreground)
                                 .monospacedDigit()
                             if canExpand {
                                 Spacer(minLength: 4)
                                 Image(systemName: "chevron.down")
                                     .font(.system(size: 11 * scale, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.75))
+                                    .foregroundColor(bp.foreground.opacity(0.75))
                             }
                         }
                         if let preview = collapsedPreviewLine, !preview.isEmpty {
                             Text(preview)
                                 .font(.system(size: 12.5 * scale))
-                                .foregroundColor(.white.opacity(0.84))
+                                .foregroundColor(bp.foreground.opacity(0.84))
                                 .lineLimit(1)
                                 .truncationMode(.tail)
                         }
@@ -1153,43 +1301,43 @@ struct VoiceInteractionUserBubble: View {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 6) {
                             AntigravityVoiceShape()
-                                .fill(Color.white.opacity(0.92))
+                                .fill(bp.foreground.opacity(0.92))
                                 .frame(width: 16 * scale, height: 16 * scale)
                             Text(expandedHeaderTitle)
                                 .font(.system(size: 12.5 * scale, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.92))
+                                .foregroundColor(bp.foreground.opacity(0.92))
                                 .monospacedDigit()
                             Spacer(minLength: 4)
                             Image(systemName: "chevron.up")
                                 .font(.system(size: 11 * scale, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.75))
+                                .foregroundColor(bp.foreground.opacity(0.75))
                         }
 
                         if summaryLead != nil || !summaryPoints.isEmpty || isSummaryPending {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("通话摘要")
                                     .font(.system(size: 11 * scale, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.75))
+                                    .foregroundColor(bp.foreground.opacity(0.75))
                                 if let lead = displayedSummaryLead {
                                     Text(lead)
                                         .font(.system(size: 13 * scale, weight: .medium))
-                                        .foregroundColor(.white)
+                                        .foregroundColor(bp.foreground)
                                         .lineSpacing(2.5 * scale)
                                         .multilineTextAlignment(.leading)
                                 } else if isSummaryPending {
                                     Text("正在生成通话摘要…")
                                         .font(.system(size: 12.5 * scale))
-                                        .foregroundColor(.white.opacity(0.82))
+                                        .foregroundColor(bp.foreground.opacity(0.82))
                                 }
                                 ForEach(Array(displayedSummaryPoints.enumerated()), id: \.offset) { _, point in
                                     HStack(alignment: .top, spacing: 6) {
                                         Circle()
-                                            .fill(Color.white.opacity(0.72))
+                                            .fill(bp.foreground.opacity(0.72))
                                             .frame(width: 4, height: 4)
                                             .padding(.top, 6.5)
                                         Text(point)
                                             .font(.system(size: 12.5 * scale))
-                                            .foregroundColor(.white.opacity(0.90))
+                                            .foregroundColor(bp.foreground.opacity(0.90))
                                             .lineSpacing(2 * scale)
                                             .multilineTextAlignment(.leading)
                                     }
@@ -1198,7 +1346,7 @@ struct VoiceInteractionUserBubble: View {
                             .padding(.horizontal, 10)
                             .padding(.vertical, 8)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.white.opacity(0.14))
+                            .background(bp.overlaySurface)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         }
 
@@ -1208,14 +1356,14 @@ struct VoiceInteractionUserBubble: View {
                                     if line.role == "work" {
                                         HStack(spacing: 6) {
                                             Rectangle()
-                                                .fill(Color.white.opacity(0.25))
+                                                .fill(bp.foreground.opacity(0.25))
                                                 .frame(height: 0.5)
                                             Text(line.text)
                                                 .font(.system(size: 11 * scale, weight: .medium))
-                                                .foregroundColor(.white.opacity(0.78))
+                                                .foregroundColor(bp.foreground.opacity(0.78))
                                                 .fixedSize()
                                             Rectangle()
-                                                .fill(Color.white.opacity(0.25))
+                                                .fill(bp.foreground.opacity(0.25))
                                                 .frame(height: 0.5)
                                         }
                                         .padding(.vertical, 1)
@@ -1224,25 +1372,25 @@ struct VoiceInteractionUserBubble: View {
                                             HStack(spacing: 5) {
                                                 Text(line.role == "user" ? String(localized: "我") : "AI")
                                                     .font(.system(size: 10.5 * scale, weight: .bold))
-                                                    .foregroundColor(line.role == "user" ? .indigo : .white)
+                                                    .foregroundColor(line.role == "user" ? bp.voiceUserPillFg : bp.voiceAIPillFg)
                                                     .padding(.horizontal, 5.5)
                                                     .padding(.vertical, 1.5)
                                                     .background(
                                                         Capsule().fill(
                                                             line.role == "user"
-                                                                ? Color.white.opacity(0.92)
-                                                                : Color.white.opacity(0.22)
+                                                                ? bp.voiceUserPillBg
+                                                                : bp.voiceAIPillBg
                                                         )
                                                     )
                                                 if let clk = Self.shortClock(line.time) {
                                                     Text(clk)
                                                         .font(.system(size: 10.5 * scale, design: .monospaced))
-                                                        .foregroundColor(.white.opacity(0.65))
+                                                        .foregroundColor(bp.foreground.opacity(0.65))
                                                 }
                                             }
                                             Text(line.text)
                                                 .font(.system(size: 13.5 * scale))
-                                                .foregroundColor(.white)
+                                                .foregroundColor(bp.foreground)
                                                 .lineSpacing(2.5 * scale)
                                                 .multilineTextAlignment(.leading)
                                                 .fixedSize(horizontal: false, vertical: true)
@@ -1253,7 +1401,7 @@ struct VoiceInteractionUserBubble: View {
                         } else if !cleanedText.isEmpty {
                             Text(cleanedText)
                                 .font(.system(size: 14 * scale))
-                                .foregroundColor(.white)
+                                .foregroundColor(bp.foreground)
                                 .lineSpacing(3 * scale)
                                 .multilineTextAlignment(.leading)
                         }
@@ -1263,8 +1411,12 @@ struct VoiceInteractionUserBubble: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, isExpanded ? 12 : 10)
-            .background(Color.indigo)
+            .background(bp.background)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(bp.borderColor ?? .clear, lineWidth: 0.6)
+            )
         }
         .buttonStyle(.plain)
         .contextMenu {
@@ -1320,6 +1472,7 @@ struct ScheduledTaskUserBubble: View {
     let slashCommands: [SlashCommandMention]
     @Binding var isExpanded: Bool
     @Environment(\.isShareExport) private var isShareExport
+    @Environment(\.colorScheme) private var colorScheme
 
     private var bodyScale: CGFloat {
         isShareExport ? 1.0 : AppSettings.shared.fontSizeScale.bodyScale
@@ -1327,6 +1480,7 @@ struct ScheduledTaskUserBubble: View {
 
     var body: some View {
         let scale = bodyScale
+        let bp = AppSettings.shared.userBubbleStyle.palette(for: colorScheme)
         Button {
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
             withAnimation(.easeInOut(duration: 0.2)) {
@@ -1338,31 +1492,31 @@ struct ScheduledTaskUserBubble: View {
                     HStack(spacing: 6) {
                         Image(systemName: "alarm")
                             .font(.system(size: 16 * scale, weight: .medium))
-                            .foregroundColor(.white)
+                            .foregroundColor(bp.foreground)
                         Text("定时任务")
                             .font(.system(size: 14 * scale, weight: .medium))
-                            .foregroundColor(.white)
+                            .foregroundColor(bp.foreground)
                     }
                 } else {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 6) {
                             Image(systemName: "alarm")
                                 .font(.system(size: 14 * scale, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.85))
+                                .foregroundColor(bp.foreground.opacity(0.85))
                             Text("定时任务")
                                 .font(.system(size: 12 * scale, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.85))
+                                .foregroundColor(bp.foreground.opacity(0.85))
                         }
                         SlashCommandTextRenderer.render(
                             text: bodyText,
                             mentions: slashCommands,
-                            iconColor: .white.withAlphaComponent(0.85),
+                            iconColor: bp.iconUIColor,
                             iconSize: 15 * scale,
                             enableSkillLinks: true
                         )
                         .font(.system(size: 14.5 * scale))
-                        .foregroundColor(.white)
-                        .tint(.white)
+                        .foregroundColor(bp.foreground)
+                        .tint(bp.foreground)
                         .lineSpacing(3 * scale)
                         .multilineTextAlignment(.leading)
                         .fixedSize(horizontal: false, vertical: true)
@@ -1371,8 +1525,12 @@ struct ScheduledTaskUserBubble: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(Color.indigo)
+            .background(bp.background)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(bp.borderColor ?? .clear, lineWidth: 0.6)
+            )
         }
         .buttonStyle(.plain)
         .accessibilityLabel(String(localized: "定时任务"))
@@ -1383,6 +1541,7 @@ struct ScheduledTaskUserBubble: View {
 private struct UserBubbleQuotedTextCard: View {
     let quote: QuotedTextItem
     let scale: CGFloat
+    let palette: UserBubblePalette
 
     @State private var isExpanded = false
 
@@ -1407,21 +1566,21 @@ private struct UserBubbleQuotedTextCard: View {
                 HStack(spacing: 4) {
                     Image(systemName: "quote.opening")
                         .font(.system(size: 10 * scale, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.82))
-                    Text(quote.displayLabel?.isEmpty == false ? (quote.displayLabel ?? String(localized: "引用")) : String(localized: "引用"))
+                        .foregroundColor(palette.foreground.opacity(0.82))
+                    Text(quote.displayLabel?.isEmpty == false ? (quote.displayLabel ?? String(localized: "引用回复")) : String(localized: "引用回复"))
                         .font(.system(size: 11 * scale, weight: .semibold))
-                        .foregroundColor(.white.opacity(0.82))
+                        .foregroundColor(palette.foreground.opacity(0.82))
                     if isLongQuote {
                         Spacer(minLength: 4)
                         Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
                             .font(.system(size: 9.5 * scale, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.68))
+                            .foregroundColor(palette.foreground.opacity(0.68))
                     }
                 }
 
                 Text(previewText)
                     .font(.system(size: 13 * scale))
-                    .foregroundColor(.white.opacity(0.94))
+                    .foregroundColor(palette.foreground.opacity(0.94))
                     .lineLimit(isExpanded ? nil : 3)
                     .multilineTextAlignment(.leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1430,10 +1589,10 @@ private struct UserBubbleQuotedTextCard: View {
             .padding(.trailing, 10)
             .padding(.vertical, 7)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color.white.opacity(0.14))
+            .background(palette.overlaySurface)
             .overlay(alignment: .leading) {
                 Capsule(style: .continuous)
-                    .fill(Color.white.opacity(0.78))
+                    .fill(palette.quoteBarColor)
                     .frame(width: 3)
                     .padding(.leading, 8)
                     .padding(.vertical, 6)

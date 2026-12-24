@@ -215,21 +215,26 @@ class MainActivity : ComponentActivity() {
         conversationListViewModel = viewModelProvider[ConversationListViewModel::class.java]
         chatViewModel = viewModelProvider[ChatViewModel::class.java]
 
+        // Capture ViewModel/session locals instead of `this@MainActivity` so ViewModels surviving
+        // configuration changes never retain a destroyed Activity reference.
+        val sessionRef = session
+        val convListVm = conversationListViewModel
+        val chatVm = chatViewModel
         pairingViewModel.setPreheatAction {
-            conversationListViewModel.loadInitialData()
+            convListVm.loadInitialData()
         }
-        chatViewModel.onConversationUpdated = { item ->
-            conversationListViewModel.upsertConversation(item)
+        chatVm.onConversationUpdated = { item ->
+            convListVm.upsertConversation(item)
         }
-        chatViewModel.onConversationDeleted = { cid ->
-            conversationListViewModel.removeConversationLocally(cid)
-            if (session.removeSplitCascade(cid) && session.splitDetailStack.value.isEmpty) {
-                chatViewModel.detachActiveStreamForRouteExit(cid)
+        chatVm.onConversationDeleted = { cid ->
+            convListVm.removeConversationLocally(cid)
+            if (sessionRef.removeSplitCascade(cid) && sessionRef.splitDetailStack.value.isEmpty) {
+                chatVm.detachActiveStreamForRouteExit(cid)
             }
         }
-        conversationListViewModel.onConversationDeletedFromList = { cid ->
-            if (session.removeSplitCascade(cid) && session.splitDetailStack.value.isEmpty) {
-                chatViewModel.detachActiveStreamForRouteExit(cid)
+        convListVm.onConversationDeletedFromList = { cid ->
+            if (sessionRef.removeSplitCascade(cid) && sessionRef.splitDetailStack.value.isEmpty) {
+                chatVm.detachActiveStreamForRouteExit(cid)
             }
         }
         liveActivityManager.onBackgroundTaskEnded = { cid, _ ->
@@ -362,6 +367,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             val themeMode by prefs.themeModeFlow.collectAsState()
+            val userBubbleStyle by prefs.userBubbleStyleFlow.collectAsState()
             val localeTags = androidx.compose.ui.platform.LocalConfiguration.current.locales.toLanguageTags()
             val currentLangPref by L10n.currentLangFlow.collectAsState()
             val appLang = remember(localeTags, currentLangPref) { L10n.currentLang }
@@ -377,7 +383,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             CompositionLocalProvider(LocalLayoutDirection provides layoutDirection) {
-            AntigravityTheme(themeMode = themeMode) {
+            AntigravityTheme(themeMode = themeMode, userBubbleStyle = userBubbleStyle) {
                 val navController = rememberNavController()
                 activeNavController = navController
                 val currentBackStackEntry by navController.currentBackStackEntryAsState()
@@ -1561,6 +1567,10 @@ class MainActivity : ComponentActivity() {
             }
             val lastProbe = connectionManager.lastProbeTime.value ?: 0L
             val probeStale = System.currentTimeMillis() - lastProbe > 15_000L
+            val hasDirectCandidate = !prefs.lanServerUrl.isNullOrBlank() ||
+                (!prefs.customServerUrl.isNullOrBlank() && ConnectionManager.isPrivateOrTailscaleHost(ConnectionManager.extractHost(prefs.customServerUrl!!)))
+            val activeIsPrivateDirect = !prefs.gatewayBaseUrl.isNullOrBlank() &&
+                ConnectionManager.isPrivateOrTailscaleHost(ConnectionManager.extractHost(prefs.gatewayBaseUrl!!))
             val hasUnselectedLan = !prefs.lanServerUrl.isNullOrBlank() &&
                 !ConnectionManager.isSameEndpoint(prefs.gatewayBaseUrl, prefs.lanServerUrl)
             val needsLanCheck = connectionManager.isDirectWifi && hasUnselectedLan
@@ -1570,7 +1580,7 @@ class MainActivity : ComponentActivity() {
                 )
             lifecycleScope.launch(Dispatchers.IO) {
                 val vpnChanged = connectionManager.refreshVpnStateIfChanged()
-                val needsVpnLanCheck = connectionManager.isVpnActive && !connectionManager.isDirectWifi && hasUnselectedLan
+                val needsVpnLanCheck = connectionManager.isVpnActive && !connectionManager.isDirectWifi && hasDirectCandidate && !activeIsPrivateDirect
                 if (needsLanCheck) {
                     val switched = connectionManager.probeLanFastIfNeeded(prefs, force = true)
                     if (switched) return@launch

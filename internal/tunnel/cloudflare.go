@@ -10,11 +10,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
@@ -26,6 +28,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/config"
+	"antigravity-mobile/internal/i18n"
 	"antigravity-mobile/internal/procutil"
 	"antigravity-mobile/internal/relay"
 	"antigravity-mobile/internal/securefile"
@@ -589,7 +592,7 @@ func FindCloudflaredBinary() string {
 		if isValidCloudflared(bin) {
 			return bin
 		}
-		slog.Warn(fmt.Sprintf("⚠️  系统路径中的 cloudflared 损坏或无效 (%s)，将尝试使用本地专用版本...", bin))
+		slog.Warn(i18n.SanitizeCLI(i18n.CatKV("cli.tunnel.cf_corrupt_path", "path", bin)))
 	}
 	binDir := filepath.Join(config.GetDataDir(), "bin")
 	binName := "cloudflared"
@@ -619,7 +622,7 @@ func EnsureCloudflaredBinary(ctx context.Context) (string, error) {
 
 	// 3. Needs download
 	_ = os.MkdirAll(binDir, 0755)
-	slog.Info("⏬ 正在拉取 Cloudflare 穿透引擎二进制文件 (~65MB)...")
+	slog.Info(i18n.SanitizeCLI(i18n.Cat("cli.tunnel.cf_downloading")))
 
 	downloadURLs := getCloudflaredDownloadURLs()
 	if len(downloadURLs) == 0 {
@@ -630,10 +633,10 @@ func EnsureCloudflaredBinary(ctx context.Context) (string, error) {
 	for _, rawURL := range downloadURLs {
 		downloadErr = downloadAndInstallBinary(ctx, rawURL, targetPath)
 		if downloadErr == nil {
-			slog.Info(fmt.Sprintf("✅ Cloudflare 穿透引擎安装成功: %s", targetPath))
+			slog.Info(i18n.SanitizeCLI(i18n.CatKV("cli.tunnel.cf_installed", "path", targetPath)))
 			return targetPath, nil
 		}
-		slog.Warn(fmt.Sprintf("⚠️  下载源 %s 失败: %v, 尝试备用源...", rawURL, downloadErr))
+		slog.Warn(i18n.SanitizeCLI(i18n.CatKV("cli.tunnel.cf_mirror_failed", "url", rawURL, "err", downloadErr)))
 	}
 
 	return "", fmt.Errorf("all download mirrors failed: %w", downloadErr)
@@ -677,14 +680,96 @@ func detectLocalProxy() *url.URL {
 	return config.DetectLocalProxy()
 }
 
+var (
+	cloudflaredCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
+	cloudflaredLookupIPFn  = func(ctx context.Context, host string) ([]net.IPAddr, error) {
+		return net.DefaultResolver.LookupIPAddr(ctx, host)
+	}
+)
+
+func isNonPublicCloudflaredAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	return !addr.IsValid() ||
+		addr.IsLoopback() ||
+		addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() ||
+		cloudflaredCGNATPrefix.Contains(addr)
+}
+
+func enforceCloudflaredHTTPSRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("stopped after 10 redirects")
+	}
+	if !strings.EqualFold(req.URL.Scheme, "https") {
+		return fmt.Errorf("refusing cloudflared redirect to non-HTTPS URL: %s", req.URL.String())
+	}
+	host := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(req.URL.Hostname())), ".")
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".local") {
+		return fmt.Errorf("refusing cloudflared redirect to local host: %s", host)
+	}
+	if addr, err := netip.ParseAddr(strings.Trim(host, "[]")); err == nil {
+		if isNonPublicCloudflaredAddr(addr) {
+			return fmt.Errorf("refusing cloudflared redirect to non-public IP: %s", addr.Unmap().String())
+		}
+	}
+	return nil
+}
+
+func safePublicCloudflaredDialContext(base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("invalid cloudflared dial address %q: %w", addr, err)
+		}
+		cleanHost := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+		if cleanHost == "" || cleanHost == "localhost" || strings.HasSuffix(cleanHost, ".localhost") || strings.HasSuffix(cleanHost, ".local") {
+			return nil, fmt.Errorf("refusing cloudflared dial to local host: %s", cleanHost)
+		}
+		if parsed, parseErr := netip.ParseAddr(strings.Trim(cleanHost, "[]")); parseErr == nil {
+			if isNonPublicCloudflaredAddr(parsed) {
+				return nil, fmt.Errorf("refusing cloudflared dial to non-public IP: %s", parsed.Unmap().String())
+			}
+			return base.DialContext(ctx, network, net.JoinHostPort(parsed.Unmap().String(), port))
+		}
+		ips, err := cloudflaredLookupIPFn(ctx, cleanHost)
+		if err != nil {
+			return nil, err
+		}
+		if len(ips) == 0 {
+			return nil, fmt.Errorf("no IP addresses resolved for %q", cleanHost)
+		}
+		publicIPs := make([]string, 0, len(ips))
+		for _, ipAddr := range ips {
+			parsed, ok := netip.AddrFromSlice(ipAddr.IP)
+			if !ok || isNonPublicCloudflaredAddr(parsed) {
+				return nil, fmt.Errorf("refusing cloudflared dial to host %q resolving to non-public IP %s", cleanHost, ipAddr.IP.String())
+			}
+			publicIPs = append(publicIPs, parsed.Unmap().String())
+		}
+		var lastErr error
+		for _, ipStr := range publicIPs {
+			conn, dialErr := base.DialContext(ctx, network, net.JoinHostPort(ipStr, port))
+			if dialErr == nil {
+				return conn, nil
+			}
+			lastErr = dialErr
+		}
+		return nil, lastErr
+	}
+}
+
 func createDownloadHTTPClient(downloadURL string) *http.Client {
 	isOfficialGitHub := strings.HasPrefix(downloadURL, "https://github.com/")
 
+	dialer := &net.Dialer{
+		Timeout:   15 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	transport := &http.Transport{
-		DialContext: (&net.Dialer{
-			Timeout:   15 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
+		DialContext:           dialer.DialContext,
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 20 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
@@ -694,20 +779,22 @@ func createDownloadHTTPClient(downloadURL string) *http.Client {
 	if isOfficialGitHub {
 		// 官方源：尝试使用环境变量或本地探测到的代理
 		if proxyURL := detectLocalProxy(); proxyURL != nil {
-			slog.Info(fmt.Sprintf("⚡ 官方 GitHub 源将使用代理加速连接: %s", proxyURL.Redacted()))
+			slog.Info(i18n.SanitizeCLI(i18n.CatKV("cli.tunnel.cf_github_proxy", "proxy", proxyURL.Redacted())))
 			transport.Proxy = http.ProxyURL(proxyURL)
 		} else {
 			transport.Proxy = http.ProxyFromEnvironment
 		}
 	} else {
-		// 加速镜像站：强制直连，不走代理（避免代理节点干扰或限流）
+		// 加速镜像站：强制直连，不走代理（避免代理节点干扰或限流），并校验解析结果仅为公网 IP 防 SSRF/DNS 重绑定
 		transport.Proxy = nil
+		transport.DialContext = safePublicCloudflaredDialContext(dialer)
 	}
 
 	// 总体超时放宽至 5 分钟，支持大文件在慢速网络下平稳下载
 	return &http.Client{
-		Transport: transport,
-		Timeout:   5 * time.Minute,
+		Transport:     transport,
+		Timeout:       5 * time.Minute,
+		CheckRedirect: enforceCloudflaredHTTPSRedirect,
 	}
 }
 

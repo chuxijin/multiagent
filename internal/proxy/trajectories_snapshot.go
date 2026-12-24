@@ -57,22 +57,25 @@ func subagentLiveParentKey(id string, l subagentLive) string {
 // keyed by (id, rawHash) so computeGatewaySummary, FetchWatcherCascadeSnapshot, and
 // enrichRawTrajectoriesEntries perform O(|delta|) JSON decodes instead of re-parsing 500+ entries.
 type cachedRawSummary struct {
-	rawHash          uint64
-	data             map[string]interface{}
-	status           string
-	stepCount        int
-	busy             bool
-	modTime          time.Time
-	hasTitle         bool
-	hasAnnTitle      bool
-	archived         bool
-	isSubagent       bool
-	isSideQuestion   bool
-	parentID         string
-	rootID           string
-	permissionPreset string
-	sideChildIDs     []string
-	sideTitles       map[string]string
+	rawHash             uint64
+	data                map[string]interface{}
+	status              string
+	stepCount           int
+	busy                bool
+	modTime             time.Time
+	hasTitle            bool
+	hasAnnTitle         bool
+	archived            bool
+	isSubagent          bool
+	isSideQuestion      bool
+	isHiddenAlways      bool
+	isDefaultCLISession bool
+	annProjectID        string
+	parentID            string
+	rootID              string
+	permissionPreset    string
+	sideChildIDs        []string
+	sideTitles          map[string]string
 }
 
 const maxRawSummaryParsedCacheEntries = 4096
@@ -94,14 +97,17 @@ func decodeSingleRawSummary(id string, raw json.RawMessage, rawHash uint64) *cac
 		return nil
 	}
 	cs := &cachedRawSummary{
-		rawHash:        rawHash,
-		data:           m,
-		isSubagent:     isSubagentTrajectoryMap(m, id),
-		isSideQuestion: isSideQuestionTrajectoryMap(m, id),
-		parentID:       extractSummaryParentID(m),
-		rootID:         extractSummaryRootID(m),
-		archived:       isSummaryArchived(m),
-		stepCount:      summaryStepCount(m["stepCount"]),
+		rawHash:             rawHash,
+		data:                m,
+		isSubagent:          isSubagentTrajectoryMap(m, id),
+		isSideQuestion:      isSideQuestionTrajectoryMap(m, id),
+		isHiddenAlways:      isHiddenConversationMap(m, id),
+		isDefaultCLISession: isDefaultCLISessionMap(m, id),
+		annProjectID:        summaryAnnotationProjectID(m),
+		parentID:            extractSummaryParentID(m),
+		rootID:              extractSummaryRootID(m),
+		archived:            isSummaryArchived(m),
+		stepCount:           summaryStepCount(m["stepCount"]),
 	}
 	if st, ok := m["status"].(string); ok {
 		cs.status = st
@@ -524,6 +530,22 @@ func (p *Proxy) fetchAllTrajectoriesIndex(ctx context.Context, port int, token s
 	return idx, err
 }
 
+// peekAllTrajectoriesIndex returns the already-cached trajectories index without issuing a
+// network RPC when cold. Used by hot-path helpers (Watcher detail fetch, stream rawSig) so
+// live sessions get zero-cost waiting-subagent visibility without surprising isolated tests.
+func (p *Proxy) peekAllTrajectoriesIndex(port int, token string, maxAge time.Duration) *allTrajectoriesParsed {
+	if p == nil || port == 0 {
+		return nil
+	}
+	s := &p.allTrajectories
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parsed != nil && s.port == port && s.token == token && (maxAge <= 0 || time.Since(s.fetchedAt) < maxAge) {
+		return s.parsed
+	}
+	return nil
+}
+
 // fetchAllTrajectoriesRawMaxAge is fetchAllTrajectoriesRaw with a caller-chosen freshness bound.
 // maxAge <= 0 forces a refresh (joining one already in flight) and re-populates the shared snapshot,
 // so a periodic poller such as the Watcher keeps it warm for everyone else.
@@ -918,11 +940,15 @@ func isRawSummaryFresher(candidate, existing json.RawMessage) bool {
 		return false
 	}
 
-	// Same timestamp & stepCount: prefer an active running state, newly backfilled or renamed
-	// title, changed annotation metadata (project/pinned/archived/starred/permissionPreset), or
-	// strictly fresher read/unread annotations (e.g. Desktop renamed/viewed/marked unread while
+	// Same timestamp & stepCount: prefer an active running state, a non-running status from a
+	// fresh GetAllCascadeTrajectories reconcile over a stuck RUNNING stream summary, newly
+	// backfilled or renamed title, changed annotation metadata (project/pinned/archived/starred/permissionPreset),
+	// or strictly fresher read/unread annotations (e.g. Desktop renamed/viewed/marked unread while
 	// JetboxSubscribeToSummaries missed or delayed the annotation frame).
 	if cand.Status == "CASCADE_RUN_STATUS_RUNNING" && cur.Status != "CASCADE_RUN_STATUS_RUNNING" {
+		return true
+	}
+	if cur.Status == "CASCADE_RUN_STATUS_RUNNING" && cand.Status != "" && cand.Status != "CASCADE_RUN_STATUS_RUNNING" {
 		return true
 	}
 	if cand.hasTitle() && !cur.hasTitle() {
@@ -933,6 +959,14 @@ func isRawSummaryFresher(candidate, existing json.RawMessage) bool {
 	curViewStrictlyNewer := curHasView && (!candHasView || curView.After(candView))
 
 	if candAnn := cand.annTitle(); candAnn != "" && candAnn != cur.annTitle() {
+		return true
+	}
+	// If Desktop .pbtxt already patched cur.annotations.title ahead of Jetbox while
+	// cur.summary still holds the stale initial prompt, promote the GAT entry once
+	// upstream summary catches up to match cur.annotations.title so auto-translation
+	// self-heals even when Jetbox missed the delta.
+	if candSum := cand.summaryTitle(); candSum != "" && candSum != cur.summaryTitle() &&
+		diskTitleMatchesUpstreamSummary(cur.annTitle(), candSum) {
 		return true
 	}
 	if !curViewStrictlyNewer {
@@ -965,16 +999,17 @@ func isRawSummaryFresher(candidate, existing json.RawMessage) bool {
 	return false
 }
 
-// preserveRicherStreamFields copies streaming-only fields (backgroundTaskCount, notFullyIdle)
-// and any strictly newer annotations.lastUserViewTime from existing onto candidate when
-// candidate replaces existing on an equal-step annotation refresh.
+// preserveRicherStreamFields copies streaming-only fields (backgroundTaskCount, notFullyIdle),
+// any strictly newer annotations.lastUserViewTime, and any existing custom annotations.title
+// missing on candidate when candidate replaces existing on an equal-step annotation refresh.
 func preserveRicherStreamFields(candidate, existing json.RawMessage) json.RawMessage {
 	if len(candidate) == 0 || len(existing) == 0 {
 		return candidate
 	}
 	hasStreamFields := bytes.Contains(existing, []byte(`"backgroundTaskCount"`)) || bytes.Contains(existing, []byte(`"notFullyIdle"`))
 	hasExistingView := bytes.Contains(existing, []byte(`"lastUserViewTime"`))
-	if !hasStreamFields && !hasExistingView {
+	hasExistingTitle := bytes.Contains(existing, []byte(`"annotations"`)) && bytes.Contains(existing, []byte(`"title"`))
+	if !hasStreamFields && !hasExistingView && !hasExistingTitle {
 		return candidate
 	}
 	var candMap, curMap map[string]interface{}
@@ -990,16 +1025,36 @@ func preserveRicherStreamFields(candidate, existing json.RawMessage) json.RawMes
 	if candMod != curMod {
 		return candidate
 	}
+	candStatus, _ := candMap["status"].(string)
+	curStatus, _ := curMap["status"].(string)
+	leftRunningStatus := curStatus == "CASCADE_RUN_STATUS_RUNNING" && candStatus != "" && candStatus != "CASCADE_RUN_STATUS_RUNNING"
 	changed := false
-	for _, k := range [...]string{"backgroundTaskCount", "notFullyIdle"} {
-		if _, hasCand := candMap[k]; !hasCand {
-			if v, hasCur := curMap[k]; hasCur {
-				candMap[k] = v
-				changed = true
+	if !leftRunningStatus {
+		for _, k := range [...]string{"backgroundTaskCount", "notFullyIdle"} {
+			if _, hasCand := candMap[k]; !hasCand {
+				if v, hasCur := curMap[k]; hasCur {
+					candMap[k] = v
+					changed = true
+				}
 			}
 		}
 	}
 	if curAnn, ok := curMap["annotations"].(map[string]interface{}); ok && curAnn != nil {
+		if curTitle, _ := curAnn["title"].(string); strings.TrimSpace(curTitle) != "" && strings.TrimSpace(curTitle) != "未命名会话" {
+			candAnn, _ := candMap["annotations"].(map[string]interface{})
+			candTitle := ""
+			if candAnn != nil {
+				candTitle, _ = candAnn["title"].(string)
+			}
+			if strings.TrimSpace(candTitle) == "" || strings.TrimSpace(candTitle) == "未命名会话" {
+				if candAnn == nil {
+					candAnn = make(map[string]interface{})
+				}
+				candAnn["title"] = curTitle
+				candMap["annotations"] = candAnn
+				changed = true
+			}
+		}
 		if curViewStr, _ := curAnn["lastUserViewTime"].(string); strings.TrimSpace(curViewStr) != "" {
 			if curView, err := parseTime(curViewStr); err == nil && !curView.IsZero() {
 				candAnn, _ := candMap["annotations"].(map[string]interface{})
@@ -1091,6 +1146,7 @@ func (p *Proxy) fetchAllTrajectoriesComplete(ctx context.Context, port int, toke
 					p.invalidateEnrichedListCache()
 				}
 				if len(env.TrajectorySummaries) > 0 {
+					isCLIUpstream := p.isCLIUpstreamForVisibility()
 					var promoted map[string]json.RawMessage
 					for id, raw := range env.TrajectorySummaries {
 						if IsCascadeDeletedOrEvicted(id) {
@@ -1098,6 +1154,11 @@ func (p *Proxy) fetchAllTrajectoriesComplete(ctx context.Context, port int, toke
 							continue
 						}
 						prev, exists := hubEntries[id]
+						if !exists && isHiddenRawSummaryForMode(id, raw, isCLIUpstream) {
+							// Do not resurrect hidden / one-shot CLI tasks from GetAllCascadeTrajectories
+							// when upstream JetboxSubscribeToSummaries intentionally omitted them.
+							continue
+						}
 						if !exists || isCascadeRecentlyMutated(id) || isRawSummaryFresher(raw, prev) {
 							mergedRaw := preserveRicherStreamFields(raw, prev)
 							hubEntries[id] = mergedRaw
@@ -1149,9 +1210,13 @@ func (p *Proxy) fetchAllTrajectoriesComplete(ctx context.Context, port int, toke
 					for id, raw := range env.TrajectorySummaries {
 						merged[id] = raw
 					}
+					isCLIUpstream := p.isCLIUpstreamForVisibility()
 					added := false
 					for id, item := range localSummaries {
 						if _, exists := merged[id]; exists || IsCascadeDeletedOrEvicted(id) {
+							continue
+						}
+						if isHiddenTrajectoryMapForMode(item, id, isCLIUpstream) {
 							continue
 						}
 						if b, merr := json.Marshal(item); merr == nil {
@@ -1429,6 +1494,7 @@ func (p *Proxy) computeGatewaySummary(ctx context.Context, allowFetch bool) *Gat
 	}
 	defaultTrajCache.trajCacheMu.RUnlock()
 
+	isCLIUpstream := p.isCLIUpstreamForVisibility()
 	out := &GatewaySummary{}
 	for id, rawS := range summariesView {
 		if rawS == nil || IsCascadeDeletedOrEvicted(id) || subagentIDs[id] {
@@ -1436,11 +1502,32 @@ func (p *Proxy) computeGatewaySummary(ctx context.Context, allowFetch bool) *Gat
 		}
 		cs := parsedEntries[id]
 		if cs != nil && !hierarchyOverridden[id] {
-			if cs.isSubagent || cs.isSideQuestion {
+			if cs.isSubagent || cs.isSideQuestion || cs.isHiddenAlways {
 				continue
 			}
-		} else if isSubagentTrajectoryMap(rawS, id) || isSideQuestionTrajectoryMap(rawS, id) {
+		} else if isSubagentTrajectoryMap(rawS, id) || isSideQuestionTrajectoryMap(rawS, id) || isHiddenConversationMap(rawS, id) {
 			continue
+		}
+		hierarchyMu.RLock()
+		hMeta := hierarchyCache[id]
+		hierarchyMu.RUnlock()
+		if hMeta.hasSubagentOrScript || hMeta.hiddenAlways {
+			continue
+		}
+		summaryDefCLI := isDefaultCLISessionMap(rawS, id)
+		summaryAnnPID := summaryAnnotationProjectID(rawS)
+		if cs != nil && !hierarchyOverridden[id] {
+			summaryDefCLI = cs.isDefaultCLISession
+			summaryAnnPID = cs.annProjectID
+		}
+		if !isCLIUpstream && (summaryDefCLI || hMeta.defaultCLIProject) {
+			diskPID := ""
+			if summaryAnnPID == "" && !isCloudSummaryMap(rawS) && !p.IsCloudCascade(id) && !p.IsRemoteControlCascade(id) {
+				diskPID = readAnnotationFieldsInDirs(candidates, id).projectID
+			}
+			if isDefaultCLISessionWithOverrides(summaryDefCLI, hMeta.defaultCLIProject, summaryAnnPID, diskPID) {
+				continue
+			}
 		}
 
 		archived := false
@@ -1596,11 +1683,7 @@ func (p *Proxy) sweepDeletedZombiesFromSnapshot(port int, token string) (*allTra
 	if p == nil || port == 0 {
 		return nil, false
 	}
-	convDir := findExistingAntigravitySubPathInDirs(p.antigravityHomeCandidates(), "conversations")
-	if convDir == "" {
-		return nil, false
-	}
-	if _, ok := loadCachedDiskConvIDs(convDir); !ok {
+	if len(loadExistingDiskConvDirs(p.antigravityHomeCandidates())) == 0 {
 		return nil, false
 	}
 

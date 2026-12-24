@@ -3,10 +3,12 @@ package e2ee
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -62,8 +64,8 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 		writeE2EEError(w, http.StatusServiceUnavailable, "ws_bridge_unconfigured")
 		return
 	}
-	if !h.allowDecryptAttempt(r, deviceID) {
-		w.Header().Set("Retry-After", "60")
+	if allowed, retryAfterSec := h.allowDecryptAttemptWithRetryAfter(r, deviceID); !allowed {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 		writeE2EEError(w, http.StatusTooManyRequests, "e2ee_decrypt_rate_limited")
 		return
 	}
@@ -90,7 +92,17 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	// 1. Read encrypted Frame 0 (open control frame) within 10s
 	_ = outerWS.SetReadDeadline(time.Now().Add(10 * time.Second))
 	mt, frame0, err := outerWS.ReadMessage()
-	if err != nil || mt != websocket.BinaryMessage {
+	if err != nil {
+		// Only oversized pre-auth frames (ErrReadLimit) count against the decrypt-failure budget.
+		// Benign client disconnects, cancellations, EOFs, or transient handoff timeouts before
+		// Frame 0 carry no invalid ciphertext and must not trigger e2ee_decrypt_rate_limited.
+		if errors.Is(err, websocket.ErrReadLimit) {
+			h.recordDecryptFailure(r, deviceID)
+			_ = outerWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseMessageTooBig, "open_frame_too_large"))
+		}
+		return
+	}
+	if mt != websocket.BinaryMessage {
 		h.recordDecryptFailure(r, deviceID)
 		_ = outerWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "missing_open_frame"))
 		return
@@ -150,10 +162,16 @@ func (h *Handler) HandleWS(w http.ResponseWriter, r *http.Request) {
 	openQuery := parsedOpenURL.Query()
 	ticketVal := strings.TrimSpace(openQuery.Get("ticket"))
 	allTokens := extractInnerAuthTokens(openReq.Headers, openReq.Path)
-	hasTicketOnly := ticketVal != "" && len(allTokens) == 0
-	if ticketVal != "" && h.PeekTicketDevice != nil {
-		ticketDevID, valid := h.PeekTicketDevice(ticketVal)
-		if !valid || ticketDevID != deviceID {
+	hasTicketOnly := ticketVal != "" && len(allTokens) == 0 && h.PeekTicketDevice != nil
+	if ticketVal != "" {
+		if h.PeekTicketDevice != nil {
+			ticketDevID, valid := h.PeekTicketDevice(ticketVal)
+			if !valid || ticketDevID != deviceID {
+				_ = outerWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "invalid_auth"))
+				return
+			}
+		} else if h.ValidateToken != nil {
+			// Fail closed: ticket ownership cannot be verified when auth validation is enabled without PeekTicketDevice.
 			_ = outerWS.WriteMessage(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.ClosePolicyViolation, "invalid_auth"))
 			return
 		}
@@ -539,7 +557,10 @@ func (h *Handler) closeAllWSWithReason(closeCode int, reason string) {
 	}
 }
 
-const sidecarSessionCookieName = "agy_sidecar_st"
+const (
+	sidecarSessionCookieName    = "agy_sidecar_st"
+	devPreviewSessionCookieName = "agy_devpreview_st"
+)
 
 func stripSidecarSessionCookie(rawCookie string) string {
 	probe := http.Request{Header: http.Header{"Cookie": []string{rawCookie}}}
@@ -549,7 +570,7 @@ func stripSidecarSessionCookie(rawCookie string) string {
 	}
 	kept := make([]string, 0, len(cookies))
 	for _, c := range cookies {
-		if c.Name == sidecarSessionCookieName {
+		if c.Name == sidecarSessionCookieName || c.Name == devPreviewSessionCookieName {
 			continue
 		}
 		kept = append(kept, c.Name+"="+c.Value)

@@ -127,7 +127,15 @@ extension MessageBubbleView {
     }
 
     var agentBubble: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let useInlineSelection = !isStreaming && !isShareExport
+        let bubbleSideQuestionCallback: ((String) -> Void)? = {
+            guard let onSideQuestionSelection, let stepIdx = message.effectiveStepIndex else { return nil }
+            return { snippet in
+                onSideQuestionSelection(stepIdx, snippet)
+            }
+        }()
+
+        let coreBubble = VStack(alignment: .leading, spacing: 8) {
             if let think = message.thinking?.trimmingCharacters(in: .whitespacesAndNewlines), !think.isEmpty {
                 let localizedThinkDur = DesktopToolSummaryFormatter.shortThinkingDuration(message.thinkingDuration)
                 let hasInlineThinkTr = AIAssistManager.shared.isStepDetailTranslateActive
@@ -231,6 +239,9 @@ extension MessageBubbleView {
                 MarkdownContentView(content: displayedAgentContent, isStreaming: isStreaming, onImageTap: { url in
                     onPreviewGallery?(ImageGalleryData(url: url))
                 })
+                .environment(\.inlineSelectionEnabled, useInlineSelection)
+                .environment(\.inlineSelectionQuoteAction, useInlineSelection ? onQuoteSelection : nil)
+                .environment(\.inlineSelectionSideQuestionAction, useInlineSelection ? bubbleSideQuestionCallback : nil)
                 .frame(maxWidth: shouldStabilizeBubbleWidth ? .infinity : nil, alignment: .leading)
                 InlineGitHubPRPillsSection(content: message.content)
             }
@@ -258,99 +269,179 @@ extension MessageBubbleView {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
-        .background(Color(uiColor: .secondarySystemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .contextMenu {
-            // 仅做轻量非空判断；绝不在 body / contextMenu 构建期同步执行 MarkdownPlainText.convert 全量二次解析，
-            // 延迟至用户实际点击菜单项时按需转换。
-            let hasAgentText = !displayedAgentContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            if hasAgentText, (onInsertToParent != nil || onPromoteToStandalone != nil) {
-                Section {
-                    if let onInsertToParent {
-                        Button {
-                            onInsertToParent(agentPlainText)
-                        } label: {
-                            Label("插入主对话", systemImage: "arrow.turn.down.left")
-                        }
-                    }
-                    if let onPromoteToStandalone {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            onPromoteToStandalone()
-                        } label: {
-                            Label(
-                                isPromotingToStandalone ? String(localized: "转换中…") : String(localized: "转为独立对话"),
-                                systemImage: "arrow.up.right.square"
-                            )
-                        }
-                        .disabled(isPromoteDisabled)
-                    }
-                }
-            }
-            if hasAgentText, let onNarrate {
-                Section {
-                    Button {
-                        onNarrate(agentPlainText)
-                    } label: {
-                        Label("语音播报", systemImage: "speaker.wave.2")
-                    }
-                }
-            }
 
-            if (onFork != nil && message.effectiveStepIndex != nil) || (hasAgentText && onAskBtw != nil) {
-                Section {
-                    if let onFork, message.effectiveStepIndex != nil {
-                        Button {
-                            onFork(message)
-                        } label: {
-                            Label("分叉会话", systemImage: "arrow.triangle.branch")
-                        }
-                    }
-                    if hasAgentText, let onAskBtw {
-                        Button {
-                            onAskBtw(message.effectiveStepIndex, agentPlainText)
-                        } label: {
-                            Label("旁路提问", systemImage: "questionmark.bubble")
-                        }
-                    }
-                }
+        let previewMaxWidth: CGFloat = {
+            if let avail = markdownAvailableWidth, avail.isFinite, avail > 0 {
+                return avail + 28
             }
+            return min(520, max(240, UIScreen.main.bounds.width - 72))
+        }()
 
-            if hasAgentText || !message.imageUrls.isEmpty {
-                Section {
-                    if hasAgentText {
-                        Button {
-                            onPresentTextSelection?(BubbleTextSelectionPresentation(
-                                title: String(localized: "选择文本"),
-                                content: agentPlainText,
-                                markdownContent: displayedAgentContent,
-                                stepIndex: message.effectiveStepIndex,
-                                canQuote: true,
-                                canSideQuestion: onAskBtw != nil
-                            ))
-                        } label: {
-                            Label("选择文本", systemImage: "selection.pin.in.out")
-                        }
-                        Button {
-                            copyWholeText(agentPlainText)
-                        } label: {
-                            Label("复制全文", systemImage: "doc.on.doc")
-                        }
-                        if let onExportMarkdown {
+        return coreBubble
+            .background(
+                Color(uiColor: .secondarySystemBackground)
+                    .onTapGesture {
+                        InlineSelectionCoordinator.shared.clearActiveSelection()
+                    }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .contextMenu {
+                // 仅做轻量非空判断；绝不在 body / contextMenu 构建期同步执行 MarkdownPlainText.convert 全量二次解析，
+                // 延迟至用户实际点击菜单项时按需转换。
+                let hasAgentText = !displayedAgentContent.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if hasAgentText, (onInsertToParent != nil || onPromoteToStandalone != nil) {
+                    Section {
+                        if let onInsertToParent {
                             Button {
-                                onExportMarkdown(displayedAgentContent)
+                                InlineSelectionCoordinator.shared.clearActiveSelection()
+                                onInsertToParent(agentPlainText)
                             } label: {
-                                Label("导出MD", systemImage: "square.and.arrow.down")
+                                Label("插入主对话", systemImage: "arrow.uturn.backward")
+                            }
+                        }
+                        if let onPromoteToStandalone {
+                            Button {
+                                InlineSelectionCoordinator.shared.clearActiveSelection()
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                onPromoteToStandalone()
+                            } label: {
+                                Label(
+                                    isPromotingToStandalone ? String(localized: "转换中…") : String(localized: "转为独立对话"),
+                                    systemImage: "arrow.up.forward.square"
+                                )
+                            }
+                            .disabled(isPromoteDisabled)
+                        }
+                    }
+                }
+                if hasAgentText, let onNarrate {
+                    Section {
+                        Button {
+                            InlineSelectionCoordinator.shared.clearActiveSelection()
+                            onNarrate(agentPlainText)
+                        } label: {
+                            Label("语音播报", systemImage: "speaker.wave.2")
+                        }
+                    }
+                }
+
+                if (onFork != nil && message.effectiveStepIndex != nil) || (hasAgentText && onAskBtw != nil) {
+                    Section {
+                        if let onFork, message.effectiveStepIndex != nil {
+                            Button {
+                                InlineSelectionCoordinator.shared.clearActiveSelection()
+                                onFork(message)
+                            } label: {
+                                Label("分叉会话", systemImage: "arrow.triangle.branch")
+                            }
+                        }
+                        if hasAgentText, let onAskBtw {
+                            Button {
+                                InlineSelectionCoordinator.shared.clearActiveSelection()
+                                onAskBtw(message.effectiveStepIndex, agentPlainText)
+                            } label: {
+                                Label("旁路提问", systemImage: "questionmark.bubble")
                             }
                         }
                     }
-                    if hasAgentText || !message.imageUrls.isEmpty {
-                        shareLongImageButton
+                }
+
+                if hasAgentText || !message.imageUrls.isEmpty {
+                    Section {
+                        if hasAgentText {
+                            Button {
+                                InlineSelectionCoordinator.shared.clearActiveSelection()
+                                onPresentTextSelection?(BubbleTextSelectionPresentation(
+                                    title: String(localized: "选择文本"),
+                                    content: agentPlainText,
+                                    markdownContent: displayedAgentContent,
+                                    stepIndex: message.effectiveStepIndex,
+                                    canQuote: true,
+                                    canSideQuestion: onAskBtw != nil
+                                ))
+                            } label: {
+                                Label("选择文本", systemImage: "selection.pin.in.out")
+                            }
+                            Button {
+                                InlineSelectionCoordinator.shared.clearActiveSelection()
+                                copyWholeText(agentPlainText)
+                            } label: {
+                                Label("复制全文", systemImage: "doc.on.doc")
+                            }
+                            if let onExportMarkdown {
+                                Button {
+                                    InlineSelectionCoordinator.shared.clearActiveSelection()
+                                    onExportMarkdown(displayedAgentContent)
+                                } label: {
+                                    Label("导出MD", systemImage: "square.and.arrow.down")
+                                }
+                            }
+                        }
+                        if hasAgentText || !message.imageUrls.isEmpty {
+                            shareLongImageButton
+                        }
                     }
                 }
+            } preview: {
+                // Render a clean pure-SwiftUI-Text preview (`inlineSelectionEnabled = false`) on demand
+                // so tall bubbles whose top scrolled offscreen never exhibit blank `_UITextTiledLayer` tiles.
+                agentContextMenuPreview(maxWidth: previewMaxWidth)
+                    .environment(\.colorScheme, colorScheme)
+            }
+    }
+
+    @ViewBuilder
+    private func agentContextMenuPreview(maxWidth: CGFloat) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let think = message.thinking?.trimmingCharacters(in: .whitespacesAndNewlines), !think.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "brain.head.profile")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.indigo)
+                    Text(
+                        DesktopToolSummaryFormatter.shortThinkingDuration(message.thinkingDuration)
+                            .map { String(localized: "已深度思考 · \($0)") }
+                            ?? String(localized: "已深度思考")
+                    )
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.secondary)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.indigo.opacity(0.08))
+                .clipShape(Capsule())
+            }
+
+            if !message.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                MarkdownContentView(content: displayedAgentContent, isStreaming: false)
+                    .environment(\.inlineSelectionEnabled, false)
+                    .environment(\.markdownAvailableWidth, max(120, maxWidth - 28))
+            }
+
+            if fallbackAgentImageURLs.count == 1, let url = URL(string: fallbackAgentImageURLs[0]) {
+                agentAsyncImageBubble(for: url, gallery: fallbackAgentGalleryItems, index: 0)
+            } else if fallbackAgentImageURLs.count > 1 {
+                agentMultiImageRow
+            }
+
+            if !message.artifacts.isEmpty {
+                VStack(spacing: 8) {
+                    ForEach(message.artifacts, id: \.uri) { artifact in
+                        ArtifactPreviewCardView(artifact: artifact)
+                    }
+                }
+                .padding(.top, 2)
             }
         }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: maxWidth, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxHeight: 420, alignment: .topLeading)
+        .clipped()
+        .background(Color(uiColor: .secondarySystemBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
     
     /// Image URLs attached to the agent message that are not already rendered

@@ -287,6 +287,15 @@ func ResetAutoSwitchForTest() {
 	defaultAutoSwitch.saveMu.Unlock()
 }
 
+func cloneAutoSwitchCandidates(src []string) []string {
+	if len(src) == 0 {
+		return []string{}
+	}
+	out := make([]string, len(src))
+	copy(out, src)
+	return out
+}
+
 // GetAutoSwitchResponse returns the current auto-switch configuration and status snapshot.
 func GetAutoSwitchResponse() AutoSwitchResponse {
 	if config.StrictAntigravityDataDirEnabled() {
@@ -298,10 +307,19 @@ func GetAutoSwitchResponse() AutoSwitchResponse {
 			CockpitInstalled: false,
 		}
 	}
+	if IsAccountBackendDisabled() {
+		cfg := DefaultAutoSwitchConfig()
+		cfg.Enabled = false
+		return AutoSwitchResponse{
+			Config:           cfg,
+			Status:           AutoSwitchStatus{State: "disabled", Reason: "backend_disabled"},
+			CockpitInstalled: false,
+		}
+	}
 	defaultAutoSwitch.mu.Lock()
 	defaultAutoSwitch.ensureLoadedLocked()
 	cfg := defaultAutoSwitch.cfg
-	cfg.Candidates = append([]string(nil), cfg.Candidates...)
+	cfg.Candidates = cloneAutoSwitchCandidates(cfg.Candidates)
 	st := defaultAutoSwitch.status
 	defaultAutoSwitch.mu.Unlock()
 	return AutoSwitchResponse{
@@ -315,6 +333,9 @@ func GetAutoSwitchResponse() AutoSwitchResponse {
 func UpdateAutoSwitchConfig(patch AutoSwitchConfigPatch) (AutoSwitchResponse, error) {
 	if config.StrictAntigravityDataDirEnabled() {
 		return AutoSwitchResponse{}, ErrSwitchProfileIsolated
+	}
+	if IsAccountBackendDisabled() {
+		return AutoSwitchResponse{}, ErrAccountBackendDisabled
 	}
 	defaultAutoSwitch.mu.Lock()
 	defaultAutoSwitch.ensureLoadedLocked()
@@ -364,7 +385,7 @@ func UpdateAutoSwitchConfig(patch AutoSwitchConfigPatch) (AutoSwitchResponse, er
 	cfgPath := defaultAutoSwitch.cfgPath
 	statePath := defaultAutoSwitch.statePath
 	cfgCopy := defaultAutoSwitch.cfg
-	cfgCopy.Candidates = append([]string(nil), cfgCopy.Candidates...)
+	cfgCopy.Candidates = cloneAutoSwitchCandidates(cfgCopy.Candidates)
 	stCopy := defaultAutoSwitch.status
 	cfgSeq := defaultAutoSwitch.cfgSeq
 	stateSeq := defaultAutoSwitch.stateSeq
@@ -565,6 +586,9 @@ func buildAutoSwitchAlert(lang, bucketKey, fromEmail, toEmail string, toRemPct f
 func EvaluateAutoSwitch(resp *CockpitQuotaResponse, liveEmail string, rt AutoSwitchRuntime) AutoSwitchStatus {
 	if config.StrictAntigravityDataDirEnabled() {
 		return AutoSwitchStatus{State: "disabled", Reason: "profile_isolated"}
+	}
+	if IsAccountBackendDisabled() {
+		return AutoSwitchStatus{State: "disabled", Reason: "backend_disabled"}
 	}
 	nowFn := rt.Now
 	if nowFn == nil {

@@ -73,7 +73,7 @@ public final class TipJarManager {
     public static var bundleIDBase: String {
         let raw = Bundle.main.bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if raw.isEmpty {
-            return "com.ghsaimo.antigravity"
+            return "com.chuxijin.multiagent"
         }
         if raw.hasSuffix(".ActivityExtension") {
             return String(raw.dropLast(".ActivityExtension".count))

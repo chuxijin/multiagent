@@ -210,27 +210,10 @@ internal suspend fun ApiClient.sendMessageImpl(
     val payload = buildJsonObject {
         put("cascadeId", cascadeId)
         cleanScope?.let { put("draftScopeKey", it) }
-        putJsonArray("items") {
-            cleanSlashes.forEachIndexed { idx, cmd ->
-                if (idx > 0) {
-                    addJsonObject { put("text", " ") }
-                }
-                addJsonObject {
-                    putJsonObject("item") {
-                        putJsonObject("slashCommand") {
-                            putJsonObject("info") { put("name", cmd) }
-                        }
-                    }
-                }
-            }
-            // 带命令时文本前补一个空格，让服务端生成的显示文本是 "/cmd1 /cmd2 内容"；只有命令没有文本时不带文本条目
-            if (cleanSlashes.isEmpty() || text.isNotEmpty()) {
-                addJsonObject {
-                    put("text", if (cleanSlashes.isEmpty()) text else " $text")
-                }
-            }
+        put("items", buildSendMessageItems(text, cleanSlashes))
+        if (text.isNotEmpty()) {
+            put("text", text)
         }
-        put("text", text)
         if (images.isNotEmpty()) {
             // Only media[] is stored by language_server (and read by the model); sending the
             // legacy images[] copy as well would double the upload.
@@ -478,6 +461,8 @@ internal suspend fun ApiClient.setManagedQueueEnabledImpl(
 }
 
 
+private val ATTACHMENT_ID_PATH_REGEX = Regex("/api/v1/attachments/([^/?#]+)")
+
 internal fun ApiClient.buildMediaDownloadRequestImpl(
     url: HttpUrl
 ) : Request {
@@ -507,7 +492,7 @@ internal suspend fun ApiClient.downloadMediaToCacheImpl(
     val parsedUrl = resolvedUrl.toHttpUrlOrNull()
         ?: return@withContext Result.failure(IllegalArgumentException("Unsupported media URL"))
     val safeExt = CacheManager.sanitizeMediaExtOrNull(extHint) ?: "mp4"
-    val attachmentId = Regex("/api/v1/attachments/([^/?#]+)").find(clean)?.groupValues?.getOrNull(1)
+    val attachmentId = ATTACHMENT_ID_PATH_REGEX.find(clean)?.groupValues?.getOrNull(1)
     val keys = buildList {
         add(clean)
         if (resolvedUrl != clean) add(resolvedUrl)
@@ -780,6 +765,34 @@ internal suspend fun ApiClient.stopTaskImpl(
                 Result.success(Unit)
             } else {
                 Result.failure(RuntimeException(formatHttpError(response, "停止任务失败".loc)))
+            }
+        }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+}
+
+internal suspend fun ApiClient.triggerAutoCompactImpl(
+    cascadeId: String,
+    source: String = "android_notif_compact"
+) : Result<Unit> = withContext(Dispatchers.IO) {
+    val baseUrl = currentBaseUrl ?: return@withContext Result.failure(IllegalStateException("未配置网关地址".loc))
+    val url = "$baseUrl/gateway/auto-compact/trigger"
+    val payload = buildJsonObject {
+        put("cascadeId", cascadeId)
+        if (source.isNotBlank()) put("source", source)
+    }.toString()
+    try {
+        val req = buildAuthorizedRequest(url)
+            .post(payload.toRequestBody(jsonMediaType))
+            .build()
+        client.newCall(req).await().use { response ->
+            if (response.isSuccessful) {
+                Result.success(Unit)
+            } else {
+                Result.failure(RuntimeException(formatHttpError(response, "压缩上下文失败".loc)))
             }
         }
     } catch (ce: CancellationException) {
@@ -1066,6 +1079,28 @@ internal suspend fun ApiClient.markConversationAsReadImpl(
  * Note: Image authentication is handled via Authorization Header (configured in Coil ImageLoader)
  * avoiding deprecated query tokens.
  */
+
+internal fun buildSendMessageItems(text: String, cleanSlashes: List<String>): JsonArray = buildJsonArray {
+    cleanSlashes.forEachIndexed { idx, cmd ->
+        if (idx > 0) {
+            addJsonObject { put("text", " ") }
+        }
+        addJsonObject {
+            putJsonObject("item") {
+                putJsonObject("slashCommand") {
+                    putJsonObject("info") { put("name", cmd) }
+                }
+            }
+        }
+    }
+    // 带命令时文本前补一个空格，让服务端生成的显示文本是 "/cmd1 /cmd2 内容"；
+    // 纯图片/无文本或纯命令消息不生成空 {"text":""} 条目（与 iOS/Web 及 AGY CLI 1.6.1 一致）
+    if (text.isNotEmpty()) {
+        addJsonObject {
+            put("text", if (cleanSlashes.isEmpty()) text else " $text")
+        }
+    }
+}
 
 internal fun ApiClient.resolveMediaURLImpl(
     raw: String,

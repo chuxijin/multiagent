@@ -1,6 +1,7 @@
 package com.antigravity.mobile.ui.screen
 
 import com.antigravity.mobile.ui.util.loc
+import com.antigravity.mobile.ui.util.requestFocusSafely
 import com.antigravity.mobile.ui.viewmodel.SendDeliveryOverride
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
@@ -341,12 +342,15 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
         }
     }
 
+    val rootBrowserCascadeId = uiState.parentConversationId?.takeIf { it.isNotBlank() } ?: uiState.cascadeId
+
     // MCP 工具与技能看板 / 全局后台任务中心
     if (showMcpSkillsSheet) {
         val hasAnyBgTasks = uiState.runningTasks.isNotEmpty() || uiState.globalBackgroundTasks.isNotEmpty()
         McpSkillsSheet(
             initialTab = mcpSkillsInitialTabOverride ?: if (hasAnyBgTasks) McpSkillsTab.TASKS else McpSkillsTab.MCP,
             currentConversationId = uiState.cascadeId,
+            rootConversationId = rootBrowserCascadeId,
             hasActiveSwarm = uiState.swarmBrief?.active == true,
             onSelectConversation = { targetId, targetTitle ->
                 openSubagent(
@@ -363,6 +367,9 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                 showMcpSkillsSheet = false
                 mcpSkillsInitialTabOverride = null
                 onCreateAutomationWithPrompt()
+            },
+            onAddElementQuote = { snippet ->
+                viewModel.addQuote(snippet)
             },
             onDismiss = {
                 showMcpSkillsSheet = false
@@ -777,6 +784,7 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
         SubagentDetailBottomSheet(
             subagent = sa,
             onDismissRequest = { selectedWorkflowSubagent = null },
+            rootConversationId = rootBrowserCascadeId,
             confirmBeforeStop = confirmBeforeStop,
             onStopSubagent = { item ->
                 viewModel.stopSubagent(item.conversationId)
@@ -800,6 +808,14 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
         )
     }
 
+    hostBrowserTakeoverUrl?.let { targetUrl ->
+        BrowserViewerDialog(
+            cascadeId = rootBrowserCascadeId,
+            initialUrl = targetUrl,
+            onDismiss = { hostBrowserTakeoverUrl = null }
+        )
+    }
+
     pendingExternalLink?.let { pending ->
         ExternalLinkActionSheet(
             action = pending,
@@ -807,7 +823,9 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                 // ExternalLinkActionSheet already triggered haptic.light() on row tap.
                 dismissKeyboard()
                 val clean = confirmed.url.trim()
-                if (isExternalWebUrl(clean) && isSafeExternalHttpUrl(clean)) {
+                if (DevPreviewUrlHelper.isLocalhostDevUrl(clean)) {
+                    handleFileOrLinkClick(clean, confirmed.label ?: clean)
+                } else if (isExternalWebUrl(clean) && isSafeExternalHttpUrl(clean)) {
                     if (GitHubPRLinkExtractor.parseUrl(clean) != null) {
                         selectedGitHubPRUrl = clean
                     } else {
@@ -816,6 +834,14 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                 } else {
                     handleFileOrLinkClick(confirmed.url, confirmed.label ?: confirmed.url)
                 }
+            },
+            onPreviewLocalhost = { confirmed ->
+                dismissKeyboard()
+                handleFileOrLinkClick(confirmed.url.trim(), confirmed.label ?: confirmed.url.trim())
+            },
+            onTakeoverInHostBrowser = { confirmed ->
+                dismissKeyboard()
+                hostBrowserTakeoverUrl = confirmed.url.trim()
             },
             onCopied = { msg ->
                 if (pendingExternalLinkFromModal) {
@@ -1074,10 +1100,9 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
 
         LaunchedEffect(Unit) {
             delay(40L)
-            try {
-                expandedFocusRequester.requestFocus()
+            if (expandedFocusRequester.requestFocusSafely()) {
                 keyboardController?.show()
-            } catch (_: Exception) {}
+            }
         }
 
         fun insertOverlayTrigger(symbol: String) {
@@ -1106,10 +1131,9 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
             composerState.pendingSlashCursor = nextPos
             composerState.fieldValue = TextFieldValue(text = updated, selection = TextRange(nextPos))
             viewModel.onInputTextChanged(updated)
-            try {
-                expandedFocusRequester.requestFocus()
+            if (expandedFocusRequester.requestFocusSafely()) {
                 keyboardController?.show()
-            } catch (_: Exception) {}
+            }
         }
 
         Box(

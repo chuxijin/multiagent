@@ -144,7 +144,7 @@ extension McpSkillsSheet {
                             Button(role: .destructive) {
                                 signOutPluginAuthFlow(provider: provider, accountId: nil)
                             } label: {
-                                Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
+                                Label("退出登录", systemImage: "rectangle.portrait.and.arrow.forward")
                             }
                         }
                     }
@@ -1087,9 +1087,138 @@ extension McpSkillsSheet {
         }
     }
 
+    func refreshDevPreviewPorts(forceRefresh: Bool) async {
+        guard let url = settings.gatewayURL ?? settings.serverURL else { return }
+        let extraPorts = DevPreviewURLBuilder.extractPorts(from: backgroundTasks.map { "\($0.commandLine) \($0.toolSummary ?? "")" })
+        isLoadingDevPreviewPorts = true
+        defer { isLoadingDevPreviewPorts = false }
+        if let portsRes = try? await APIClient.shared.fetchDevPreviewPorts(extraPorts: extraPorts, refresh: forceRefresh, baseURL: url) {
+            self.devPreviewPorts = portsRes.ports
+        }
+    }
+
+    @ViewBuilder
+    var localPreviewSection: some View {
+        Section(
+            header: HStack {
+                Text(String(localized: "本地预览"))
+                Spacer()
+                if isLoadingDevPreviewPorts {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                } else {
+                    Button {
+                        Task { await refreshDevPreviewPorts(forceRefresh: true) }
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundColor(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            },
+            footer: Text(String(localized: "仅代理电脑端白名单 localhost 开发端口（经既有 E2EE 隧道加密）。"))
+                .font(.system(size: 11.5))
+        ) {
+            // 1. Auto-detected live dev ports
+            ForEach(devPreviewPorts) { item in
+                HStack(spacing: 11) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.indigo.opacity(0.14))
+                            .frame(width: 32, height: 32)
+                        Image(systemName: "desktopcomputer")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.indigo)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(item.displayHost)
+                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                .foregroundColor(.primary)
+                                .lineLimit(1)
+                            if item.hmrLikely {
+                                Text("HMR")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundColor(.teal)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(Color.teal.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        Text("\(item.framework) · \(item.title)")
+                            .font(.system(size: 11.5))
+                            .foregroundColor(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 6)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if let launch = DevPreviewURLBuilder.buildLaunch(port: item.port, path: "/", title: item.title) {
+                            activeDevPreviewLaunch = launch
+                        }
+                    } label: {
+                        Text(String(localized: "预览"))
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 5.5)
+                            .background(Color.indigo)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.vertical, 2)
+            }
+
+            // 2. Manual local port entry
+            HStack(spacing: 10) {
+                Image(systemName: "number")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(.secondary)
+                    .frame(width: 24)
+                TextField(String(localized: "输入本地端口，如 3000 / 5173"), text: $manualPreviewPortInput)
+                    .font(.system(size: 13.5))
+                    .keyboardType(.numberPad)
+                    .submitLabel(.go)
+                    .onSubmit {
+                        openManualPreviewPort()
+                    }
+                Button {
+                    openManualPreviewPort()
+                } label: {
+                    Text(String(localized: "打开"))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundColor(.indigo)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.indigo.opacity(0.13))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.vertical, 1)
+        }
+    }
+
+    private func openManualPreviewPort() {
+        let trimmed = manualPreviewPortInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let port = Int(trimmed), let launch = DevPreviewURLBuilder.buildLaunch(port: port) else {
+            showNoticeToast(String(localized: "请输入有效的白名单开发端口（如 3000、5173、8080）"))
+            return
+        }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        manualPreviewPortInput = ""
+        activeDevPreviewLaunch = launch
+    }
+
     @ViewBuilder
     var backgroundTasksSection: some View {
         let list = filteredBackgroundTasks
+        if searchText.isEmpty {
+            localPreviewSection
+        }
         if isLoading && backgroundTasks.isEmpty {
             Section {
                 VStack(spacing: 10) {
@@ -1313,6 +1442,7 @@ extension McpSkillsSheet {
                             } label: {
                                 HStack(spacing: 3) {
                                     Image(systemName: "text.alignleft")
+                                        .flipsForRightToLeftLayoutDirection(true)
                                         .font(.system(size: 11))
                                     Text(isLogExpanded ? String(localized: "收起终端日志") : String(localized: "查看最新终端日志"))
                                         .font(.system(size: 11.5, weight: .medium))

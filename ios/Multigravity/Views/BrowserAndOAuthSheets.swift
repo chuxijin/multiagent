@@ -33,6 +33,7 @@ public struct BrowserViewerSheet: View {
     @State private var isLoading: Bool = true
     @State private var isBusyAction: Bool = false
     @State private var errorMessage: String? = nil
+    @State private var emptyReasonMessage: String? = nil
     @State private var statusBanner: String? = nil
     @State private var pollTask: Task<Void, Never>? = nil
     @State private var lastRenewAt: Date = .distantPast
@@ -44,6 +45,27 @@ public struct BrowserViewerSheet: View {
     }
 
     private var gatewayURL: URL? { AppSettings.shared.gatewayURL ?? AppSettings.shared.serverURL }
+
+    public static func sanitizedCascadeId(_ cascadeId: String?) -> String? {
+        guard let raw = cascadeId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let lower = raw.lowercased()
+        if lower.hasPrefix("local_draft_") || lower.hasPrefix("draft_") {
+            return nil
+        }
+        if lower == "global" || lower == "home" || lower == "newconversation" || lower == "customview" {
+            return nil
+        }
+        if raw.contains(":") || raw.rangeOfCharacter(from: .whitespacesAndNewlines) != nil {
+            return nil
+        }
+        return raw
+    }
+
+    private var effectiveCascadeId: String? {
+        Self.sanitizedCascadeId(cascadeId)
+    }
 
     public var body: some View {
         NavigationStack {
@@ -71,6 +93,7 @@ public struct BrowserViewerSheet: View {
                         .autocorrectionDisabled()
                         .keyboardType(.URL)
                         .submitLabel(.go)
+                        .environment(\.layoutDirection, .leftToRight)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 6)
                         .background(Color(uiColor: .secondarySystemBackground))
@@ -147,7 +170,7 @@ public struct BrowserViewerSheet: View {
                     } else if isLoading {
                         VStack(spacing: 10) {
                             ProgressView()
-                            Text("正在连接宿主机浏览器画面...")
+                            Text("正在连接内置浏览器画面...")
                                 .font(.system(size: 13))
                                 .foregroundColor(.secondary)
                         }
@@ -167,9 +190,22 @@ public struct BrowserViewerSheet: View {
                             .buttonStyle(.bordered)
                         }
                     } else {
-                        Text("暂无可用浏览器标签页")
-                            .font(.system(size: 13.5))
-                            .foregroundColor(.secondary)
+                        VStack(spacing: 10) {
+                            Image(systemName: "safari")
+                                .font(.system(size: 30))
+                                .foregroundColor(.secondary)
+                            Text(emptyReasonMessage ?? String(localized: "暂无可用浏览器标签页"))
+                                .font(.system(size: 13))
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 24)
+                            if effectiveCascadeId != nil {
+                                Button("重试连接") {
+                                    Task { await bootstrapViewer() }
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
                     }
 
                     if let banner = statusBanner {
@@ -178,10 +214,12 @@ public struct BrowserViewerSheet: View {
                             Text(banner)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundColor(.white)
+                                .multilineTextAlignment(.center)
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
                                 .background(Color.black.opacity(0.72))
                                 .clipShape(Capsule())
+                                .padding(.horizontal, 16)
                                 .padding(.bottom, 10)
                         }
                         .allowsHitTesting(false)
@@ -211,56 +249,66 @@ public struct BrowserViewerSheet: View {
                                 .tint(.indigo)
                                 .disabled(inputTextToSend.isEmpty || isBusyAction)
                         }
-                        HStack(spacing: 8) {
-                            Button { sendWheel(deltaY: -360) } label: {
-                                Label("上滑", systemImage: "arrow.up")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-
-                            Button { sendWheel(deltaY: 360) } label: {
-                                Label("下滑", systemImage: "arrow.down")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-
-                            Button { sendKey(key: "Enter", code: "Enter", keyCode: 13) } label: {
-                                Text("回车")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-
-                            Button { sendKey(key: "Backspace", code: "Backspace", keyCode: 8) } label: {
-                                Image(systemName: "delete.left")
-                                    .font(.system(size: 11.5))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-
-                            Spacer()
-
-                            if let img = frameImage {
-                                Button {
-                                    UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    statusBanner = String(localized: "已保存浏览器图片到相册")
-                                } label: {
-                                    Label("保存图片", systemImage: "square.and.arrow.down")
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                Button { sendWheel(deltaY: -360) } label: {
+                                    Label("上滑", systemImage: "arrow.up")
                                         .font(.system(size: 11.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button { sendWheel(deltaY: 360) } label: {
+                                    Label("下滑", systemImage: "arrow.down")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button { sendKey(key: "Enter", code: "Enter", keyCode: 13) } label: {
+                                    Text("回车")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button { sendKey(key: "Backspace", code: "Backspace", keyCode: 8) } label: {
+                                    Image(systemName: "delete.backward")
+                                        .font(.system(size: 11.5))
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                if let img = frameImage {
+                                    Button {
+                                        UIImageWriteToSavedPhotosAlbum(img, nil, nil, nil)
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        statusBanner = String(localized: "已保存浏览器图片到相册")
+                                    } label: {
+                                        Label("保存图片", systemImage: "square.and.arrow.down")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .lineLimit(1)
+                                            .fixedSize(horizontal: true, vertical: false)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.mini)
+                                }
+
+                                Button { Task { await fetchFrameOnce() } } label: {
+                                    Label("刷新", systemImage: "camera.viewfinder")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
                             }
-
-                            Button { Task { await fetchFrameOnce() } } label: {
-                                Label("刷新", systemImage: "camera.viewfinder")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -310,7 +358,7 @@ public struct BrowserViewerSheet: View {
             pollTask = nil
             let sid = sessionId
             let tok = controlToken
-            let cid = cascadeId
+            let cid = effectiveCascadeId
             let tid = selectedTabId
             if let gw = gatewayURL {
                 Task.detached {
@@ -344,17 +392,37 @@ public struct BrowserViewerSheet: View {
         }
         isLoading = true
         errorMessage = nil
+        emptyReasonMessage = nil
+        guard let cid = effectiveCascadeId else {
+            emptyReasonMessage = String(localized: "请先进入一个具体对话，再接管该对话的内置浏览器标签页")
+            isLoading = false
+            return
+        }
         do {
-            let tabsResp = try await APIClient.shared.fetchBrowserTabs(cascadeId: cascadeId, baseURL: gw)
+            let tabsResp = try await APIClient.shared.fetchBrowserTabs(cascadeId: cid, baseURL: gw)
+            if tabsResp.needsConversation == true {
+                emptyReasonMessage = String(localized: "请先进入一个具体对话，再接管该对话的内置浏览器标签页")
+                isLoading = false
+                return
+            }
             let list = tabsResp.tabs ?? []
             tabs = list
+            if list.isEmpty {
+                if tabsResp.hasBrowserHost == true {
+                    emptyReasonMessage = String(localized: "当前对话暂无可接管的内置浏览器标签页，请先让 Agent 在 Antigravity 内置浏览器中打开网页（不支持系统 Chrome/Safari）")
+                } else {
+                    emptyReasonMessage = String(localized: "桌面端尚未启用内置浏览器远程流（需保持 Antigravity 窗口开启，且账号已开通远程浏览器流功能）")
+                }
+                isLoading = false
+                return
+            }
             let chosen = list.first(where: { $0.active == true }) ?? list.first
             selectedTabId = chosen?.tabId
             if let u = chosen?.url { addressText = u }
             if let w = chosen?.widthPx, w > 0 { frameWidthPx = w }
             if let h = chosen?.heightPx, h > 0 { frameHeightPx = h }
 
-            let openResp = try await APIClient.shared.openBrowserView(cascadeId: cascadeId, tabId: selectedTabId, baseURL: gw)
+            let openResp = try await APIClient.shared.openBrowserView(cascadeId: cid, tabId: selectedTabId, baseURL: gw)
             sessionId = openResp.sessionId
             if let tid = openResp.tab?.tabId, !tid.isEmpty { selectedTabId = tid }
             if let u = openResp.tab?.url, !u.isEmpty { addressText = u }
@@ -382,8 +450,44 @@ public struct BrowserViewerSheet: View {
 
     @MainActor
     private func switchToTab(_ tabId: String) async {
+        guard tabId != selectedTabId || sessionId == nil else { return }
+        guard let gw = gatewayURL, let cid = effectiveCascadeId else { return }
+        pollTask?.cancel()
+        pollTask = nil
+        if let prevSid = sessionId {
+            if let prevTok = controlToken, !prevTok.isEmpty {
+                try? await APIClient.shared.releaseBrowserControl(
+                    cascadeId: cid,
+                    sessionId: prevSid,
+                    tabId: selectedTabId,
+                    controlToken: prevTok,
+                    baseURL: gw
+                )
+            }
+            try? await APIClient.shared.closeBrowserView(sessionId: prevSid, baseURL: gw)
+        }
+        controlToken = nil
+        isControlling = false
+        sessionId = nil
         selectedTabId = tabId
-        await fetchFrameOnce()
+        frameImage = nil
+        isLoading = true
+        errorMessage = nil
+        do {
+            let openResp = try await APIClient.shared.openBrowserView(cascadeId: cid, tabId: tabId, baseURL: gw)
+            sessionId = openResp.sessionId
+            if let tid = openResp.tab?.tabId, !tid.isEmpty { selectedTabId = tid }
+            if let u = openResp.tab?.url, !u.isEmpty { addressText = u }
+            lastRenewAt = Date()
+            await fetchFrameOnce()
+            isLoading = false
+            startPolling()
+        } catch {
+            if !isRequestCancellation(error) {
+                errorMessage = error.localizedDescription
+            }
+            isLoading = false
+        }
     }
 
     @MainActor
@@ -411,7 +515,7 @@ public struct BrowserViewerSheet: View {
         guard let gw = gatewayURL else { return }
         do {
             let resp = try await APIClient.shared.readBrowserFrame(
-                cascadeId: cascadeId,
+                cascadeId: effectiveCascadeId,
                 sessionId: sessionId,
                 tabId: selectedTabId,
                 maxWidthPx: 960,
@@ -449,7 +553,7 @@ public struct BrowserViewerSheet: View {
         defer { isBusyAction = false }
         do {
             let resp = try await APIClient.shared.takeBrowserControl(
-                cascadeId: cascadeId,
+                cascadeId: effectiveCascadeId,
                 sessionId: sessionId,
                 tabId: selectedTabId,
                 baseURL: gw
@@ -468,7 +572,7 @@ public struct BrowserViewerSheet: View {
         isBusyAction = true
         defer { isBusyAction = false }
         try? await APIClient.shared.releaseBrowserControl(
-            cascadeId: cascadeId,
+            cascadeId: effectiveCascadeId,
             sessionId: sessionId,
             tabId: selectedTabId,
             controlToken: controlToken,
@@ -486,7 +590,7 @@ public struct BrowserViewerSheet: View {
             defer { isBusyAction = false }
             do {
                 _ = try await APIClient.shared.controlBrowserTab(
-                    cascadeId: cascadeId,
+                    cascadeId: effectiveCascadeId,
                     sessionId: sessionId,
                     tabId: selectedTabId,
                     controlToken: controlToken,
@@ -510,7 +614,7 @@ public struct BrowserViewerSheet: View {
             defer { isBusyAction = false }
             do {
                 _ = try await APIClient.shared.controlBrowserTab(
-                    cascadeId: cascadeId,
+                    cascadeId: effectiveCascadeId,
                     sessionId: sessionId,
                     tabId: selectedTabId,
                     controlToken: controlToken,
@@ -530,13 +634,13 @@ public struct BrowserViewerSheet: View {
         guard let gw = gatewayURL else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let events: [[String: JSONValue]] = [
-            ["kind": .string("pointer_down"), "x": .int(x), "y": .int(y), "buttons": .int(1), "clickCount": .int(1)],
-            ["kind": .string("pointer_up"), "x": .int(x), "y": .int(y), "buttons": .int(0), "clickCount": .int(1)]
+            ["kind": .string("pointer_down"), "x": .int(x), "y": .int(y), "button": .string("MOUSE_BUTTON_LEFT"), "buttons": .int(1), "clickCount": .int(1)],
+            ["kind": .string("pointer_up"), "x": .int(x), "y": .int(y), "button": .string("MOUSE_BUTTON_LEFT"), "buttons": .int(0), "clickCount": .int(1)]
         ]
         Task { @MainActor in
             do {
                 _ = try await APIClient.shared.controlBrowserTab(
-                    cascadeId: cascadeId,
+                    cascadeId: effectiveCascadeId,
                     sessionId: sessionId,
                     tabId: selectedTabId,
                     controlToken: controlToken,
@@ -563,7 +667,7 @@ public struct BrowserViewerSheet: View {
         ]
         Task { @MainActor in
             _ = try? await APIClient.shared.controlBrowserTab(
-                cascadeId: cascadeId,
+                cascadeId: effectiveCascadeId,
                 sessionId: sessionId,
                 tabId: selectedTabId,
                 controlToken: controlToken,
@@ -587,7 +691,7 @@ public struct BrowserViewerSheet: View {
         ]
         Task { @MainActor in
             _ = try? await APIClient.shared.controlBrowserTab(
-                cascadeId: cascadeId,
+                cascadeId: effectiveCascadeId,
                 sessionId: sessionId,
                 tabId: selectedTabId,
                 controlToken: controlToken,
@@ -608,7 +712,7 @@ public struct BrowserViewerSheet: View {
         ]
         Task { @MainActor in
             _ = try? await APIClient.shared.controlBrowserTab(
-                cascadeId: cascadeId,
+                cascadeId: effectiveCascadeId,
                 sessionId: sessionId,
                 tabId: selectedTabId,
                 controlToken: controlToken,
@@ -641,6 +745,7 @@ public struct OAuthHybridSheet: View {
     public let authUrl: String
     public let isLoopbackCallback: Bool
     public let mcpServerName: String?
+    public let cascadeId: String?
     public let onCompleted: () -> Void
 
     @State private var callbackURLInput: String = ""
@@ -655,16 +760,21 @@ public struct OAuthHybridSheet: View {
         authUrl: String,
         isLoopbackCallback: Bool,
         mcpServerName: String? = nil,
+        cascadeId: String? = nil,
         onCompleted: @escaping () -> Void
     ) {
         self.title = title
         self.authUrl = authUrl
         self.isLoopbackCallback = isLoopbackCallback
         self.mcpServerName = mcpServerName
+        self.cascadeId = cascadeId
         self.onCompleted = onCompleted
     }
 
     private var gatewayURL: URL? { AppSettings.shared.gatewayURL ?? AppSettings.shared.serverURL }
+    private var canTakeoverInBrowser: Bool {
+        isLoopbackCallback && BrowserViewerSheet.sanitizedCascadeId(cascadeId) != nil
+    }
 
     public var body: some View {
         NavigationStack {
@@ -688,19 +798,22 @@ public struct OAuthHybridSheet: View {
                         .foregroundColor(.secondary)
                         .lineLimit(3)
                         .textSelection(.enabled)
+                        .environment(\.layoutDirection, .leftToRight)
                 }
 
                 Section(
                     header: Text("推荐授权方式"),
                     footer: Text(isLoopbackCallback
-                        ? String(localized: "此授权回调指向电脑端 127.0.0.1，推荐直接在电脑内置浏览器中接管登录；也可先在手机浏览器完成登录，再将最后跳转失败的 http://127.0.0.1 链接粘贴到下方转发回电脑端。")
+                        ? (canTakeoverInBrowser
+                            ? String(localized: "此授权回调指向电脑端 127.0.0.1，推荐直接在电脑内置浏览器中接管登录；也可先在手机浏览器完成登录，再将最后跳转失败的 http://127.0.0.1 链接粘贴到下方转发回电脑端。")
+                            : String(localized: "此授权回调指向电脑端 127.0.0.1，请先在手机浏览器完成登录，再将最后跳转失败的 http://127.0.0.1 链接粘贴到下方转发回电脑端。"))
                         : String(localized: "点击下方按钮在系统浏览器完成授权后返回刷新状态即可。"))
                 ) {
-                    if isLoopbackCallback {
+                    if canTakeoverInBrowser {
                         Button {
                             showBrowserViewer = true
                         } label: {
-                            Label("在电脑浏览器中接管登录（推荐）", systemImage: "safari.fill")
+                            Label("在内置浏览器中接管登录（推荐）", systemImage: "safari.fill")
                                 .font(.system(size: 14.5, weight: .semibold))
                                 .foregroundColor(.indigo)
                         }
@@ -714,8 +827,9 @@ public struct OAuthHybridSheet: View {
                             openURL(u)
                         }
                     } label: {
-                        Label("在手机浏览器中打开授权页", systemImage: "arrow.up.right.square")
-                            .font(.system(size: 14))
+                        Label("在手机浏览器中打开授权页", systemImage: "arrow.up.forward.square")
+                            .font(.system(size: isLoopbackCallback && !canTakeoverInBrowser ? 14.5 : 14, weight: isLoopbackCallback && !canTakeoverInBrowser ? .semibold : .regular))
+                            .foregroundColor(isLoopbackCallback && !canTakeoverInBrowser ? .indigo : .primary)
                     }
 
                     Button {
@@ -734,6 +848,7 @@ public struct OAuthHybridSheet: View {
                             .font(.system(size: 12.5, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .environment(\.layoutDirection, .leftToRight)
                         Button {
                             submitCallbackForward()
                         } label: {
@@ -754,6 +869,7 @@ public struct OAuthHybridSheet: View {
                             .font(.system(size: 12.5, design: .monospaced))
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
+                            .environment(\.layoutDirection, .leftToRight)
                         Button {
                             submitMcpAuthCode(serverName: srv)
                         } label: {
@@ -784,7 +900,7 @@ public struct OAuthHybridSheet: View {
             }
         }
         .sheet(isPresented: $showBrowserViewer, onDismiss: { onCompleted() }) {
-            BrowserViewerSheet(cascadeId: nil, initialNavigateURL: authUrl)
+            BrowserViewerSheet(cascadeId: cascadeId, initialNavigateURL: authUrl)
         }
     }
 

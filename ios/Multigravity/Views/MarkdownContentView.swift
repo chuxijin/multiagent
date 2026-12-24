@@ -4,6 +4,10 @@ private struct CurrentCascadeIdKey: EnvironmentKey {
     static let defaultValue: String? = nil
 }
 
+private struct RootBrowserCascadeIdKey: EnvironmentKey {
+    static let defaultValue: String? = nil
+}
+
 private struct MarkdownAvailableWidthKey: EnvironmentKey {
     static let defaultValue: CGFloat? = nil
 }
@@ -41,6 +45,11 @@ extension EnvironmentValues {
     public var currentCascadeId: String? {
         get { self[CurrentCascadeIdKey.self] }
         set { self[CurrentCascadeIdKey.self] = newValue }
+    }
+
+    public var rootBrowserCascadeId: String? {
+        get { self[RootBrowserCascadeIdKey.self] }
+        set { self[RootBrowserCascadeIdKey.self] = newValue }
     }
 
     public var markdownAvailableWidth: CGFloat? {
@@ -92,6 +101,7 @@ public struct MarkdownContentView: View {
     @Environment(\.shareCardUseNord) var shareCardUseNord
     @Environment(\.shareCardThemeID) var shareCardThemeID
     @Environment(\.currentCascadeId) var currentCascadeId
+    @Environment(\.rootBrowserCascadeId) var rootBrowserCascadeId
     @Environment(\.chatReadingRow) var chatReadingRow
     @Environment(\.markdownAvailableWidth) var markdownAvailableWidth
     @Environment(\.markdownFontScaleMultiplier) var markdownFontScaleMultiplier
@@ -100,6 +110,7 @@ public struct MarkdownContentView: View {
     @Environment(\.markdownDetailsOwnerID) var markdownDetailsOwnerID
     @Environment(\.markdownDetailsScopePath) var markdownDetailsScopePath
     @Environment(\.markdownDetailsNestingDepth) var markdownDetailsNestingDepth
+    @Environment(\.inlineSelectionEnabled) var inlineSelectionEnabled
     @Environment(\.openURL) private var parentOpenURL
 
     var effectiveDetailsOwnerID: String {
@@ -159,25 +170,131 @@ public struct MarkdownContentView: View {
         }
     }
 
+    private enum CoalescedRenderUnit: Identifiable {
+        case single(MarkdownBlock)
+        case coalescedText(id: String, segments: [CoalescedMarkdownSegment])
+
+        var id: String {
+            switch self {
+            case .single(let block): return block.id
+            case .coalescedText(let id, _): return id
+            }
+        }
+    }
+
+    private static func coalesceTextBlocks(_ blocks: [MarkdownBlock], bodyScale: CGFloat) -> [CoalescedRenderUnit] {
+        var units: [CoalescedRenderUnit] = []
+        var segmentBuffer: [CoalescedMarkdownSegment] = []
+        var firstBufferedBlockID: String? = nil
+
+        func flushBuffer() {
+            if !segmentBuffer.isEmpty {
+                let runID = "coalesced|\(firstBufferedBlockID ?? "run")|\(units.count)"
+                units.append(.coalescedText(id: runID, segments: segmentBuffer))
+                segmentBuffer.removeAll(keepingCapacity: true)
+                firstBufferedBlockID = nil
+            }
+        }
+
+        for block in blocks {
+            switch block {
+            case .heading(let id, let level, let text):
+                if firstBufferedBlockID == nil { firstBufferedBlockID = id }
+                segmentBuffer.append(.heading(level: level, text: text))
+
+            case .paragraph(let id, let text):
+                let cleanText = MarkdownContentView.replaceHtmlBreaks(in: text)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                let planSegs = MarkdownContentView.parsePlanSegments(cleanText)
+                if planSegs.count <= 1 && planSegs.first?.isPlanButton != true {
+                    if firstBufferedBlockID == nil { firstBufferedBlockID = id }
+                    segmentBuffer.append(.paragraph(text: cleanText))
+                } else {
+                    flushBuffer()
+                    units.append(.single(block))
+                }
+
+            case .list(let id, let items, let indents):
+                if let merged = Self.tryBuildAllPlainBulletListItems(items: items, indents: indents, bodyScale: bodyScale) {
+                    if firstBufferedBlockID == nil { firstBufferedBlockID = id }
+                    segmentBuffer.append(.list(items: merged))
+                } else {
+                    flushBuffer()
+                    units.append(.single(block))
+                }
+
+            case .orderedList(let id, let startIndex, let items):
+                if let merged = Self.tryBuildAllPlainOrderedListItems(startIndex: startIndex, items: items, bodyScale: bodyScale) {
+                    if firstBufferedBlockID == nil { firstBufferedBlockID = id }
+                    segmentBuffer.append(.list(items: merged))
+                } else {
+                    flushBuffer()
+                    units.append(.single(block))
+                }
+
+            default:
+                flushBuffer()
+                units.append(.single(block))
+            }
+        }
+        flushBuffer()
+        return units
+    }
+
     @ViewBuilder
     private func renderAllBlocks(bodyScale: CGFloat, codeScale: CGFloat, lastBlockID: String?) -> some View {
-        ForEach(blocks) { block in
-            let isTailStreaming = (lastBlockID != nil && block.id == lastBlockID)
-            EquatableMarkdownBlock(
-                block: block,
-                isStreamingTail: isTailStreaming,
-                bodyScale: bodyScale,
-                codeScale: codeScale,
-                colorScheme: colorScheme,
-                isShareExport: isShareExport,
-                shareCardUseNord: shareCardUseNord,
-                shareCardThemeID: shareCardThemeID,
-                currentCascadeId: currentCascadeId,
-                markdownAvailableWidth: markdownAvailableWidth
-            ) {
-                renderBlock(block, isStreamingTail: isTailStreaming, bodyScale: bodyScale, codeScale: codeScale)
+        if inlineSelectionEnabled && !isStreaming && !isShareExport && !shouldUseLazyBlockStack {
+            let units = Self.coalesceTextBlocks(blocks, bodyScale: bodyScale)
+            ForEach(units) { unit in
+                switch unit {
+                case .coalescedText(_, let segments):
+                    MathAwareCoalescedTextView(
+                        segments: segments,
+                        bodyScale: bodyScale,
+                        blockSpacing: markdownBlockSpacing,
+                        colorScheme: colorScheme
+                    )
+                case .single(let block):
+                    EquatableMarkdownBlock(
+                        block: block,
+                        isStreamingTail: false,
+                        bodyScale: bodyScale,
+                        codeScale: codeScale,
+                        colorScheme: colorScheme,
+                        isShareExport: isShareExport,
+                        shareCardUseNord: shareCardUseNord,
+                        shareCardThemeID: shareCardThemeID,
+                        currentCascadeId: currentCascadeId,
+                        rootBrowserCascadeId: rootBrowserCascadeId,
+                        markdownAvailableWidth: markdownAvailableWidth,
+                        inlineSelectionEnabled: inlineSelectionEnabled
+                    ) {
+                        renderBlock(block, isStreamingTail: false, bodyScale: bodyScale, codeScale: codeScale)
+                    }
+                    .equatable()
+                }
             }
-            .equatable()
+        } else {
+            ForEach(blocks) { block in
+                let isTailStreaming = (lastBlockID != nil && block.id == lastBlockID)
+                EquatableMarkdownBlock(
+                    block: block,
+                    isStreamingTail: isTailStreaming,
+                    bodyScale: bodyScale,
+                    codeScale: codeScale,
+                    colorScheme: colorScheme,
+                    isShareExport: isShareExport,
+                    shareCardUseNord: shareCardUseNord,
+                    shareCardThemeID: shareCardThemeID,
+                    currentCascadeId: currentCascadeId,
+                    rootBrowserCascadeId: rootBrowserCascadeId,
+                    markdownAvailableWidth: markdownAvailableWidth,
+                    inlineSelectionEnabled: inlineSelectionEnabled
+                ) {
+                    renderBlock(block, isStreamingTail: isTailStreaming, bodyScale: bodyScale, codeScale: codeScale)
+                }
+                .equatable()
+            }
         }
     }
 
@@ -374,7 +491,11 @@ public struct MarkdownContentView: View {
             if isShareExport {
                 shareExportPlaceholder(String(localized: "推荐插件：\(catalogId)，请在 App 中查看"))
             } else {
-                PluginCardBlockView(catalogId: catalogId, conversationId: currentCascadeId)
+                PluginCardBlockView(
+                    catalogId: catalogId,
+                    conversationId: currentCascadeId,
+                    browserCascadeId: rootBrowserCascadeId ?? currentCascadeId
+                )
                     .background(ChatMediaMarker(id: block.id, source: catalogId))
             }
 
@@ -426,7 +547,9 @@ private struct EquatableMarkdownBlock<Content: View>: View, Equatable {
     let shareCardUseNord: Bool?
     let shareCardThemeID: String?
     let currentCascadeId: String?
+    let rootBrowserCascadeId: String?
     let markdownAvailableWidth: CGFloat?
+    let inlineSelectionEnabled: Bool
     @ViewBuilder let content: () -> Content
 
     static func == (lhs: Self, rhs: Self) -> Bool {
@@ -439,7 +562,9 @@ private struct EquatableMarkdownBlock<Content: View>: View, Equatable {
             && lhs.shareCardUseNord == rhs.shareCardUseNord
             && lhs.shareCardThemeID == rhs.shareCardThemeID
             && lhs.currentCascadeId == rhs.currentCascadeId
+            && lhs.rootBrowserCascadeId == rhs.rootBrowserCascadeId
             && lhs.markdownAvailableWidth == rhs.markdownAvailableWidth
+            && lhs.inlineSelectionEnabled == rhs.inlineSelectionEnabled
     }
 
     var body: some View {
@@ -644,6 +769,7 @@ private struct PluginCardOAuthContext: Identifiable {
 private struct PluginCardBlockView: View {
     let catalogId: String
     let conversationId: String?
+    let browserCascadeId: String?
 
     @State private var isInstalling = false
     @State private var isStartingAuth = false
@@ -718,6 +844,7 @@ private struct PluginCardBlockView: View {
                 authUrl: ctx.authUrl,
                 isLoopbackCallback: ctx.isLoopbackCallback,
                 mcpServerName: ctx.mcpServerName,
+                cascadeId: browserCascadeId ?? conversationId,
                 onCompleted: {
                     Task {
                         statusText = nil

@@ -8,7 +8,7 @@ enum class UploadState { COMPRESSING, PENDING, UPLOADING, DONE, FAILED }
 
 /**
  * Describes a video selected by the user that exceeds the active transport ceiling
- * (64 MB on relay pool, 200 MB on direct connection), awaiting confirmation to compress & upload.
+ * (128 MB on relay pool, 200 MB on direct connection), awaiting confirmation to compress & upload.
  */
 data class PendingOversizedVideo(
     val id: String = UUID.randomUUID().toString(),

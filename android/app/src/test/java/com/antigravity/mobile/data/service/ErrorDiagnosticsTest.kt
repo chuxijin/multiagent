@@ -111,14 +111,14 @@ class ErrorDiagnosticsTest {
     fun `413 relay_response_too_large shows dedicated shared-bandwidth relay limit guide`() {
         val resp = fakeResponse(
             413,
-            """{"error":"relay_response_too_large","message":"File exceeds the 64 MB relay limit."}""",
+            """{"error":"relay_response_too_large","message":"File exceeds the 128 MB relay limit."}""",
             "relay_response_too_large"
         )
         val formatted = ErrorDiagnostics.formatHttpResponseError(resp)
         val guide = ErrorDiagnostics.diagnose("下载文档失败: $formatted")
         assertEquals(ErrorCategory.PAYLOAD_TOO_LARGE, guide.category)
         assertEquals(ErrorSeverity.WARNING, guide.severity)
-        assertEquals("文件超过中继 64MB 限制", guide.title)
+        assertEquals("文件超过中继 128MB 限制", guide.title)
         assertTrue(guide.summary.contains("免费中继节点带宽资源有限"))
         assertEquals(3, guide.checks.size)
         assertTrue(guide.checks[0].contains("局域网直连"))
@@ -618,5 +618,71 @@ class ErrorDiagnosticsTest {
         } finally {
             L10n.setLanguagePreference(prevPref)
         }
+    }
+
+    @Test
+    fun `e2ee_decrypt_rate_limited 429 never maps to model quota and shows E2EE temporary protection across locales`() {
+        val prevPref = L10n.getLanguagePreference()
+        try {
+            L10n.setLanguagePreference("zh-Hans")
+            val resp = fakeResponse(429, """{"error":"e2ee_decrypt_rate_limited"}""", "e2ee_decrypt_rate_limited")
+            val formatted = ErrorDiagnostics.formatHttpResponseError(resp)
+            assertTrue("Formatted banner should show E2EE protection title, got: $formatted", formatted.contains("端到端加密触发临时保护"))
+            assertFalse("Formatted banner must never blame model quota: $formatted", formatted.contains("模型额度受限"))
+
+            val guide = ErrorDiagnostics.diagnose(formatted)
+            assertEquals(ErrorCategory.RATE_LIMITED, guide.category)
+            assertEquals(ErrorSeverity.WARNING, guide.severity)
+            assertEquals("端到端加密触发临时保护", guide.title)
+            assertTrue(guide.summary.contains("非模型额度受限"))
+            assertEquals(ErrorSuggestedAction.OPEN_SETTINGS, guide.primaryAction)
+            assertEquals(ErrorSuggestedAction.RETRY, guide.secondaryAction)
+            assertTrue(guide.showsLinkDiagnostics)
+            assertTrue(guide.checks.any { it.contains("60 秒") })
+            assertTrue(guide.checks.any { it.contains("mgy pair") })
+
+            val report = ErrorDiagnostics.formatReport(guide, emptyList())
+            assertTrue(report.contains("NOT an upstream model quota"))
+            assertTrue(report.contains("mgy pair"))
+            assertFalse(report.contains("instead of changing gateway pairing config"))
+
+            L10n.setLanguagePreference("en")
+            val enGuide = ErrorDiagnostics.diagnose(429, "e2ee_decrypt_rate_limited", "e2ee_decrypt_rate_limited")
+            assertEquals("E2EE temporary protection triggered", enGuide.title)
+            assertTrue(enGuide.summary.contains("not a model quota limit", ignoreCase = true))
+            assertTrue(enGuide.checks.any { it.contains("mgy pair") })
+
+            // e2ee_open_decrypt_failed maps to AUTH_EXPIRED
+            val openFailGuide = ErrorDiagnostics.diagnose(1008, "e2ee_open_decrypt_failed", "e2ee_open_decrypt_failed")
+            assertEquals(ErrorCategory.AUTH_EXPIRED, openFailGuide.category)
+
+            // e2ee_rpc_busy and ws_handshake_busy map to transient channel busy rather than model quota
+            for (busyCode in listOf("e2ee_rpc_busy", "ws_handshake_busy")) {
+                val busyGuide = ErrorDiagnostics.diagnose(429, busyCode, busyCode)
+                assertEquals(ErrorCategory.RATE_LIMITED, busyGuide.category)
+                assertEquals("Relay channel busy", busyGuide.title)
+            }
+        } finally {
+            L10n.setLanguagePreference(prevPref)
+        }
+    }
+
+    @Test
+    fun `http2 stream reset internal error maps to NETWORK_UNAVAILABLE with link diagnostics`() {
+        val directGuide = ErrorDiagnostics.diagnose("下载文档失败: stream was reset: INTERNAL_ERROR")
+        assertEquals(ErrorCategory.NETWORK_UNAVAILABLE, directGuide.category)
+        assertTrue(directGuide.showsLinkDiagnostics)
+        assertEquals(ErrorSuggestedAction.RETRY, directGuide.primaryAction)
+
+        // Backwards compatibility with legacy wrapped message from pre-fix builds
+        val legacyGuide = ErrorDiagnostics.diagnose(
+            "下载文档失败: E2EE response decrypt failed: stream was reset: INTERNAL_ERROR"
+        )
+        assertEquals(ErrorCategory.NETWORK_UNAVAILABLE, legacyGuide.category)
+        assertTrue(legacyGuide.showsLinkDiagnostics)
+
+        // Bare upstream INTERNAL_ERROR without stream/reset/e2ee context must NOT misclassify as local network drop
+        val bareUpstream = ErrorDiagnostics.diagnose("RPC failed: INTERNAL_ERROR")
+        assertEquals(ErrorCategory.GENERIC, bareUpstream.category)
     }
 }

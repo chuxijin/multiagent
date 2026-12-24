@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -308,7 +309,7 @@ func (p *Proxy) setCascadePermissionPresetInternal(ctx context.Context, cascadeI
 	if status >= 400 {
 		return errors.New(extractConnectErrorMessage(rawBody, fmt.Sprintf("upstream returned HTTP %d", status)))
 	}
-	writeAnnotationPermissionPresetInDir(p.resolveAntigravityHomeDir(), cid, upPreset)
+	writeAnnotationPermissionPresetInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, upPreset)
 	ObserveUpstreamCascadePermissionPreset(cid, upPreset)
 	stripCachedCascadePermissionConfig(cid)
 	ClearTrajectoryCache(cid)
@@ -434,6 +435,7 @@ func (p *Proxy) HandleShares(w http.ResponseWriter, r *http.Request) {
 		if req.FromTurnCamel != nil {
 			fromTurn = *req.FromTurnCamel
 		}
+		fromTurn = p.resolveGuestShareTurnNumber(r.Context(), cid, fromStep, fromTurn)
 		ttlSec := req.TTLSeconds
 		if req.TTLCamel != nil {
 			ttlSec = *req.TTLCamel
@@ -892,6 +894,280 @@ func (p *Proxy) ValidateGuestInteractionRequest(r *http.Request, req *Interactio
 	return 0, "", true
 }
 
+// resolveGuestShareTurnNumber resolves the true 1-based conversation turn number for fromStep
+// from the full upstream trajectory outline so host clients that only loaded a recent message
+// window never misreport a later turn as Turn 1.
+func (p *Proxy) resolveGuestShareTurnNumber(ctx context.Context, cascadeID string, fromStep, fallbackTurn int) int {
+	if p == nil || strings.TrimSpace(cascadeID) == "" || fromStep < 0 {
+		return fallbackTurn
+	}
+	port, token := p.ActiveUpstream()
+	if port <= 0 {
+		return fallbackTurn
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	rawResp, err := p.fetchUpstreamTrajectoryWithMaxAgeContext(callCtx, cascadeID, port, token, 5*time.Second)
+	if err != nil || rawResp == nil {
+		return fallbackTurn
+	}
+	details := p.ParseTrajectoryDetailsCached(rawResp)
+	if len(details.TurnOutline) == 0 {
+		return fallbackTurn
+	}
+	for _, t := range details.TurnOutline {
+		if t.StartStepIndex != nil && *t.StartStepIndex == fromStep && t.TurnIndex > 0 {
+			return t.TurnIndex
+		}
+	}
+	for _, t := range details.TurnOutline {
+		if t.StartStepIndex != nil && t.EndStepIndex != nil &&
+			fromStep >= *t.StartStepIndex && fromStep <= *t.EndStepIndex && t.TurnIndex > 0 {
+			return t.TurnIndex
+		}
+	}
+	if first := details.TurnOutline[0]; first.StartStepIndex != nil && fromStep <= *first.StartStepIndex && first.TurnIndex > 0 {
+		return first.TurnIndex
+	}
+	return fallbackTurn
+}
+
+// guestMessageEffectiveStepIndex returns the earliest trajectory step index attributable to m.
+// Used for fail-closed guest share slicing so step-less items (tools, errors, step plans)
+// never leak from before FromStepIndex.
+func guestMessageEffectiveStepIndex(m CascadeMessageItem) (int, bool) {
+	if m.StepIndex != nil && *m.StepIndex >= 0 {
+		return *m.StepIndex, true
+	}
+	if m.StepPlan != nil && m.StepPlan.AnchorStepIndex >= 0 {
+		return m.StepPlan.AnchorStepIndex, true
+	}
+	minStep := -1
+	for _, td := range m.ToolDetails {
+		if td.StepIndex >= 0 && (minStep < 0 || td.StepIndex < minStep) {
+			minStep = td.StepIndex
+		}
+	}
+	for _, tb := range m.ThinkingBlocks {
+		if tb.StepIndex >= 0 && (minStep < 0 || tb.StepIndex < minStep) {
+			minStep = tb.StepIndex
+		}
+	}
+	if minStep >= 0 {
+		return minStep, true
+	}
+	if strings.HasPrefix(m.ID, "step-") {
+		if n, err := strconv.Atoi(strings.TrimPrefix(m.ID, "step-")); err == nil && n >= 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+// sanitizeGuestTrajectorySteps returns a freshly allocated slice of TrajectoryStep values
+// safe for guest share responses (/gateway/cascade/steps and non-messages-only /gateway/cascade/stream).
+// It never mutates the caller's slice (which may be shared with trajCache across host and guest sessions).
+func sanitizeGuestTrajectorySteps(steps []TrajectoryStep, sh *auth.GuestShare) []TrajectoryStep {
+	if len(steps) == 0 {
+		return []TrajectoryStep{}
+	}
+	allowPendingAskQ := sh != nil && sh.Status == auth.GuestShareStatusActive && sh.Mode == auth.GuestShareModeCollaborate
+	out := make([]TrajectoryStep, len(steps))
+	for i := range steps {
+		src := &steps[i]
+		dst := TrajectoryStep{
+			Type:   src.Type,
+			Status: src.Status,
+		}
+		// Keep only non-identifying timestamps; drop GeneratorModel, ToolSummary, ToolAction, ToolCall, SourceTrajectoryStepInfo.
+		dst.Metadata.CreatedAt = src.Metadata.CreatedAt
+		dst.Metadata.StartedAt = src.Metadata.StartedAt
+		dst.Metadata.CompletedAt = src.Metadata.CompletedAt
+
+		switch src.Type {
+		case "CORTEX_STEP_TYPE_USER_INPUT",
+			"CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+			"CORTEX_STEP_TYPE_ERROR_MESSAGE",
+			"CORTEX_STEP_TYPE_NOTIFY_USER":
+			dst.Content = src.Content
+		}
+
+		if src.UserInput != nil {
+			ui := &TrajectoryUserInput{
+				UserResponse: src.UserInput.UserResponse,
+			}
+			for _, it := range src.UserInput.Items {
+				// Preserve plain text fragments only; strip structured slash commands, file/dir URIs,
+				// conversation refs, links, and host textBlock quotes.
+				if it.Text != "" {
+					ui.Items = append(ui.Items, struct {
+						Text string `json:"text"`
+						Item *struct {
+							SlashCommand *struct {
+								Info *struct {
+									Name           string `json:"name"`
+									Type           string `json:"type,omitempty"`
+									Icon           string `json:"icon,omitempty"`
+									DefinitionPath string `json:"definitionPath,omitempty"`
+								} `json:"info"`
+							} `json:"slashCommand"`
+							Conversation *struct {
+								ID    string `json:"id"`
+								Title string `json:"title,omitempty"`
+							} `json:"conversation,omitempty"`
+							Link *struct {
+								URL          string `json:"url"`
+								Title        string `json:"title,omitempty"`
+								DisplayLabel string `json:"displayLabel,omitempty"`
+							} `json:"link,omitempty"`
+							File *struct {
+								AbsoluteURI string `json:"absoluteUri,omitempty"`
+							} `json:"file,omitempty"`
+							Directory *struct {
+								AbsoluteURI string `json:"absoluteUri,omitempty"`
+							} `json:"directory,omitempty"`
+							TextBlock *struct {
+								Content       string `json:"content,omitempty"`
+								Label         string `json:"label,omitempty"`
+								DisplayLabel  string `json:"displayLabel,omitempty"`
+								FileLineRange *struct {
+									AbsoluteURI string `json:"absoluteUri,omitempty"`
+									StartLine   int    `json:"startLine,omitempty"`
+									EndLine     int    `json:"endLine,omitempty"`
+								} `json:"fileLineRange,omitempty"`
+							} `json:"textBlock,omitempty"`
+						} `json:"item,omitempty"`
+					}{Text: it.Text})
+				}
+			}
+			dst.UserInput = ui
+		}
+
+		if src.PlannerResponse != nil {
+			// Retain only visible assistant reply text; scrub Thinking, RawThinking, ThinkingDuration, ToolCalls.
+			dst.PlannerResponse = &TrajectoryPlannerResponse{
+				Response: src.PlannerResponse.Response,
+			}
+		}
+
+		if src.NotifyUser != nil && src.NotifyUser.NotificationContent != "" {
+			// Retain visible notification prose only; scrub host ReviewAbsoluteUris and blocking flags.
+			dst.NotifyUser = &struct {
+				NotificationContent string   `json:"notificationContent,omitempty"`
+				ReviewAbsoluteUris  []string `json:"reviewAbsoluteUris,omitempty"`
+				IsBlocking          bool     `json:"isBlocking,omitempty"`
+				ShouldAutoProceed   bool     `json:"shouldAutoProceed,omitempty"`
+			}{
+				NotificationContent: src.NotifyUser.NotificationContent,
+			}
+		}
+
+		if allowPendingAskQ && src.RequestedInteraction != nil && src.RequestedInteraction.AskQuestion != nil {
+			aqCopy := *src.RequestedInteraction.AskQuestion
+			if len(aqCopy.Questions) > 0 {
+				qs := make([]struct {
+					Question      string `json:"question"`
+					IsMultiSelect bool   `json:"isMultiSelect"`
+					Options       []struct {
+						ID   string `json:"id"`
+						Text string `json:"text"`
+					} `json:"options"`
+				}, len(aqCopy.Questions))
+				for qi, q := range aqCopy.Questions {
+					qs[qi] = q
+					if len(q.Options) > 0 {
+						qs[qi].Options = append([]struct {
+							ID   string `json:"id"`
+							Text string `json:"text"`
+						}(nil), q.Options...)
+					}
+				}
+				aqCopy.Questions = qs
+			}
+			dst.RequestedInteraction = &StepRequestedInteraction{
+				AskQuestion: &aqCopy,
+			}
+		}
+
+		if src.AskQuestion != nil {
+			aqCopy := *src.AskQuestion
+			if len(aqCopy.Questions) > 0 {
+				qs := make([]struct {
+					Question      string `json:"question"`
+					IsMultiSelect bool   `json:"isMultiSelect,omitempty"`
+					Options       []struct {
+						ID   string `json:"id"`
+						Text string `json:"text"`
+					} `json:"options,omitempty"`
+					SelectedOptionIDs []string `json:"selectedOptionIds,omitempty"`
+					WriteInResponse   string   `json:"writeInResponse,omitempty"`
+				}, len(aqCopy.Questions))
+				for qi, q := range aqCopy.Questions {
+					qs[qi] = q
+					if len(q.Options) > 0 {
+						qs[qi].Options = append([]struct {
+							ID   string `json:"id"`
+							Text string `json:"text"`
+						}(nil), q.Options...)
+					}
+					if len(q.SelectedOptionIDs) > 0 {
+						qs[qi].SelectedOptionIDs = append([]string(nil), q.SelectedOptionIDs...)
+					}
+				}
+				aqCopy.Questions = qs
+			}
+			dst.AskQuestion = &aqCopy
+		}
+
+		if len(src.CompletedInteractions) > 0 {
+			for _, ci := range src.CompletedInteractions {
+				if (ci.Request == nil || ci.Request.AskQuestion == nil) &&
+					(ci.Response == nil || ci.Response.AskQuestion == nil) {
+					continue
+				}
+				dst.CompletedInteractions = append(dst.CompletedInteractions, ci)
+			}
+		}
+
+		if src.ErrorMessage != nil {
+			em := &struct {
+				Error struct {
+					UserErrorMessage  string `json:"userErrorMessage"`
+					ModelErrorMessage string `json:"modelErrorMessage"`
+					ShortError        string `json:"shortError"`
+					FullError         string `json:"fullError"`
+					ErrorCode         int    `json:"errorCode"`
+					ErrorID           string `json:"errorId"`
+					IsBenign          bool   `json:"isBenign"`
+				} `json:"error"`
+				ShouldShowUser  bool `json:"shouldShowUser"`
+				ShouldShowModel bool `json:"shouldShowModel"`
+			}{
+				ShouldShowUser: src.ErrorMessage.ShouldShowUser,
+			}
+			em.Error.UserErrorMessage = src.ErrorMessage.Error.UserErrorMessage
+			em.Error.ShortError = src.ErrorMessage.Error.ShortError
+			em.Error.ErrorCode = src.ErrorMessage.Error.ErrorCode
+			em.Error.IsBenign = src.ErrorMessage.Error.IsBenign
+			dst.ErrorMessage = em
+		}
+
+		if src.Error != nil {
+			dst.Error = &struct {
+				UserErrorMessage string `json:"userErrorMessage,omitempty"`
+				ShortError       string `json:"shortError"`
+				FullError        string `json:"fullError"`
+			}{
+				UserErrorMessage: src.Error.UserErrorMessage,
+				ShortError:       src.Error.ShortError,
+			}
+		}
+
+		out[i] = dst
+	}
+	return out
+}
+
 // ApplyGuestShareToStreamPayload enforces server-side FromStepIndex hard slicing,
 // host metadata scrubbing, and PendingInteraction sanitization for guest WebSocket streams.
 func ApplyGuestShareToStreamPayload(payload *StreamUpdatePayload, sh *auth.GuestShare) {
@@ -909,7 +1185,10 @@ func ApplyGuestShareToStreamPayloadForLang(payload *StreamUpdatePayload, sh *aut
 		fromStep = 0
 	}
 
-	// 1. Hard-clip Steps so earlier history NEVER leaves the gateway.
+	// 1. Hard-clip Steps so earlier history NEVER leaves the gateway, and scrub all host-private
+	// step internals (commands, tool calls/args, thinking traces, code actions, file URIs, screenshots,
+	// subagents, checkpoints, system messages, and host approval details) into a fresh slice without
+	// mutating the shared trajectory cache.
 	if len(payload.Steps) > 0 {
 		baseOff := payload.StepsOffset
 		if baseOff < fromStep {
@@ -918,25 +1197,62 @@ func ApplyGuestShareToStreamPayloadForLang(payload *StreamUpdatePayload, sh *aut
 				payload.Steps = []TrajectoryStep{}
 				payload.StepsOffset = payload.TotalSteps
 			} else {
-				payload.Steps = payload.Steps[drop:]
+				payload.Steps = sanitizeGuestTrajectorySteps(payload.Steps[drop:], sh)
 				payload.StepsOffset = fromStep
 			}
+		} else {
+			payload.Steps = sanitizeGuestTrajectorySteps(payload.Steps, sh)
 		}
 	}
 	if payload.StepsOffset <= fromStep {
 		payload.HasMoreSteps = false
 	}
 
-	// 2. Hard-clip Messages by StepIndex >= fromStep.
+	// 2. Hard-clip Messages fail-closed by effective step index >= fromStep and scrub heavy/host-private fields.
 	if len(payload.Messages) > 0 {
 		filtered := make([]CascadeMessageItem, 0, len(payload.Messages))
+		passedAnchor := fromStep == 0
 		for _, m := range payload.Messages {
-			if m.StepIndex != nil && *m.StepIndex < fromStep {
+			stepIdx, hasStep := guestMessageEffectiveStepIndex(m)
+			if hasStep {
+				if stepIdx < fromStep {
+					continue
+				}
+				passedAnchor = true
+			} else if strings.HasPrefix(m.ID, "pending-imm-") {
+				if payload.TotalSteps > 0 && fromStep > payload.TotalSteps {
+					continue
+				}
+				passedAnchor = true
+			} else if !passedAnchor {
 				continue
 			}
-			// Strip slash commands / local attachment URIs / host quotes from guest view.
+			// Drop host-internal cards that guest UI never renders and whose metadata is scrubbed.
+			if m.Type == "subagent" || m.Type == "workflow" || m.Type == "step_plan" {
+				continue
+			}
+			// Strip slash commands, local attachment URIs, host quotes, thinking traces, and raw tool details.
+			if m.Text == "" && m.Content != "" {
+				m.Text = m.Content
+			}
+			m.Content = ""
 			m.SlashCommands = nil
 			m.Artifacts = nil
+			m.Quotes = nil
+			m.Media = nil
+			m.ImageURLs = nil
+			m.ToolNames = nil
+			m.ToolDetails = nil
+			m.Thinking = ""
+			m.ThinkingDuration = ""
+			m.ThinkingBlocks = nil
+			m.Model = ""
+			m.ModelName = ""
+			m.Subagent = nil
+			m.Workflow = nil
+			m.StepPlan = nil
+			m.VoiceChat = nil
+			m.ClientMessageID = ""
 			filtered = append(filtered, m)
 		}
 		payload.Messages = filtered
@@ -946,13 +1262,25 @@ func ApplyGuestShareToStreamPayloadForLang(payload *StreamUpdatePayload, sh *aut
 	payload.NextOffset = 0
 	payload.IsFullSnapshot = true
 
-	// 3. Hard-clip TurnOutline by StartStepIndex / EndStepIndex >= fromStep.
+	// 3. Hard-clip TurnOutline fail-closed by StartStepIndex / EndStepIndex >= fromStep.
 	if len(payload.TurnOutline) > 0 {
 		turns := make([]TurnOutlineItem, 0, len(payload.TurnOutline))
+		passedTurnAnchor := fromStep == 0
 		for _, t := range payload.TurnOutline {
-			if t.StartStepIndex != nil && *t.StartStepIndex < fromStep {
+			if t.StartStepIndex != nil {
+				if *t.StartStepIndex < fromStep {
+					continue
+				}
+				passedTurnAnchor = true
+			} else if t.EndStepIndex != nil {
+				if *t.EndStepIndex < fromStep {
+					continue
+				}
+				passedTurnAnchor = true
+			} else if !passedTurnAnchor {
 				continue
 			}
+			t.Artifacts = nil
 			turns = append(turns, t)
 		}
 		payload.TurnOutline = turns
@@ -974,7 +1302,7 @@ func ApplyGuestShareToStreamPayloadForLang(payload *StreamUpdatePayload, sh *aut
 	// replace tool/command/permission approvals with an opaque read-only waiting badge.
 	if payload.PendingInteraction != nil {
 		pi := payload.PendingInteraction
-		isAskQ := strings.EqualFold(pi.Type, "ask_question")
+		isAskQ := strings.EqualFold(pi.Type, "ask_question") && strings.TrimSpace(pi.SourceCascadeID) == ""
 		if isAskQ && sh.Status == auth.GuestShareStatusActive && sh.Mode == auth.GuestShareModeCollaborate && pi.StepIndex >= fromStep {
 			// Safe interactive question card for guest
 		} else if isAskQ && sh.Mode == auth.GuestShareModeReadOnly {
@@ -989,7 +1317,7 @@ func ApplyGuestShareToStreamPayloadForLang(payload *StreamUpdatePayload, sh *aut
 		}
 	}
 
-	// 6. Scrub host private metadata (real title, workspace path, models, context, swarm, subagents).
+	// 6. Scrub host private metadata (real title, workspace path, models, context, swarm, subagents, CI).
 	payload.Title = sh.Title
 	payload.WorkspaceURI = ""
 	payload.CascadeConfigRaw = ""
@@ -1014,6 +1342,8 @@ func ApplyGuestShareToStreamPayloadForLang(payload *StreamUpdatePayload, sh *aut
 	payload.SuggestedResponseSource = ""
 	payload.TaskProgress = nil
 	payload.ActivePlan = nil
+	payload.LiveTextTranslations = nil
+	payload.CIRuns = nil
 	payload.IsScheduledTask = false
 }
 
@@ -1095,251 +1425,41 @@ func (p *Proxy) ensureGuestCascadeMergeMode(cascadeID string) {
 }
 
 func guestQueueFullMessage(lang string, maxItems int) string {
-	return fmt.Sprintf(i18n.T20For(lang,
-		"排队消息过多（AI 回复期间最多排队 %d 条）。",
-		"排隊訊息過多（AI 回覆期間最多排隊 %d 則）。",
-		"Too many queued messages (max %d while AI is replying).",
-		"待機中のメッセージが多すぎます（AI 応答中は最大 %d 件）。",
-		"Çok fazla sıradaki mesaj var (AI yanıtlarken en fazla %d).",
-		"Quá nhiều tin nhắn đang chờ (tối đa %d khi AI đang trả lời).",
-		"대기 중인 메시지가 너무 많습니다 (AI 응답 중 최대 %d개).",
-		"Muitas mensagens na fila (máx. %d enquanto a IA responde).",
-		"Слишком много сообщений в очереди (макс. %d, пока ИИ отвечает).",
-		"Demasiados mensajes en cola (máx. %d mientras la IA responde).",
-		"Zu viele Nachrichten in der Warteschlange (max. %d, während die KI antwortet).",
-		"Trop de messages en file d'attente (max. %d pendant la réponse de l'IA).",
-		"Terlalu banyak pesan dalam antrean (maks. %d saat AI membalas).",
-		"มีข้อความรอคิวมากเกินไป (สูงสุด %d ข้อความขณะ AI กำลังตอบ)",
-		"Troppi messaggi in coda (max %d mentre l'IA sta rispondendo).",
-		"Za dużo wiadomości w kolejce (maks. %d podczas odpowiedzi AI).",
-		"عدد كبير جدًا من الرسائل في الانتظار (الحد الأقصى %d أثناء ردّ AI).",
-		"Забагато повідомлень у черзі (макс. %d, поки ШІ відповідає).",
-		"יותר מדי הודעות בתור (מקסימום %d בזמן שה-AI משיב).",
-		"Terlalu banyak mesej dalam baris gilir (maks. %d semasa AI membalas).",
-	), maxItems)
+	return i18n.CatKVFor(lang, "proxy.guest_share.too_many_queued_messages_max_p1_whil", "p1", maxItems)
 }
 
 func guestShareReadOnlyMessage(lang string) string {
-	return i18n.T20For(lang,
-		"机主已将此分享切换为仅围观模式。",
-		"機主已將此分享切換為僅圍觀模式。",
-		"Host switched this share to read-only mode.",
-		"ホストがこの共有を閲覧専用モードに切り替えました。",
-		"Ev sahibi bu paylaşımı salt okunur moda geçirdi.",
-		"Chủ máy đã chuyển chia sẻ này sang chế độ chỉ xem.",
-		"호스트가 이 공유를 보기 전용 모드로 전환했습니다.",
-		"O anfitrião mudou este compartilhamento para o modo somente leitura.",
-		"Владелец переключил этот доступ в режим только чтения.",
-		"El anfitrión cambió esta compartición a modo solo lectura.",
-		"Der Host hat diese Freigabe auf Nur-Lesen umgestellt.",
-		"L'hôte a basculé ce partage en mode lecture seule.",
-		"Host mengalihkan berbagi ini ke mode hanya baca.",
-		"เจ้าของเครื่องเปลี่ยนการแชร์นี้เป็นโหมดดูอย่างเดียวแล้ว",
-		"L'host ha impostato questa condivisione in modalità sola lettura.",
-		"Gospodarz przełączył to udostępnianie w tryb tylko do odczytu.",
-		"حوّل المضيف هذه المشاركة إلى وضع العرض فقط.",
-		"Власник перемкнув цей спільний доступ у режим лише перегляду.",
-		"המארח העביר שיתוף זה למצב צפייה בלבד.",
-		"Hos telah menukar perkongsian ini kepada mod baca sahaja.",
-	)
+	return i18n.CatFor(lang, "proxy.guest_share.host_switched_this_share_to_read_onl")
 }
 
 func guestMessageTooLongMessage(lang string, maxChars int) string {
-	return fmt.Sprintf(i18n.T20For(lang,
-		"单条消息不能超过 %d 字符。",
-		"單則訊息不可超過 %d 字元。",
-		"Message exceeds the %d-character limit.",
-		"1 件のメッセージは %d 文字以内にしてください。",
-		"Mesaj %d karakter sınırını aşıyor.",
-		"Tin nhắn vượt quá giới hạn %d ký tự.",
-		"메시지는 최대 %d자까지 입력할 수 있습니다.",
-		"A mensagem excede o limite de %d caracteres.",
-		"Сообщение превышает лимит в %d символов.",
-		"El mensaje supera el límite de %d caracteres.",
-		"Die Nachricht überschreitet das Limit von %d Zeichen.",
-		"Le message dépasse la limite de %d caractères.",
-		"Pesan melebihi batas %d karakter.",
-		"ข้อความยาวเกินขีดจำกัด %d ตัวอักษร",
-		"Il messaggio supera il limite di %d caratteri.",
-		"Wiadomość przekracza limit %d znaków.",
-		"تجاوزت الرسالة الحد الأقصى البالغ %d حرف.",
-		"Повідомлення перевищує ліміт у %d символів.",
-		"ההודעה חורגת ממגבלת %d התווים.",
-		"Mesej melebihi had %d aksara.",
-	), maxChars)
+	return i18n.CatKVFor(lang, "proxy.guest_share.message_exceeds_the_p1_character_lim", "p1", maxChars)
 }
 
 func guestRateLimitedMessage(lang string) string {
-	return i18n.T20For(lang,
-		"发送过于频繁，请稍后再试。",
-		"傳送過於頻繁，請稍後再試。",
-		"Please wait a moment before sending more messages.",
-		"送信が多すぎます。少し待ってから再度お試しください。",
-		"Daha fazla mesaj göndermeden önce lütfen biraz bekleyin.",
-		"Vui lòng đợi một lát trước khi gửi thêm tin nhắn.",
-		"잠시 후에 다시 메시지를 보내 주세요.",
-		"Aguarde um momento antes de enviar mais mensagens.",
-		"Пожалуйста, подождите немного перед отправкой новых сообщений.",
-		"Espera un momento antes de enviar más mensajes.",
-		"Bitte warte einen Moment, bevor du weitere Nachrichten sendest.",
-		"Veuillez patienter un instant avant d'envoyer d'autres messages.",
-		"Harap tunggu sebentar sebelum mengirim pesan lagi.",
-		"โปรดรอสักครู่ก่อนส่งข้อความเพิ่มเติม",
-		"Attendi un momento prima di inviare altri messaggi.",
-		"Poczekaj chwilę przed wysłaniem kolejnych wiadomości.",
-		"يرجى الانتظار قليلًا قبل إرسال المزيد من الرسائل.",
-		"Будь ласка, зачекайте трохи перед надсиланням нових повідомлень.",
-		"יש להמתין רגע לפני שליחת הודעות נוספות.",
-		"Sila tunggu sebentar sebelum menghantar lebih banyak mesej.",
-	)
+	return i18n.CatFor(lang, "proxy.guest_share.please_wait_a_moment_before_sending")
 }
 
 func guestTurnLimitReachedMessage(lang string, maxTurns int) string {
-	return fmt.Sprintf(i18n.T20For(lang,
-		"本次分享已达到访客发言轮数上限（最多 %d 轮）。",
-		"本次分享已達訪客發言輪數上限（最多 %d 輪）。",
-		"Guest message limit reached for this share (max %d turns).",
-		"この共有でのゲスト発言上限（最大 %d ターン）に達しました。",
-		"Bu paylaşım için konuk mesaj sınırına ulaşıldı (en fazla %d tur).",
-		"Đã đạt giới hạn lượt nhắn của khách cho liên kết chia sẻ này (tối đa %d lượt).",
-		"이 공유의 게스트 대화 한도(최대 %d회)에 도달했습니다.",
-		"Limite de mensagens de convidado atingido neste compartilhamento (máx. %d turnos).",
-		"Достигнут лимит ходов гостя для этого доступа (макс. %d).",
-		"Se alcanzó el límite de turnos de invitado para esta compartición (máx. %d).",
-		"Gast-Nachrichtenlimit für diese Freigabe erreicht (max. %d Runden).",
-		"Limite de tours d'invité atteinte pour ce partage (max. %d).",
-		"Batas giliran tamu untuk berbagi ini telah tercapai (maks. %d).",
-		"ถึงขีดจำกัดจำนวนรอบของผู้เยี่ยมชมสำหรับการแชร์นี้แล้ว (สูงสุด %d รอบ)",
-		"Limite di turni ospite raggiunto per questa condivisione (max %d).",
-		"Osiągnięto limit tur gościa dla tego udostępniania (maks. %d).",
-		"تم بلوغ حد جولات الضيف لهذه المشاركة (الحد الأقصى %d).",
-		"Досягнуто ліміту ходів гостя для цього доступу (макс. %d).",
-		"הושגה מגבלת סבבי האורח לשיתוף זה (מקסימום %d).",
-		"Had giliran tetamu bagi perkongsian ini telah dicapai (maks. %d).",
-	), maxTurns)
+	return i18n.CatKVFor(lang, "proxy.guest_share.guest_message_limit_reached_for_this", "p1", maxTurns)
 }
 
 func guestHostApprovalWaitTitle(lang string) string {
-	return i18n.T20For(lang,
-		"等待机主在 App 确认操作",
-		"等待機主在 App 確認操作",
-		"Waiting for host to confirm in App",
-		"ホストによるアプリでの確認を待機中",
-		"Ev sahibinin uygulamada onaylaması bekleniyor",
-		"Đang chờ chủ máy xác nhận trong ứng dụng",
-		"호스트의 앱 확인을 기다리는 중",
-		"Aguardando o anfitrião confirmar no app",
-		"Ожидание подтверждения владельца в приложении",
-		"Esperando confirmación del anfitrión en la app",
-		"Warten auf Bestätigung durch den Host in der App",
-		"En attente de confirmation de l'hôte dans l'app",
-		"Menunggu konfirmasi host di aplikasi",
-		"รอเจ้าของเครื่องยืนยันในแอป",
-		"In attesa di conferma dell'host nell'app",
-		"Oczekiwanie na potwierdzenie gospodarza w aplikacji",
-		"بانتظار تأكيد المضيف في التطبيق",
-		"Очікування підтвердження власника в застосунку",
-		"ממתין לאישור המארח באפליקציה",
-		"Menunggu pengesahan hos dalam aplikasi",
-	)
+	return i18n.CatFor(lang, "proxy.guest_share.waiting_for_host_to_confirm_in_app")
 }
 
 func guestElevatedPermissionConfirmMessage(lang string) string {
-	return i18n.T20For(lang,
-		"当前对话权限为高级别，重新开启协作模式前请确认风险或回落到严格审批。",
-		"目前對話權限為高級別，重新開啟協作模式前請確認風險或回落至嚴格審批。",
-		"Current conversation permission is elevated; confirm risk or fall back to strict approval before re-enabling collaborate mode.",
-		"現在の会話権限が引き上げられています。共同編集を再開する前にリスクを確認するか厳格な承認に戻してください。",
-		"Geçerli sohbet izni yükseltilmiş durumda; iş birliği modunu yeniden açmadan önce riski onaylayın veya katı onaya dönün.",
-		"Quyền của cuộc trò chuyện hiện đang ở mức cao; hãy xác nhận rủi ro hoặc quay về phê duyệt nghiêm ngặt trước khi bật lại chế độ cộng tác.",
-		"현재 대화 권한이 상향된 상태입니다. 협업 모드를 다시 켜기 전에 위험을 확인하거나 엄격 승인으로 되돌리세요.",
-		"A permissão da conversa atual está elevada; confirme o risco ou volte para aprovação estrita antes de reativar o modo de colaboração.",
-		"Для этого диалога повышены права; подтвердите риск или вернитесь к строгому одобрению перед включением совместного режима.",
-		"El permiso de la conversación actual es elevado; confirma el riesgo o vuelve a aprobación estricta antes de reactivar el modo colaborativo.",
-		"Die aktuelle Unterhaltungsberechtigung ist erhöht; bestätige das Risiko oder kehre vor dem Reaktivieren des Zusammenarbeitsmodus zur strengen Freigabe zurück.",
-		"L'autorisation de cette conversation est élevée ; confirmez le risque ou revenez à l'approbation stricte avant de réactiver le mode collaboratif.",
-		"Izin percakapan saat ini ditingkatkan; konfirmasi risiko atau kembali ke persetujuan ketat sebelum mengaktifkan ulang mode kolaborasi.",
-		"สิทธิ์ของบทสนทนาปัจจุบันอยู่ในระดับสูง โปรดยืนยันความเสี่ยงหรือกลับไปใช้การอนุมัติแบบเข้มงวดก่อนเปิดโหมดร่วมมืออีกครั้ง",
-		"I permessi della conversazione corrente sono elevati; conferma il rischio o torna all'approvazione rigorosa prima di riattivare la modalità collaborativa.",
-		"Uprawnienia bieżącej rozmowy są podwyższone; potwierdź ryzyko lub wróć do ścisłej akceptacji przed ponownym włączeniem trybu współpracy.",
-		"صلاحية المحادثة الحالية مرتفعة؛ يُرجى تأكيد المخاطر أو العودة إلى الموافقة الصارمة قبل إعادة تفعيل وضع التعاون.",
-		"Поточні права розмови підвищено; підтвердьте ризик або поверніться до суворого схвалення перед повторним увімкненням режиму співпраці.",
-		"הרשאות השיחה הנוכחית מוגברות; יש לאשר את הסיכון או לחזור לאישור מחמיר לפני הפעלת מצב שיתוף הפעולה מחדש.",
-		"Keizinan perbualan semasa telah ditingkatkan; sahkan risiko atau kembali kepada kelulusan ketat sebelum mendayakan semula mod kolaborasi.",
-	)
+	return i18n.CatFor(lang, "proxy.guest_share.current_conversation_permission_is_e")
 }
 
 func guestShareRevokedMessage(lang string) string {
-	return i18n.T20For(lang,
-		"分享已撤销或不存在。",
-		"分享已撤銷或不存在。",
-		"Share revoked or not found.",
-		"共有は取り消されたか、見つかりません。",
-		"Paylaşım iptal edildi veya bulunamadı.",
-		"Chia sẻ đã bị thu hồi hoặc không tồn tại.",
-		"공유가 취소되었거나 존재하지 않습니다.",
-		"Compartilhamento revogado ou não encontrado.",
-		"Доступ отозван или не найден.",
-		"Compartición revocada o no encontrada.",
-		"Freigabe widerrufen oder nicht gefunden.",
-		"Partage révoqué ou introuvable.",
-		"Berbagi dicabut atau tidak ditemukan.",
-		"การแชร์ถูกเพิกถอนหรือไม่พบ",
-		"Condivisione revocata o non trovata.",
-		"Udostępnianie zostało odwołane lub nie istnieje.",
-		"تم إلغاء المشاركة أو لم يتم العثور عليها.",
-		"Спільний доступ відкликано або не знайдено.",
-		"השיתוף בוטל או לא נמצא.",
-		"Perkongsian telah dibatalkan atau tidak ditemui.",
-	)
+	return i18n.CatFor(lang, "proxy.guest_share.share_revoked_or_not_found")
 }
 
 func guestAskQuestionOnlyMessage(lang string) string {
-	return i18n.T20For(lang,
-		"访客仅可回答提问卡片，工具审批须由机主在 App 端确认。",
-		"訪客僅可回答提問卡片，工具審批須由機主在 App 端確認。",
-		"Only ask_question interactions are permitted for guests; tool approvals belong exclusively to the host App.",
-		"ゲストは質問カードへの回答のみ可能で、ツール承認はホスト側アプリでのみ行えます。",
-		"Konuklar yalnızca soru kartlarını yanıtlayabilir; araç onayları yalnızca ev sahibi uygulamaya aittir.",
-		"Khách chỉ có thể trả lời thẻ câu hỏi; phê duyệt công cụ chỉ dành cho ứng dụng của chủ máy.",
-		"게스트는 질문 카드에만 응답할 수 있으며 도구 승인은 호스트 앱에서만 가능합니다.",
-		"Convidados só podem responder a cartões de pergunta; aprovações de ferramentas pertencem exclusivamente ao app do anfitrião.",
-		"Гостям доступны только ответы на вопросы; одобрение инструментов выполняется только в приложении владельца.",
-		"Los invitados solo pueden responder tarjetas de preguntas; las aprobaciones de herramientas corresponden exclusivamente a la app del anfitrión.",
-		"Gäste dürfen nur Fragekarten beantworten; Tool-Freigaben erfolgen ausschließlich in der Host-App.",
-		"Les invités peuvent uniquement répondre aux questions ; les approbations d'outils relèvent exclusivement de l'app de l'hôte.",
-		"Tamu hanya dapat menjawab kartu pertanyaan; persetujuan alat hanya dapat dilakukan di aplikasi host.",
-		"ผู้เยี่ยมชมสามารถตอบได้เฉพาะการ์ดคำถาม การอนุมัติเครื่องมือต้องยืนยันจากแอปของเจ้าของเครื่องเท่านั้น",
-		"Gli ospiti possono rispondere solo alle schede di domanda; le approvazioni degli strumenti spettano esclusivamente all'app dell'host.",
-		"Goście mogą odpowiadać wyłącznie na karty pytań; zatwierdzanie narzędzi należy wyłącznie do aplikacji gospodarza.",
-		"يُسمح للضيوف بالإجابة عن بطاقات الأسئلة فقط؛ وتقتصر موافقات الأدوات على تطبيق المضيف.",
-		"Гості можуть відповідати лише на картки запитань; схвалення інструментів виконується лише в застосунку власника.",
-		"אורחים מורשים להשיב רק לכרטיסי שאלות; אישורי כלים מבוצעים באפליקציית המארח בלבד.",
-		"Tetamu hanya dibenarkan menjawab kad soalan; kelulusan alat hanya dilakukan pada aplikasi hos.",
-	)
+	return i18n.CatFor(lang, "proxy.guest_share.only_ask_question_interactions_are_p")
 }
 
 func guestAskQuestionInactiveMessage(lang string) string {
-	return i18n.T20For(lang,
-		"该提问已过期或不再等待回答。",
-		"此提問已過期或不再等待回答。",
-		"This question is no longer active.",
-		"この質問はすでに終了しているか、回答待ちではありません。",
-		"Bu soru artık etkin değil.",
-		"Câu hỏi này không còn hiệu lực.",
-		"이 질문은 더 이상 활성화되어 있지 않습니다.",
-		"Esta pergunta não está mais ativa.",
-		"Этот вопрос больше не активен.",
-		"Esta pregunta ya no está activa.",
-		"Diese Frage ist nicht mehr aktiv.",
-		"Cette question n'est plus active.",
-		"Pertanyaan ini sudah tidak aktif.",
-		"คำถามนี้ไม่ได้รอคำตอบแล้ว",
-		"Questa domanda non è più attiva.",
-		"To pytanie nie jest już aktywne.",
-		"لم يعد هذا السؤال نشطًا.",
-		"Це запитання більше не активне.",
-		"שאלה זו אינה פעילה עוד.",
-		"Soalan ini tidak lagi aktif.",
-	)
+	return i18n.CatFor(lang, "proxy.guest_share.this_question_is_no_longer_active")
 }

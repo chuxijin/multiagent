@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/config"
+	"antigravity-mobile/internal/i18n"
 )
 
 func isTerminalRPCPath(reqPath string) bool {
@@ -911,13 +912,46 @@ func isSpaceOnly(b []byte) bool {
 // writeJSONError writes a properly JSON-encoded error response.
 // S6: using json.Marshal prevents injection when err.Error() contains quotes or backslashes.
 func writeJSONError(w http.ResponseWriter, msg string, status int) {
-	if lang := responseWriterUILang(w); lang != "" {
+	lang := responseWriterUILang(w)
+	if lang == "" {
+		lang = i18n.GetLang()
+	}
+	if code, localized, ok := lookupProxyAPIError(lang, msg); ok {
+		writeCodedJSONError(w, status, code, localized)
+		return
+	}
+	if lang != "" {
 		msg = LocalizeAPITextForLang(lang, msg)
 	}
 	body, _ := json.Marshal(map[string]string{"error": msg})
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	w.Write(body)
+}
+
+// writeCodedJSONError writes a backwards-compatible JSON error response {"code": code, "error": msg}
+// so shipped clients continue rendering .error while newer clients can branch on .code.
+func writeCodedJSONError(w http.ResponseWriter, status int, code, msg string) {
+	payload := map[string]string{"error": msg}
+	if code != "" {
+		payload["code"] = code
+	}
+	body, _ := json.Marshal(payload)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
+
+// writeAPIError writes a localized 20-language JSON error response with a stable machine code.
+func writeAPIError(w http.ResponseWriter, r *http.Request, status int, code, key string, kv ...any) {
+	uiLang := resolveRequestUILang(r)
+	var msg string
+	if len(kv) > 0 {
+		msg = i18n.CatKVFor(uiLang, key, kv...)
+	} else {
+		msg = i18n.CatFor(uiLang, key)
+	}
+	writeCodedJSONError(w, status, code, msg)
 }
 
 // handleSearchConversations handles SearchConversations RPC with instant FTS5 SQLite query.
@@ -945,6 +979,7 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 		// Fast Path: Try local FTS5 SQLite query first (<10ms)
 		if results, err := SearchConversationsFTS5ForDB(r.Context(), p.getAntigravityDBPath(), query, req.Limit); err == nil && len(results) > 0 {
 			enrichSearchResultsWithSideQuestions(results)
+			results = p.filterHiddenSearchResults(r.Context(), results)
 			respBytes, _ := json.Marshal(ConversationSearchResponse{Results: results})
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Gateway-Search", "FTS5")
@@ -973,6 +1008,7 @@ func (p *Proxy) handleSearchConversations(w http.ResponseWriter, r *http.Request
 			var parsed ConversationSearchResponse
 			if json.Unmarshal(body, &parsed) == nil && len(parsed.Results) > 0 {
 				enrichSearchResultsWithSideQuestions(parsed.Results)
+				parsed.Results = p.filterHiddenSearchResults(r.Context(), parsed.Results)
 				if patched, err := json.Marshal(parsed); err == nil {
 					body = patched
 				}

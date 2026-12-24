@@ -54,6 +54,7 @@ import com.antigravity.mobile.data.service.signOutPluginAuthProvider
 import com.antigravity.mobile.data.service.startMcpOAuthSignIn
 import com.antigravity.mobile.data.service.startPluginAuthSignIn
 import com.antigravity.mobile.data.service.toggleMcpServer
+import com.antigravity.mobile.data.service.fetchDevPreviewPorts
 import com.antigravity.mobile.data.service.upsertMemory
 import kotlinx.coroutines.delay
 import com.antigravity.mobile.ui.theme.AntigravityTheme
@@ -87,11 +88,13 @@ fun McpSkillsSheet(
     onDismiss: () -> Unit,
     initialTab: McpSkillsTab = McpSkillsTab.MCP,
     currentConversationId: String? = null,
+    rootConversationId: String? = null,
     hasActiveSwarm: Boolean = false,
     onSelectConversation: ((cascadeId: String, title: String) -> Unit)? = null,
     onTasksChanged: ((List<GlobalBackgroundTaskItem>) -> Unit)? = null,
     onOpenSwarm: (() -> Unit)? = null,
     onCreateAutomationWithPrompt: (() -> Unit)? = null,
+    onAddElementQuote: ((String) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val gatewayStore = remember { GatewayProfileStore.sharedOrNull() }
@@ -154,6 +157,11 @@ fun McpSkillsSheet(
     val viewingSkillState = remember { mutableStateOf<SkillInfo?>(null) }
     var viewingSkill by viewingSkillState
     var activeSidecarLaunch by remember { mutableStateOf<SidecarPanelLaunch?>(null) }
+    val devPreviewPortsState = remember { mutableStateOf<List<DevPreviewPortInfo>>(emptyList()) }
+    var devPreviewPorts by devPreviewPortsState
+    val isLoadingDevPreviewPortsState = remember { mutableStateOf(false) }
+    var isLoadingDevPreviewPorts by isLoadingDevPreviewPortsState
+    val manualPreviewPortInputState = remember { mutableStateOf("") }
     val installingPluginIds = remember { mutableStateListOf<String>() }
     val managingAutomationNames = remember { mutableStateListOf<String>() }
 
@@ -299,9 +307,22 @@ fun McpSkillsSheet(
                 val automationsDeferred = async { apiClient.fetchAutomationsData() }
                 val memoriesDeferred = async { if (activeEngine == "opencode") Result.success(emptyList()) else apiClient.fetchMemories() }
 
+                var latestTasks = backgroundTasks
                 tasksDeferred.await().onSuccess {
+                    latestTasks = it
                     backgroundTasks = it
                     onTasksChanged?.invoke(it)
+                }
+                scope.launch {
+                    isLoadingDevPreviewPorts = true
+                    try {
+                        val extras = DevPreviewUrlHelper.extractPorts(latestTasks.map { "${it.commandLine} ${it.toolSummary.orEmpty()}" })
+                        apiClient.fetchDevPreviewPorts(extraPorts = extras, refresh = true).onSuccess { res ->
+                            devPreviewPorts = res.ports
+                        }
+                    } finally {
+                        isLoadingDevPreviewPorts = false
+                    }
                 }
                 pluginsDeferred.await().onSuccess {
                     plugins = it.plugins
@@ -461,6 +482,7 @@ fun McpSkillsSheet(
         prefs = prefs,
         apiClient = apiClient,
         currentConversationId = currentConversationId,
+        rootConversationId = rootConversationId,
         hasActiveSwarm = hasActiveSwarm,
         confirmBeforeStop = confirmBeforeStop,
         onDismiss = onDismiss,
@@ -468,6 +490,17 @@ fun McpSkillsSheet(
         onTasksChanged = onTasksChanged,
         onOpenSwarm = onOpenSwarm,
         onOpenSidecarPanel = { launch -> activeSidecarLaunch = launch },
+        refreshDevPreviewAction = {
+            scope.launch {
+                isLoadingDevPreviewPorts = true
+                try {
+                    val extras = DevPreviewUrlHelper.extractPorts(backgroundTasks.map { "${it.commandLine} ${it.toolSummary.orEmpty()}" })
+                    apiClient.fetchDevPreviewPorts(extraPorts = extras, refresh = true).onSuccess { devPreviewPorts = it.ports }
+                } finally {
+                    isLoadingDevPreviewPorts = false
+                }
+            }
+        },
         onCreateAutomationWithPrompt = onCreateAutomationWithPrompt,
         loadDataAction = ::loadData,
         fetchTaskLogAction = ::fetchTaskLog,
@@ -520,6 +553,9 @@ fun McpSkillsSheet(
         copiedTaskIdState = copiedTaskIdState,
         pendingStopTaskState = pendingStopTaskState,
         pendingStopAllTasksState = pendingStopAllTasksState,
+        devPreviewPortsState = devPreviewPortsState,
+        isLoadingDevPreviewPortsState = isLoadingDevPreviewPortsState,
+        manualPreviewPortInputState = manualPreviewPortInputState,
     )
 
     ModalBottomSheet(
@@ -741,7 +777,14 @@ fun McpSkillsSheet(
         SidecarBrowserDialog(
             launch = launch,
             apiClient = apiClient,
-            onDismiss = { activeSidecarLaunch = null }
+            onDismiss = { activeSidecarLaunch = null },
+            onAddElementQuote = onAddElementQuote?.let { cb ->
+                { snippet ->
+                    activeSidecarLaunch = null
+                    onDismiss()
+                    cb(snippet)
+                }
+            }
         )
     }
 }

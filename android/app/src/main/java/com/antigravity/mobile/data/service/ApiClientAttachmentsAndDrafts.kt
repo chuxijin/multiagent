@@ -80,7 +80,7 @@ internal suspend fun ApiClient.getWsTicketImpl() : Result<String> = withContext(
     }
 }
 
-/** True when the active gateway URL routes attachment uploads through the E2EE relay pool (64 MB cap). */
+/** True when the active gateway URL routes attachment uploads through the E2EE relay pool (128 MB cap). */
 
 internal fun ApiClient.isRelayUploadActiveImpl() : Boolean {
     val baseUrl = currentBaseUrl?.trim()?.trimEnd('/') ?: return false

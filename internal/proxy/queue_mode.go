@@ -799,7 +799,7 @@ func (p *Proxy) HandleQueueMode(w http.ResponseWriter, r *http.Request) {
 			"mode":             mode,
 		})
 	default:
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		writeAPIError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "api.err.method_not_allowed")
 	}
 }
 
@@ -1507,18 +1507,23 @@ func stripAttachmentBlockFromItems(items []interface{}) ([]interface{}, []string
 			out = append(out, rawIt)
 			continue
 		}
-		if t, hasText := m["text"].(string); hasText && hasAttachmentHeader(t) {
-			body, lines := splitAttachmentBlockFromText(t)
-			extractedLines = append(extractedLines, lines...)
-			if strings.TrimSpace(body) != "" {
-				cp := make(map[string]interface{}, len(m))
-				for k, v := range m {
-					cp[k] = v
+		if t, hasText := m["text"].(string); hasText {
+			if hasAttachmentHeader(t) {
+				body, lines := splitAttachmentBlockFromText(t)
+				extractedLines = append(extractedLines, lines...)
+				if strings.TrimSpace(body) != "" {
+					cp := make(map[string]interface{}, len(m))
+					for k, v := range m {
+						cp[k] = v
+					}
+					cp["text"] = body
+					out = append(out, cp)
 				}
-				cp["text"] = body
-				out = append(out, cp)
+				continue
 			}
-			continue
+			if len(m) == 1 && strings.TrimSpace(t) == "" {
+				continue
+			}
 		}
 		out = append(out, m)
 	}
@@ -1758,7 +1763,7 @@ func buildMergedDispatchPayload(entries []managedQueueEntry) (map[string]interfa
 // queued item ("scope":"item").
 func (p *Proxy) HandleQueueModeDispatch(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
-		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		writeAPIError(w, r, http.StatusMethodNotAllowed, "method_not_allowed", "api.err.method_not_allowed")
 		return
 	}
 	var req struct {
@@ -2087,8 +2092,12 @@ func (p *Proxy) dispatchEntriesToUpstream(cascadeID string, toSend []managedQueu
 		return
 	}
 	dispatchedOK := false
+	var manualCompactToken uint64
 	defer func() {
 		if !dispatchedOK {
+			if manualCompactToken != 0 {
+				p.AbortManualCompactInFlight(cascadeID, manualCompactToken)
+			}
 			cleanupStagedMediaPaths(payloadMap)
 		}
 	}()
@@ -2113,6 +2122,10 @@ func (p *Proxy) dispatchEntriesToUpstream(cascadeID string, toSend []managedQueu
 	if err != nil {
 		p.completeInFlightEntries(cascadeID, toSend)
 		return
+	}
+
+	if isPureCompactRawPayload(payloadMap) {
+		manualCompactToken = p.MarkManualCompactInFlight(cascadeID, p.cachedCascadeStepCount(cascadeID), time.Now())
 	}
 
 	// Match sendUserCascadeUpstreamTimeout (180s) and use streamClient (no 60s client cap)

@@ -141,7 +141,17 @@ func (p *Proxy) handleEngineVersions(w http.ResponseWriter, r *http.Request) {
 			result["antigravity"] = v
 		}
 	}
-	connected, _ := getCodexClient().Status()
+	codexClient := getCodexClient()
+	connected, _ := codexClient.Status()
+	if !connected {
+		// The first status request starts the client asynchronously. Wait briefly
+		// for the initial WebSocket handshake so mobile clients do not cache a
+		// transient offline state immediately after gateway startup.
+		readyCtx, readyCancel := context.WithTimeout(ctx, 3*time.Second)
+		_ = codexClient.WaitReady(readyCtx)
+		readyCancel()
+		connected, _ = codexClient.Status()
+	}
 	result["codex"] = engineVersion{
 		Version: installed["codex"], Connected: connected,
 		LaunchSupported: desktopEngineLaunchSupported("codex", installed["codex"]),

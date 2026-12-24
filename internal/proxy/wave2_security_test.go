@@ -43,13 +43,13 @@ func TestWave2_ZipPrivateCacheAndTransferLimits(t *testing.T) {
 		t.Fatalf("zipEntryCacheDir() = %q, want %q", got, wantDir)
 	}
 
-	// Build a test ZIP with an 11 MiB entry (compresses to ~11 KiB on disk) and a 65 MiB entry (~65 KiB compressed)
+	// Build a test ZIP with an 11 MiB entry (compresses to ~11 KiB on disk) and a 129 MiB entry (~130 KiB compressed)
 	zipPath := filepath.Join(tmpHome, "big-chat.zip")
 	payload11MB := bytes.Repeat([]byte("A"), 11*1024*1024)
-	payload65MB := bytes.Repeat([]byte("B"), 65*1024*1024)
+	payload129MB := bytes.Repeat([]byte("B"), 129*1024*1024)
 	buildTestZip(t, zipPath, map[string][]byte{
 		"media/sample11.bin": payload11MB,
-		"media/relay65.bin":  payload65MB,
+		"media/relay129.bin": payload129MB,
 	})
 
 	// Materialize directly to check directory (0700) and file (0600) permissions
@@ -113,19 +113,19 @@ func TestWave2_ZipPrivateCacheAndTransferLimits(t *testing.T) {
 		t.Fatalf("expected 413 for oversized zip entry download, got %d body=%s", recDownload.Code, recDownload.Body.String())
 	}
 
-	// 4. Enforce hard 64 MiB Relay ceiling even when user download limit is unlimited (0)
+	// 4. Enforce hard 128 MiB Relay ceiling even when user download limit is unlimited (0)
 	unlimited := 0
 	if _, err := p.ApplyFileTransferPrefsPatch(FileTransferPrefsPatch{MaxDownloadMB: &unlimited}); err != nil {
 		t.Fatalf("ApplyFileTransferPrefsPatch unlimited: %v", err)
 	}
 	reqRelay := httptest.NewRequest(http.MethodGet,
-		"/api/v1/files/zip-entry?uri="+url.QueryEscape(zipPath)+"&entry="+url.QueryEscape("media/relay65.bin")+"&download=1",
+		"/api/v1/files/zip-entry?uri="+url.QueryEscape(zipPath)+"&entry="+url.QueryEscape("media/relay129.bin")+"&download=1",
 		nil)
 	reqRelay = reqRelay.WithContext(e2ee.WithRelayTransport(reqRelay.Context()))
 	recRelay := httptest.NewRecorder()
 	p.HandleZipEntry(recRelay, reqRelay)
 	if recRelay.Code != http.StatusRequestEntityTooLarge {
-		t.Fatalf("expected 413 for 65 MiB zip entry over 64 MiB relay cap, got %d body=%s", recRelay.Code, recRelay.Body.String())
+		t.Fatalf("expected 413 for 129 MiB zip entry over 128 MiB relay cap, got %d body=%s", recRelay.Code, recRelay.Body.String())
 	}
 }
 

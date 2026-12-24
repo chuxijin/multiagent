@@ -162,6 +162,8 @@ function renderMessages(steps, isRunning = false, options = null) {
       newEl.className = rowClass;
       newEl.setAttribute("data-fp", fp);
       if (item.index !== undefined) newEl.setAttribute("data-step-index", String(item.index));
+      const itemTs = item.type === "tools" ? (item.startedAt || item.timestamp || "") : (item.timestamp || item.startedAt || "");
+      if (itemTs) newEl.setAttribute("data-ts", itemTs);
       const itemHtml = generateItemHtml(item, isRunning, isLastItem, isActivePlan);
       newEl.innerHTML = itemHtml;
       if (itemHtml.includes("agent-embed-card")) {
@@ -185,6 +187,8 @@ function renderMessages(steps, isRunning = false, options = null) {
     // Incremental diffing for live streaming updates within the same active session
     const currentChildIds = new Set(items.map(it => it.id));
     currentChildIds.add("agent-thinking-indicator");
+    currentChildIds.add("mgy-ci-runs-leading");
+    currentChildIds.add("mgy-ci-runs-container");
     currentChildIds.add("mgy-share-anchor-divider");
     if (hasEarlierBanner) currentChildIds.add("load-earlier-steps-banner");
 
@@ -202,7 +206,10 @@ function renderMessages(steps, isRunning = false, options = null) {
     let childIdxOffset = hasEarlierBanner && streamEl.firstElementChild?.id === "load-earlier-steps-banner" ? 1 : 0;
 
     for (let i = 0; i < items.length; i++) {
-      while (streamEl.children[i + childIdxOffset]?.id === "mgy-share-anchor-divider") {
+      while (
+        streamEl.children[i + childIdxOffset]?.id === "mgy-share-anchor-divider" ||
+        streamEl.children[i + childIdxOffset]?.id === "mgy-ci-runs-leading"
+      ) {
         childIdxOffset++;
       }
       const item = items[i];
@@ -238,6 +245,8 @@ function renderMessages(steps, isRunning = false, options = null) {
           hasDOMChanges = true;
         }
         if (item.index !== undefined) existingEl.setAttribute("data-step-index", String(item.index));
+        const existingItemTs = item.type === "tools" ? (item.startedAt || item.timestamp || "") : (item.timestamp || item.startedAt || "");
+        if (existingItemTs) existingEl.setAttribute("data-ts", existingItemTs);
         if (existingEl.getAttribute("data-fp") !== fp) {
           existingEl.setAttribute("data-fp", fp);
           existingEl.className = rowClass;
@@ -331,6 +340,7 @@ function renderMessages(steps, isRunning = false, options = null) {
             const wasOpen = existingEl.querySelector(":scope > details")?.open ?? existingEl.querySelector("details")?.open;
             const wasScheduledExpanded = existingEl.querySelector(".scheduled-task-bubble")?.classList.contains("expanded") === true;
             const wasVoiceExpanded = existingEl.querySelector(".voice-call-bubble")?.classList.contains("expanded") === true;
+            const wasLongPromptExpanded = existingEl.querySelector(".long-prompt-bubble")?.classList.contains("expanded") === true;
             const openKeys = new Set();
             const prevStepKeys = new Set();
             existingEl.querySelectorAll("details[data-step-key], [data-step-key]").forEach(d => {
@@ -366,6 +376,22 @@ function renderMessages(steps, isRunning = false, options = null) {
                 window.AIAssist?.hydrateVoiceCallBubble?.(newVoice);
               }
             }
+            if (wasLongPromptExpanded) {
+              const newLongPrompt = existingEl.querySelector(".long-prompt-bubble");
+              if (newLongPrompt) {
+                newLongPrompt.classList.add("expanded");
+                newLongPrompt.setAttribute("aria-expanded", "true");
+                const toggleBtn = newLongPrompt.querySelector('[data-action="toggle-long-prompt"]');
+                if (toggleBtn) {
+                  toggleBtn.setAttribute("aria-expanded", "true");
+                  toggleBtn.setAttribute("aria-label", typeof t === "function" ? t("折叠提示词") : "折叠提示词");
+                }
+                const labelEl = newLongPrompt.querySelector(".long-prompt-toggle-label");
+                if (labelEl) {
+                  labelEl.textContent = typeof t === "function" ? t("收起") : "收起";
+                }
+              }
+            }
             if (wasOpen) {
               const newDetails = existingEl.querySelector(":scope > details") || existingEl.querySelector("details");
               if (newDetails) {
@@ -393,6 +419,8 @@ function renderMessages(steps, isRunning = false, options = null) {
         newEl.className = preserveScrollOnPrepend ? rowClass : (rowClass + " message-entering");
         newEl.setAttribute("data-fp", fp);
         if (item.index !== undefined) newEl.setAttribute("data-step-index", String(item.index));
+        const newItemTs = item.type === "tools" ? (item.startedAt || item.timestamp || "") : (item.timestamp || item.startedAt || "");
+        if (newItemTs) newEl.setAttribute("data-ts", newItemTs);
         const newHtml = generateItemHtml(item, isRunning, isLastItem, isActivePlan);
         newEl.innerHTML = newHtml;
         if (newHtml.includes("agent-embed-card")) {
@@ -400,8 +428,9 @@ function renderMessages(steps, isRunning = false, options = null) {
         }
 
         const expectedAtI = streamEl.children[i + childIdxOffset];
+        const ciAnchor = document.getElementById("mgy-ci-runs-container");
         const indicator = document.getElementById("agent-thinking-indicator");
-        const refNode = expectedAtI || indicator || null;
+        const refNode = expectedAtI || ciAnchor || indicator || null;
         streamEl.insertBefore(newEl, refNode);
         hasDOMChanges = true;
         changedEls.push(newEl);
@@ -432,6 +461,7 @@ function renderMessages(steps, isRunning = false, options = null) {
     }
   }
   syncFocusElapsedTimers();
+  if (window.CIRunsManager?.mountInStream) window.CIRunsManager.mountInStream(streamEl);
 
   // Hydrate Mermaid, <agent-embed> & PR pills only within changed nodes (not the whole streamEl)
   if (hasDOMChanges || isSessionSwitch) {

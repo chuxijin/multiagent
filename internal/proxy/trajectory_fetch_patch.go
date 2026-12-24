@@ -909,6 +909,15 @@ func (p *Proxy) fetchTrajectoryDetailsWithHint(
 		return nil, err
 	}
 	details := p.ParseTrajectoryDetailsCached(rawResp)
+	if details.PendingInteraction == nil {
+		var subFrame *subagentFrameView
+		if len(details.Subagents) > 0 {
+			subFrame = p.newSubagentFrameView()
+		} else {
+			subFrame = p.newWarmSubagentFrameView(port, token)
+		}
+		p.attachWaitingSubagentPendingInteraction(context.Background(), cascadeID, &details, subFrame, port, token)
+	}
 	if isUntitledPlaceholderTitle(details.Title) {
 		if t := p.lookupCascadeTitle(cascadeID, port, token); t != "" {
 			details.Title = t
@@ -922,6 +931,7 @@ func (p *Proxy) fetchTrajectoryDetailsWithHint(
 type WatcherCascadeSnapshot struct {
 	Summaries        map[string]map[string]interface{}
 	RunningSubagents map[string]bool
+	WaitingSubagents map[string]bool
 	SwarmStates      map[string]*SwarmActivityState
 	ArchivedIDs      map[string]bool
 	SideQuestionIDs  map[string]bool
@@ -1181,15 +1191,18 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 		return ""
 	}
 
+	isCLIUpstream := p.isCLIUpstreamForVisibility()
 	runningSubagents := make(map[string]bool)
+	waitingSubagents := make(map[string]bool)
 	subagentAncestors := make(map[string]string, len(subagentIDs))
 	activeSubagentsByAncestor := make(map[string][]string)
+	waitingSubagentsByAncestor := make(map[string][]string)
 	idleSubagentsByAncestor := make(map[string][]string)
 	sideQuestionIDs := make(map[string]bool)
-	// Filter out internal subagent sessions while tracking parents of actively running
-	// OR waiting-with-background-work subagents (e.g. Swarm workers holding E2E/build commands or timers).
-	// Keep /btw side-question cascades in summaries so Watcher alerts on questions, approvals, and completions
-	// identically to regular conversations.
+	// Filter out internal subagent sessions and hidden/one-shot CLI tasks while tracking parents of
+	// actively running OR waiting-with-background-work subagents (e.g. Swarm workers holding E2E/build
+	// commands or timers). Keep /btw side-question cascades in summaries so Watcher alerts on
+	// questions, approvals, and completions identically to regular conversations.
 	for id, s := range summaries {
 		if IsCascadeDeletedOrEvicted(id) {
 			delete(summaries, id)
@@ -1199,17 +1212,52 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 			ancestor := resolveVisibleAncestor(id)
 			if ancestor != "" {
 				subagentAncestors[id] = ancestor
-				if rawStatuses[id] == "CASCADE_RUN_STATUS_RUNNING" || (rawBusy[id] && isSubagentBusyFresh(rawStatuses[id], rawModTimes[id], now)) {
+				if waitingSteps, _ := s["waitingSteps"].([]interface{}); len(waitingSteps) > 0 {
+					waitingSubagentsByAncestor[ancestor] = append(waitingSubagentsByAncestor[ancestor], id)
+				}
+				if rawStatuses[id] == "CASCADE_RUN_STATUS_RUNNING" || rawStatuses[id] == "CASCADE_RUN_STATUS_BUSY" || (rawBusy[id] && isSubagentBusyFresh(rawStatuses[id], rawModTimes[id], now)) {
 					activeSubagentsByAncestor[ancestor] = append(activeSubagentsByAncestor[ancestor], id)
 				} else {
 					idleSubagentsByAncestor[ancestor] = append(idleSubagentsByAncestor[ancestor], id)
 				}
 			}
 			delete(summaries, id)
-		} else if isSideQuestionTrajectoryMap(s, id) {
+			continue
+		}
+		if isSideQuestionTrajectoryMap(s, id) {
 			sideQuestionIDs[id] = true
 			if rawStatuses[id] == "CASCADE_RUN_STATUS_RUNNING" || rawBusy[id] {
 				p.NoteActiveSideQuestion(id)
+			}
+			continue
+		}
+		cs := parsedEntries[id]
+		hierarchyMu.RLock()
+		hMeta := hierarchyCache[id]
+		hierarchyMu.RUnlock()
+		if (cs != nil && !hierarchyOverridden[id] && cs.isHiddenAlways) ||
+			isHiddenConversationMap(s, id) ||
+			hMeta.hiddenAlways ||
+			hMeta.hasSubagentOrScript {
+			delete(summaries, id)
+			continue
+		}
+		if !isCLIUpstream {
+			summaryDefCLI := isDefaultCLISessionMap(s, id)
+			summaryAnnPID := summaryAnnotationProjectID(s)
+			if cs != nil && !hierarchyOverridden[id] {
+				summaryDefCLI = cs.isDefaultCLISession
+				summaryAnnPID = cs.annProjectID
+			}
+			if summaryDefCLI || hMeta.defaultCLIProject {
+				diskPID := ""
+				if summaryAnnPID == "" && !isCloudSummaryMap(s) && !p.IsCloudCascade(id) && !p.IsRemoteControlCascade(id) {
+					diskPID = readAnnotationFieldsInDirs(candidates, id).projectID
+				}
+				if isDefaultCLISessionWithOverrides(summaryDefCLI, hMeta.defaultCLIProject, summaryAnnPID, diskPID) {
+					delete(summaries, id)
+					continue
+				}
 			}
 		}
 	}
@@ -1253,13 +1301,24 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 		}
 	}
 
-	// Propagate active subagents to their root ancestor, ignoring Swarm workers explicitly marked killed.
+	// Propagate active and waiting subagents to their root ancestor, ignoring Swarm workers explicitly marked killed.
 	for ancestor, sids := range activeSubagentsByAncestor {
 		sw := swarmStates[ancestor]
 		for _, sid := range sids {
 			if sw != nil && sw.KilledWorkerIDs[sid] {
 				continue
 			}
+			runningSubagents[ancestor] = true
+			break
+		}
+	}
+	for ancestor, sids := range waitingSubagentsByAncestor {
+		sw := swarmStates[ancestor]
+		for _, sid := range sids {
+			if sw != nil && sw.KilledWorkerIDs[sid] {
+				continue
+			}
+			waitingSubagents[ancestor] = true
 			runningSubagents[ancestor] = true
 			break
 		}
@@ -1327,6 +1386,7 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 	return &WatcherCascadeSnapshot{
 		Summaries:        summaries,
 		RunningSubagents: runningSubagents,
+		WaitingSubagents: waitingSubagents,
 		SwarmStates:      swarmStates,
 		ArchivedIDs:      archivedIDs,
 		SideQuestionIDs:  sideQuestionIDs,
@@ -1451,18 +1511,40 @@ func (p *Proxy) FetchContextMeter(cascadeID string) *ContextMeterItem {
 // extractLastActivityAt finds the most recent valid RFC3339 timestamp across trajectory steps.
 func extractLastActivityAt(steps []TrajectoryStep) string {
 	for i := len(steps) - 1; i >= 0; i-- {
-		m := steps[i].Metadata
-		for _, raw := range []string{m.CompletedAt, m.StartedAt, m.CreatedAt} {
-			s := strings.TrimSpace(raw)
-			if s == "" {
-				continue
-			}
-			if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
-				return ts.UTC().Format(time.RFC3339)
-			}
-			if ts, err := time.Parse(time.RFC3339, s); err == nil {
-				return ts.UTC().Format(time.RFC3339)
-			}
+		if ts := extractStepTimestamp(steps[i]); ts != "" {
+			return ts
+		}
+	}
+	return ""
+}
+
+// extractLastModelCallAt finds the most recent valid RFC3339 timestamp from a step that
+// actually invoked a model (PlannerResponse), falling back to extractLastActivityAt when
+// step metadata is absent. Used by clients to compute the 5-minute prompt cache warm TTL.
+func extractLastModelCallAt(steps []TrajectoryStep) string {
+	for i := len(steps) - 1; i >= 0; i-- {
+		if steps[i].PlannerResponse == nil {
+			continue
+		}
+		if ts := extractStepTimestamp(steps[i]); ts != "" {
+			return ts
+		}
+	}
+	return extractLastActivityAt(steps)
+}
+
+func extractStepTimestamp(step TrajectoryStep) string {
+	m := step.Metadata
+	for _, raw := range []string{m.CompletedAt, m.StartedAt, m.CreatedAt} {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return ts.UTC().Format(time.RFC3339)
+		}
+		if ts, err := time.Parse(time.RFC3339, s); err == nil {
+			return ts.UTC().Format(time.RFC3339)
 		}
 	}
 	return ""
@@ -1470,11 +1552,21 @@ func extractLastActivityAt(steps []TrajectoryStep) string {
 
 // withLastActivityAt returns a shallow copy of cm annotated with lastActivityAt so cached entries stay race-free.
 func withLastActivityAt(cm *ContextMeterItem, lastActivityAt string) *ContextMeterItem {
-	if cm == nil || lastActivityAt == "" {
+	return withActivityTimestamps(cm, lastActivityAt, "")
+}
+
+// withActivityTimestamps returns a shallow copy of cm annotated with lastActivityAt and lastModelCallAt.
+func withActivityTimestamps(cm *ContextMeterItem, lastActivityAt, lastModelCallAt string) *ContextMeterItem {
+	if cm == nil || (lastActivityAt == "" && lastModelCallAt == "") {
 		return cm
 	}
 	cp := *cm
-	cp.LastActivityAt = lastActivityAt
+	if lastActivityAt != "" {
+		cp.LastActivityAt = lastActivityAt
+	}
+	if lastModelCallAt != "" {
+		cp.LastModelCallAt = lastModelCallAt
+	}
 	return &cp
 }
 

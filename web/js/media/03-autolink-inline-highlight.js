@@ -1,3 +1,101 @@
+const BARE_WEB_URL_STOP_CHARS = new Set([
+  "<", ">", "\"", "'", "`",
+  "\uE010", "\uE011", "\uE014", "\uE015", "\uE020", "\uE021",
+  "（", "）", "【", "】", "「", "」", "『", "』", "《", "》",
+  "，", "。", "；", "：", "、", "！", "？", "“", "”", "‘", "’"
+]);
+const BARE_WEB_URL_TRAILING_PUNCT = new Set([
+  ".", ",", ";", ":", "!", "?", "'", "\"", "*", "~",
+  "。", "，", "；", "：", "、", "！", "？", "”", "’",
+  "）", "】", "」", "』", "》"
+]);
+
+const WEB_SENSITIVE_DIR_SUBSTRINGS = [
+  "/.ssh/", "/.gnupg/", "/.aws/", "/.docker/", "/library/keychains/",
+  "/library/application support/", "/library/cookies/", "/library/safari/",
+  "/library/mail/", "/library/messages/", "/library/containers/", "/library/group containers/",
+  "/.kube/", "/.config/gcloud/", "/gcloud/",
+  "/.multigravity/", "/.antigravity-mobile/",
+  "/.antigravity_cockpit/", "/.cockpit-tools/", "/.hal9000/",
+  "/.claude/", "/.codex/", "/.cursor/",
+  "/.acme.sh/", "/.lego/", "/.certbot/",
+  "/.config/gh/", "/.config/hub/", "/.config/rclone/", "/.config/op/", "/.config/doctl/",
+  "/.config/google-chrome/", "/.config/chromium/", "/.config/bravesoftware/", "/.mozilla/",
+  "/.azure/", "/.oci/", "/.terraform.d/", "/.password-store/", "/.local/share/keyrings/",
+  "/.cargo/", "/.gem/", "/.m2/", "/.gradle/", "/.config/pip/",
+  "/.gemini/antigravity/daemon/", "/.gemini/antigravity/presence/",
+  "/.gemini/antigravity-cli/daemon/", "/.gemini/antigravity-cli/presence/"
+];
+const WEB_BLOCKED_SYSTEM_PREFIXES = [
+  "/etc", "/private/etc", "/proc", "/sys", "/dev", "/system", "/sbin", "/usr/sbin"
+];
+const WEB_BLOCKED_WIN_PREFIXES = [
+  "/windows", "/programdata", "/program files", "/program files (x86)",
+  "/$recycle.bin", "/system volume information", "/recovery", "/config.msi",
+  "/msocache", "/perflogs", "/$winreagent", "/boot", "/efi"
+];
+const WEB_SENSITIVE_EXACT_NAMES = new Set([
+  "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+  ".env", ".envrc", ".git-credentials", ".gitconfig", ".netrc", ".dockercfg", ".npmrc", ".pypirc",
+  ".bash_history", ".zsh_history", ".python_history", ".node_repl_history", ".psql_history", ".mysql_history",
+  ".zshrc", ".zprofile", ".zshenv", ".bashrc", ".bash_profile", ".profile",
+  ".pgpass", ".my.cnf", ".vault-token", ".s3cfg", ".boto", "credentials", "credentials.toml",
+  "hosts.yml", "secrets.json", "secrets.yml", "secrets.yaml", "service-account.json",
+  "oauth_creds.json", "jetski-standalone-oauth-token", "antigravity-oauth-token",
+  "google_accounts.json", "mcp_config.json",
+  "auth_store.json", "e2ee_identity.json", "credentials.db", "credentials.json",
+  "secure-account-storage.key", "cf_tunnel.json", "admin_token",
+  "server.key", "client.key", "ca.key", "tls.key", "ssl.key", "privkey.key",
+  "privkey.pem", "domain.key", "host.key", "cert.key", "root.key"
+]);
+const WEB_SENSITIVE_KEY_KEYWORDS = [
+  "id_", "private", "secret", "tls", "ssl", "server", "client",
+  "cert", "ca", "rsa", "ecdsa", "ed25519", "dsa", "priv", "domain", "host",
+  "storage", "account", "master", "encrypt", "auth", "token", "cred", "api"
+];
+const WEB_BLOCKED_GEMINI_SUFFIXES = [
+  "/.gemini/settings.json", "/.gemini/config/config.json",
+  "/.gemini/antigravity/settings.json", "/.gemini/antigravity/mcp_config.json",
+  "/.gemini/antigravity/antigravity_state.pbtxt", "/.gemini/antigravity/agyhub_summaries_proto.pb",
+  "/.gemini/antigravity-cli/settings.json", "/.gemini/antigravity-cli/mcp_config.json",
+  "/.gemini/antigravity-cli/antigravity_state.pbtxt", "/.gemini/antigravity-cli/agyhub_summaries_proto.pb"
+];
+
+function isSensitiveLocalPathForWeb(basePath, fileName) {
+  const norm = String(basePath || "").replace(/\\/g, "/");
+  if (!norm || norm.includes("\u0000") || norm.includes("\r") || norm.includes("\n")) return true;
+  if (norm.split("/").some(seg => seg === "..")) return true;
+  const lower = norm.toLowerCase();
+  for (const p of WEB_BLOCKED_SYSTEM_PREFIXES) {
+    if (lower === p || lower.startsWith(p + "/")) return true;
+  }
+  if (/^[a-z]:\//.test(lower)) {
+    const rest = lower.slice(2);
+    for (const p of WEB_BLOCKED_WIN_PREFIXES) {
+      if (rest === p || rest.startsWith(p + "/")) return true;
+    }
+  }
+  const padded = lower.startsWith("/") ? lower : "/" + lower;
+  for (const sd of WEB_SENSITIVE_DIR_SUBSTRINGS) {
+    if (padded.includes(sd) || padded.endsWith(sd.slice(0, -1))) return true;
+  }
+  for (const sfx of WEB_BLOCKED_GEMINI_SUFFIXES) {
+    if (padded.endsWith(sfx)) return true;
+  }
+  const base = String(fileName || norm.split("/").pop() || "").toLowerCase();
+  if (WEB_SENSITIVE_EXACT_NAMES.has(base) ||
+      base.startsWith(".env.") ||
+      base.startsWith("id_rsa") ||
+      base.startsWith("id_ed25519") ||
+      base.startsWith("mcp_config.json")) {
+    return true;
+  }
+  if (base.endsWith(".key") && WEB_SENSITIVE_KEY_KEYWORDS.some(kw => base.includes(kw))) {
+    return true;
+  }
+  return false;
+}
+
 function autoLinkBareLocalPathsInHtml(html, stashHtmlBlock, cleanWxText) {
   const matchRootLen = (str, idx) => {
     if (idx > 0) {
@@ -24,18 +122,6 @@ function autoLinkBareLocalPathsInHtml(html, stashHtmlBlock, cleanWxText) {
     }
     return 0;
   };
-
-  const BARE_WEB_URL_STOP_CHARS = new Set([
-    "<", ">", "\"", "'", "`",
-    "\uE010", "\uE011", "\uE014", "\uE015", "\uE020", "\uE021",
-    "（", "）", "【", "】", "「", "」", "『", "』", "《", "》",
-    "，", "。", "；", "：", "、", "！", "？", "“", "”", "‘", "’"
-  ]);
-  const BARE_WEB_URL_TRAILING_PUNCT = new Set([
-    ".", ",", ";", ":", "!", "?", "'", "\"", "*", "~",
-    "。", "，", "；", "：", "、", "！", "？", "”", "’",
-    "）", "】", "」", "』", "》"
-  ]);
 
   const trimBareWebUrl = (raw) => {
     let end = raw.length;
@@ -254,7 +340,7 @@ function autoLinkBareLocalPathsInHtml(html, stashHtmlBlock, cleanWxText) {
             const dotIdx = fileName.lastIndexOf(".");
             if (dotIdx > 0 && dotIdx < fileName.length - 1) {
               const ext = fileName.slice(dotIdx + 1).toLowerCase();
-              if (BARE_LOCAL_PATH_SAFE_EXTENSIONS.has(ext)) {
+              if (BARE_LOCAL_PATH_SAFE_EXTENSIONS.has(ext) && !isSensitiveLocalPathForWeb(basePath, fileName)) {
                 if (i > plainStart) {
                   out += escapeHtml(raw.slice(plainStart, i));
                 }
@@ -275,6 +361,10 @@ function autoLinkBareLocalPathsInHtml(html, stashHtmlBlock, cleanWxText) {
                   const isPlan = basePath.toLowerCase().includes("implementation_plan") || basePath.toLowerCase().includes("walkthrough");
                   const extraClass = isPlan ? " plan-btn-link" : " markdown-file-link";
                   anchorHtml = `<a href="${escapeHtml(rawUrl)}" class="${linkClass}${extraClass}" data-md-url="${escapeHtml(fileUri)}" data-md-title="${escapeHtml(displayText)}" rel="noopener noreferrer">${iconHtml}<span>${escapedDisplay}</span></a>`;
+                } else if (!MD_LINK_INLINE_PREVIEW_EXTS.has(ext)) {
+                  const sep = rawUrl.includes("?") ? "&" : "?";
+                  const dlHref = `${rawUrl}${sep}download=1`;
+                  anchorHtml = `<a href="${escapeHtml(dlHref)}" class="${linkClass}" download rel="noopener noreferrer">${iconHtml}<span>${escapedDisplay}</span></a>`;
                 } else {
                   anchorHtml = `<a href="${escapeHtml(rawUrl)}" class="${linkClass}" target="_blank" rel="noopener noreferrer">${iconHtml}<span>${escapedDisplay}</span></a>`;
                 }
@@ -346,6 +436,21 @@ const INLINE_HTML_ENTITY_MAP = Object.assign(Object.create(null), {
 });
 
 const INLINE_HTML_ENTITY_RE = /&(#?\w+);/g;
+
+const MD_LINK_BLOCKED_LOCAL_EXTS = new Set([
+  "go", "py", "pyw", "js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx",
+  "kt", "kts", "swift", "java", "c", "h", "cpp", "cc", "cxx", "hpp", "hxx",
+  "cs", "rs", "rb", "php", "sh", "bash", "zsh", "fish", "csh", "tcsh", "ksh", "command",
+  "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "wsf", "wsh", "hta",
+  "awk", "sed", "pl", "pm", "scpt", "applescript",
+  "dart", "vue", "svelte", "lua", "scala", "clj", "hs", "ex", "exs", "erl", "hrl", "zig", "nim", "sol", "proto", "sql", "gradle", "diff", "patch",
+  "msp", "dll", "so", "dylib", "com", "scr", "pif", "lnk", "reg",
+  "app", "pem", "p12", "pfx", "jks", "keystore", "kdbx", "ppk"
+]);
+const MD_LINK_INLINE_PREVIEW_EXTS = new Set([
+  "pdf", "mp4", "mov", "m4v", "webm", "avi", "mkv", "3gp",
+  "mp3", "m4a", "wav", "aac", "flac", "ogg", "oga", "opus", "amr", "caf", "wma"
+]);
 
 function renderInlineMarkdown(text) {
   if (!text) return "";
@@ -475,20 +580,6 @@ function renderInlineMarkdown(text) {
   }
 
   // 4. Markdown links with file icon support (only allow safe URL protocols)
-  const MD_LINK_BLOCKED_LOCAL_EXTS = new Set([
-    "go", "py", "pyw", "js", "mjs", "cjs", "ts", "mts", "cts", "jsx", "tsx",
-    "kt", "kts", "swift", "java", "c", "h", "cpp", "cc", "cxx", "hpp", "hxx",
-    "cs", "rs", "rb", "php", "sh", "bash", "zsh", "fish", "csh", "tcsh", "ksh", "command",
-    "bat", "cmd", "ps1", "psm1", "psd1", "vbs", "vbe", "wsf", "wsh", "hta",
-    "awk", "sed", "pl", "pm", "scpt", "applescript",
-    "dart", "vue", "svelte", "lua", "scala", "clj", "hs", "ex", "exs", "erl", "hrl", "zig", "nim", "sol", "proto", "sql", "gradle", "diff", "patch",
-    "exe", "msi", "msp", "dll", "so", "dylib", "com", "scr", "pif", "lnk", "reg",
-    "app", "pkg", "dmg", "jar", "war", "apk", "pem", "p12", "pfx", "jks", "keystore", "kdbx", "ppk"
-  ]);
-  const MD_LINK_INLINE_PREVIEW_EXTS = new Set([
-    "pdf", "mp4", "mov", "m4v", "webm", "avi", "mkv", "3gp",
-    "mp3", "m4a", "wav", "aac", "flac", "ogg", "oga", "opus", "amr", "caf", "wma"
-  ]);
   if (html.includes("[") && html.includes("](")) {
     html = html.replace(/!\[|\[([^\]]+)\]\(([^)]+)\)/g, (match, linkText, url) => {
       if (linkText === undefined) return match;
@@ -1166,7 +1257,7 @@ const CODE_TOKEN_RE = new RegExp([
   "(\\/\\/[^\\n]*)",                                                  // 2: // line comment
   "(#(?!!\\[)[^\\n]*)",                                               // 3: # comment / directive
   "(--[^\\n]*)",                                                      // 4: SQL/Lua -- comment
-  "(\"\"\"[\\s\\S]*?\"\"\"|'''[\\s\\S]*?'''|`(?:\\\\[\\s\\S]|[^`])*`)", // 5: multi-line / template string
+  "(\"\"\"[\\s\\S]*?\"\"\"|'''[\\s\\S]*?'''|`(?:\\\\[\\s\\S]|[^`\\\\])*`)", // 5: multi-line / template string
   "(\"(?:\\\\.|[^\"\\\\\\n])*\"|'(?:\\\\.|[^'\\\\\\n])*')",           // 6: single-line string
   "(@[A-Za-z_][A-Za-z0-9_]*|#\\[[A-Za-z0-9_:,\\s()=]+\\])",           // 7: decorator / attribute
   "\\b(0[xX][0-9a-fA-F_]+|0[bB][01_]+|0[oO][0-7_]+|\\d[0-9_]*(?:\\.[0-9_]+)?(?:[eE][+-]?\\d+)?)\\b", // 8: number
@@ -1244,7 +1335,7 @@ function highlightCodeHtml(rawCode, langClean, skipCache = false) {
       if (!kv) return escapeHtml(ln);
       const [, prefix, key, sep, rest] = kv;
       let valHtml = escapeHtml(rest);
-      if (/^("(?:\\.|[^"])*"|'(?:\\.|[^'])*')$/.test(rest.trim())) {
+      if (/^("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*')$/.test(rest.trim())) {
         valHtml = wrapTok("tok-str", rest);
       } else if (/^(true|false|null|yes|no|~)$/i.test(rest.trim())) {
         valHtml = wrapTok("tok-kw", rest);

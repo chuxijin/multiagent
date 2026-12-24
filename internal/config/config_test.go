@@ -234,6 +234,25 @@ func TestGetUpstreamLaunchConfig(t *testing.T) {
 	if got := GetDesktopAppPath(); got != "/Applications/Antigravity.app" {
 		t.Fatalf("GetDesktopAppPath() = %q", got)
 	}
+
+	// MGY_ALLOW_REMOTE_STOP defaults to false (opt-in).
+	t.Setenv("MGY_ALLOW_REMOTE_STOP", "")
+	t.Setenv("MULTIGRAVITY_ALLOW_REMOTE_STOP", "")
+	if GetAllowRemoteStop() {
+		t.Fatalf("expected default GetAllowRemoteStop() = false")
+	}
+	t.Setenv("MULTIGRAVITY_ALLOW_REMOTE_STOP", "1")
+	if !GetAllowRemoteStop() {
+		t.Fatalf("expected MULTIGRAVITY_ALLOW_REMOTE_STOP=1 to enable remote stop")
+	}
+	t.Setenv("MGY_ALLOW_REMOTE_STOP", "false")
+	if GetAllowRemoteStop() {
+		t.Fatalf("expected MGY_ALLOW_REMOTE_STOP=false precedence")
+	}
+	t.Setenv("MGY_ALLOW_REMOTE_STOP", "yes")
+	if !GetAllowRemoteStop() {
+		t.Fatalf("expected MGY_ALLOW_REMOTE_STOP=yes to enable remote stop")
+	}
 }
 
 func TestGetDualUpstream(t *testing.T) {
@@ -767,7 +786,7 @@ func TestPushRelayFallbackAndFCMDefaults(t *testing.T) {
 	}
 
 	// 3. Explicit PUSH_RELAY_FALLBACK_URL=off disables fallback even on official primary; FCM_ENABLED=0 marks FCMDisabled.
-	t.Setenv("APNS_RELAY_URL", "https://push.jiuge.space")
+	t.Setenv("APNS_RELAY_URL", "https://push.multigravity.app")
 	t.Setenv("PUSH_RELAY_FALLBACK_URL", "off")
 	t.Setenv("FCM_ENABLED", "0")
 	cfgOff := GetNotificationConfig()
@@ -802,5 +821,28 @@ func TestGetShareBaseURL(t *testing.T) {
 		if got := GetShareBaseURL(); got != "" {
 			t.Fatalf("expected invalid %q rejected, got %q", bad, got)
 		}
+	}
+}
+
+func TestPushRichCompletionConfigOptIn(t *testing.T) {
+	testutil.TempHome(t)
+	t.Setenv("MULTIGRAVITY_DATA_DIR", "")
+	t.Setenv("MULTIGRAVITY_ENV", "")
+	t.Setenv("MGY_PUSH_RICH_COMPLETION", "")
+	t.Setenv("PUSH_RICH_COMPLETION", "")
+
+	if cfg := GetNotificationConfig(); cfg.PushRichCompletion {
+		t.Fatalf("expected PushRichCompletion default false, got true")
+	}
+
+	t.Setenv("PUSH_RICH_COMPLETION", "1")
+	if cfg := GetNotificationConfig(); !cfg.PushRichCompletion {
+		t.Fatalf("expected PushRichCompletion=true via PUSH_RICH_COMPLETION=1")
+	}
+
+	t.Setenv("PUSH_RICH_COMPLETION", "")
+	t.Setenv("MGY_PUSH_RICH_COMPLETION", "true")
+	if cfg := GetNotificationConfig(); !cfg.PushRichCompletion {
+		t.Fatalf("expected PushRichCompletion=true via MGY_PUSH_RICH_COMPLETION=true")
 	}
 }

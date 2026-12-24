@@ -27,6 +27,10 @@ public struct McpSkillsSheet: View {
     @State var expandedToolIds: Set<String> = []
     @State var viewingSkill: SkillInfo? = nil
     @State var activeSidecarLaunch: SidecarPanelLaunch? = nil
+    @State var activeDevPreviewLaunch: DevPreviewLaunch? = nil
+    @State var devPreviewPorts: [DevPreviewPortInfo] = []
+    @State var isLoadingDevPreviewPorts: Bool = false
+    @State var manualPreviewPortInput: String = ""
     @State var installingPluginIds: Set<String> = []
     @State var managingAutomationNames: Set<String> = []
     
@@ -77,10 +81,16 @@ public struct McpSkillsSheet: View {
     @State var busyAuthKeys: Set<String> = []
     
     let currentConversationId: String?
+    let browserConversationId: String?
     let hasActiveSwarm: Bool
     let onSelectConversation: ((String) -> Void)?
     let onTasksChanged: (([GlobalBackgroundTaskItem]) -> Void)?
     let onOpenSwarm: (() -> Void)?
+    let onAddElementQuote: ((String) -> Void)?
+
+    var effectiveBrowserConversationId: String? {
+        browserConversationId ?? currentConversationId
+    }
     
     public enum Tab: String, CaseIterable, Identifiable {
         case mcp = "MCP"
@@ -89,41 +99,120 @@ public struct McpSkillsSheet: View {
         case automations = "定时"
         case tasks = "任务"
         public var id: String { rawValue }
+
+        var localizedTitle: LocalizedStringKey {
+            switch self {
+            case .mcp: return "MCP"
+            case .skills: return "技能"
+            case .plugins: return "插件"
+            case .automations: return "定时"
+            case .tasks: return "任务"
+            }
+        }
     }
     
     public init(
         initialTab: Tab = .mcp,
         currentConversationId: String? = nil,
+        browserConversationId: String? = nil,
         hasActiveSwarm: Bool = false,
         onSelectConversation: ((String) -> Void)? = nil,
         onTasksChanged: (([GlobalBackgroundTaskItem]) -> Void)? = nil,
-        onOpenSwarm: (() -> Void)? = nil
+        onOpenSwarm: (() -> Void)? = nil,
+        onAddElementQuote: ((String) -> Void)? = nil
     ) {
         self._selectedTab = State(initialValue: initialTab)
         self._mcpServers = State(initialValue: CacheManager.shared.loadMcpServers())
         self._skills = State(initialValue: CacheManager.shared.loadSkills())
         self.currentConversationId = currentConversationId
+        self.browserConversationId = browserConversationId
         self.hasActiveSwarm = hasActiveSwarm
         self.onSelectConversation = onSelectConversation
         self.onTasksChanged = onTasksChanged
         self.onOpenSwarm = onOpenSwarm
+        self.onAddElementQuote = onAddElementQuote
     }
     
+    @ViewBuilder
+    private func tabBarButton(_ tab: Tab, expandEqualWidth: Bool) -> some View {
+        let isSelected = (selectedTab == tab)
+        Button {
+            if selectedTab != tab {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    selectedTab = tab
+                }
+            }
+        } label: {
+            Text(tab.localizedTitle)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                .foregroundColor(isSelected ? .primary : .secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, expandEqualWidth ? 8 : 11)
+                .padding(.vertical, 6)
+                .frame(maxWidth: expandEqualWidth ? .infinity : nil)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(isSelected ? Color(uiColor: .systemBackground) : Color.clear)
+                        .shadow(color: isSelected ? Color.black.opacity(0.08) : .clear, radius: 1.5, x: 0, y: 0.5)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .id(tab)
+    }
+
+    private var adaptiveTabBar: some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 2) {
+                ForEach(Tab.allCases) { tab in
+                    tabBarButton(tab, expandEqualWidth: true)
+                }
+            }
+            .padding(2.5)
+            .background(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color(uiColor: .tertiarySystemFill))
+            )
+
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 2) {
+                        ForEach(Tab.allCases) { tab in
+                            tabBarButton(tab, expandEqualWidth: false)
+                        }
+                    }
+                    .padding(2.5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(Color(uiColor: .tertiarySystemFill))
+                    )
+                }
+                .onChange(of: selectedTab) { _, newTab in
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(newTab, anchor: .center)
+                    }
+                }
+                .onAppear {
+                    proxy.scrollTo(selectedTab, anchor: .center)
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(Text("类别"))
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Segmented control
-                Picker("类别", selection: $selectedTab) {
-                    Text("MCP").tag(Tab.mcp)
-                    Text("技能").tag(Tab.skills)
-                    Text("插件").tag(Tab.plugins)
-                    Text("定时").tag(Tab.automations)
-                    Text("任务").tag(Tab.tasks)
-                }
-                .pickerStyle(.segmented)
+                // Adaptive segmented / scrollable tab strip (prevents 5-tab truncation in verbose locales)
+                adaptiveTabBar
                 .onChange(of: selectedTab) { _, newTab in
                     if newTab == .plugins && !hasLoadedMarketplace && !isLoadingMarketplace {
                         Task { await loadMarketplace(query: searchText) }
+                    } else if newTab == .tasks {
+                        Task { await refreshDevPreviewPorts(forceRefresh: false) }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -155,7 +244,6 @@ public struct McpSkillsSheet: View {
                         }
                     }
                     .listStyle(.insetGrouped)
-                    .searchable(text: $searchText, prompt: searchPrompt)
                     .refreshable {
                         if selectedTab == .mcp, !settings.isDemoMode, let url = settings.gatewayURL {
                             try? await APIClient.shared.refreshMcpServers(baseURL: url)
@@ -164,6 +252,17 @@ public struct McpSkillsSheet: View {
                     }
                 }
             }
+            // Detach the NavigationStack root VC's `.top` contentScrollView tracking so UIKit's
+            // `_UINavigationControllerRefreshControlHost` does not reparent `List`'s `UIRefreshControl`
+            // into `UINavigationBar` above the pinned `adaptiveTabBar` (which otherwise expands the
+            // nav bar by 60pt, shoves the tab bar down with a blank white gap, and flickers/hides
+            // the spinner while refreshing). Leave `.bottom` untouched for Liquid Glass search bar.
+            .background(
+                McpTopNavRefreshDetachBridge(selectedTab: selectedTab, isListVisible: !(isLoading && mcpServers.isEmpty && skills.isEmpty && backgroundTasks.isEmpty))
+                    .frame(width: 0, height: 0)
+                    .accessibilityHidden(true)
+            )
+            .modifier(McpSheetSearchableModifier(text: $searchText, prompt: searchPrompt))
             .navigationTitle("工具与任务看板")
             .navigationBarTitleDisplayMode(.inline)
             .presentationDragIndicator(.visible)
@@ -195,6 +294,20 @@ public struct McpSkillsSheet: View {
                     .presentationDetents([.large])
                     .presentationDragIndicator(.visible)
             }
+            .sheet(item: $activeDevPreviewLaunch) { launch in
+                DevPreviewSheet(
+                    launch: launch,
+                    onAddElementQuote: onAddElementQuote.map { callback in
+                        { snippet in
+                            activeDevPreviewLaunch = nil
+                            dismiss()
+                            callback(snippet)
+                        }
+                    }
+                )
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
+            }
             .sheet(item: $viewingSkill) { skill in
                 skillDetailSheet(skill)
             }
@@ -215,6 +328,7 @@ public struct McpSkillsSheet: View {
                     authUrl: ctx.authUrl,
                     isLoopbackCallback: ctx.isLoopbackCallback,
                     mcpServerName: ctx.mcpServerName,
+                    cascadeId: effectiveBrowserConversationId,
                     onCompleted: {
                         PluginCardCatalogCache.shared.invalidate()
                         Task { await loadData() }
@@ -396,12 +510,12 @@ public struct McpSkillsSheet: View {
     
     func loadData() async {
         isLoading = true
+        defer { isLoading = false }
         errorMessage = nil
         
         // Offline Fallback when serverURL is missing
         if settings.serverURL == nil {
             applyDemoData()
-            isLoading = false
             return
         }
         
@@ -409,7 +523,6 @@ public struct McpSkillsSheet: View {
             if mcpServers.isEmpty && skills.isEmpty {
                 errorMessage = String(localized: "未连接网关")
             }
-            isLoading = false
             return
         }
         
@@ -426,6 +539,7 @@ public struct McpSkillsSheet: View {
             self.backgroundTasks = tasksResult
             self.onTasksChanged?(tasksResult)
         }
+        Task { await refreshDevPreviewPorts(forceRefresh: true) }
         if let mcpResult {
             self.mcpServers = mcpResult
             CacheManager.shared.saveMcpServers(mcpResult)
@@ -455,7 +569,6 @@ public struct McpSkillsSheet: View {
                 errorMessage = String(localized: "无法获取 MCP 服务与技能清单，请检查网关连接")
             }
         }
-        isLoading = false
     }
     
     static func demoT(
@@ -963,5 +1076,81 @@ public struct McpSkillsSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+private struct McpSheetSearchableModifier: ViewModifier {
+    @Binding var text: String
+    let prompt: String
+
+    func body(content: Content) -> some View {
+        if #available(iOS 26.0, *) {
+            content.searchable(text: $text, prompt: prompt)
+        } else {
+            // On iOS 17/18, the search bar lives in the top navigation bar. Keeping it always
+            // displayed ensures it remains reachable when top contentScrollView tracking is detached.
+            content.searchable(
+                text: $text,
+                placement: .navigationBarDrawer(displayMode: .always),
+                prompt: prompt
+            )
+        }
+    }
+}
+
+private struct McpTopNavRefreshDetachBridge: UIViewControllerRepresentable {
+    let selectedTab: McpSkillsSheet.Tab
+    let isListVisible: Bool
+
+    final class DetachViewController: UIViewController {
+        private var didDetachTopScrollView = false
+
+        override func didMove(toParent parent: UIViewController?) {
+            super.didMove(toParent: parent)
+            detachTopContentScrollViewIfNeeded()
+        }
+
+        override func viewWillAppear(_ animated: Bool) {
+            super.viewWillAppear(animated)
+            detachTopContentScrollViewIfNeeded()
+        }
+
+        override func viewDidAppear(_ animated: Bool) {
+            super.viewDidAppear(animated)
+            detachTopContentScrollViewIfNeeded()
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            detachTopContentScrollViewIfNeeded()
+        }
+
+        func detachTopContentScrollViewIfNeeded() {
+            var cursor = parent
+            while let hostVC = cursor {
+                if let nav = hostVC.navigationController, nav.viewControllers.contains(hostVC) {
+                    if !didDetachTopScrollView || hostVC.contentScrollView(for: .top) != nil {
+                        hostVC.setContentScrollView(nil, for: .top)
+                        didDetachTopScrollView = true
+                    }
+                    break
+                }
+                cursor = hostVC.parent
+            }
+        }
+    }
+
+    func makeUIViewController(context: Context) -> DetachViewController {
+        let vc = DetachViewController()
+        vc.view.isUserInteractionEnabled = false
+        vc.view.backgroundColor = .clear
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: DetachViewController, context: Context) {
+        uiViewController.detachTopContentScrollViewIfNeeded()
+        DispatchQueue.main.async { [weak uiViewController] in
+            uiViewController?.detachTopContentScrollViewIfNeeded()
+        }
     }
 }

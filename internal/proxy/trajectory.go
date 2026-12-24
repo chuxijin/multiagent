@@ -629,6 +629,9 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		details.Status = "CASCADE_RUN_STATUS_RUNNING"
 		details.HasRunningSubagents = true
 	}
+	if !isMetaOnly && details.PendingInteraction == nil {
+		p.attachWaitingSubagentPendingInteraction(r.Context(), cascadeID, &details, subFrame, port, token)
+	}
 	uiLang := resolveRequestUILang(r)
 	if !isMetaOnly {
 		details.AllMessages = p.enrichSubagentMessagesWithView(details.AllMessages, subFrame)
@@ -663,9 +666,10 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		p.TryDispatchManagedQueueAsync(cascadeID, &details)
 	}
 	details.ContextMeter = applyTrajectoryContextEnrichmentForLang(
-		withLastActivityAt(
+		withActivityTimestamps(
 			p.fetchUpstreamGeneratorMetadataContext(r.Context(), cascadeID, port, token),
 			lastActivityAt,
+			extractLastModelCallAt(rawResp.Trajectory.Steps),
 		),
 		rawResp.Trajectory.Steps,
 		details.AllMessages,
@@ -882,6 +886,7 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		LiveTextTranslations:    liveTranslations,
 		IsScheduledTask:         details.IsScheduledTask,
 		IsCloud:                 p.IsCloudCascade(cascadeID),
+		CIRuns:                  p.cachedCIRunsForCascade(&details),
 	})
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
