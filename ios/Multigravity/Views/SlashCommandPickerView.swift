@@ -63,11 +63,12 @@ public enum SlashCommandTextRenderer {
         )
         guard !segments.isEmpty else { return renderPlainTextWithLinks(text) }
 
-        var result = Text("")
+        var textSegments: [Text] = []
+        textSegments.reserveCapacity(segments.count * 2)
         for seg in segments {
             switch seg {
             case .text(let str):
-                result = result + renderPlainTextWithLinks(str)
+                textSegments.append(renderPlainTextWithLinks(str))
             case .slash(let mention):
                 let iconKey = SlashCommandIconCatalog.resolveIcon(name: mention.name, icon: mention.icon, kind: mention.kind)
                 let iconText: Text = {
@@ -79,19 +80,20 @@ public enum SlashCommandTextRenderer {
                         return Text(Image(uiImage: img)).baselineOffset(-1.5)
                     }
                 }()
+                textSegments.append(iconText)
                 if enableSkillLinks,
                    let defPath = mention.definitionPath?.trimmingCharacters(in: .whitespacesAndNewlines),
                    !defPath.isEmpty {
                     var attr = AttributedString(" \(mention.name)")
                     attr.link = URL(fileURLWithPath: defPath)
-                    result = result + iconText + Text(attr).fontWeight(.semibold)
+                    textSegments.append(Text(attr).fontWeight(.semibold))
                 } else {
                     let nameText = Text(verbatim: " \(mention.name)").fontWeight(.semibold)
-                    result = result + iconText + nameText
+                    textSegments.append(nameText)
                 }
             }
         }
-        return result
+        return BalancedTextConcat.join(textSegments)
     }
 
     private static func renderPlainTextWithLinks(_ str: String) -> Text {
@@ -123,9 +125,11 @@ public enum SlashCommandTextRenderer {
 
 /// 输入框里键入 "/" 后浮在会话界面底部的命令气泡弹窗（系统命令 + 技能），与桌面端的斜杠菜单同源。
 struct SlashCommandPickerView: View {
+    @Environment(\.colorScheme) private var colorScheme
     let commands: [SlashCommandOption]
     var selectedNames: Set<String> = []
     let isLoading: Bool
+    var highlightedIndex: Int? = nil
     var maxListHeight: CGFloat = 280
     let onSelect: (SlashCommandOption) -> Void
     let onDismiss: () -> Void
@@ -191,37 +195,46 @@ struct SlashCommandPickerView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 20)
             } else {
-                ScrollView(.vertical, showsIndicators: true) {
-                    VStack(spacing: 0) {
-                        ForEach(Array(commands.enumerated()), id: \.element.id) { index, command in
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onSelect(command)
-                            } label: {
-                                row(command)
-                            }
-                            .buttonStyle(.plain)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(spacing: 0) {
+                            ForEach(Array(commands.enumerated()), id: \.element.id) { index, command in
+                                Button {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    onSelect(command)
+                                } label: {
+                                    row(command, isHighlighted: highlightedIndex == index)
+                                }
+                                .buttonStyle(.plain)
+                                .id(index)
 
-                            if index < commands.count - 1 {
-                                Divider()
-                                    .padding(.leading, 56)
-                                    .opacity(0.45)
+                                if index < commands.count - 1 {
+                                    Divider()
+                                        .padding(.leading, 56)
+                                        .opacity(0.45)
+                                }
+                            }
+                        }
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height.rounded()
+                        } action: { newHeight in
+                            guard newHeight > 0, abs(contentHeight - newHeight) > 1 else { return }
+                            DispatchQueue.main.async {
+                                if abs(contentHeight - newHeight) > 1 {
+                                    contentHeight = newHeight
+                                }
                             }
                         }
                     }
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.height.rounded()
-                    } action: { newHeight in
-                        guard newHeight > 0, abs(contentHeight - newHeight) > 1 else { return }
-                        DispatchQueue.main.async {
-                            if abs(contentHeight - newHeight) > 1 {
-                                contentHeight = newHeight
-                            }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .frame(height: effectiveListHeight)
+                    .onChange(of: highlightedIndex) { _, nextIdx in
+                        guard let idx = nextIdx, idx >= 0, idx < commands.count else { return }
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            proxy.scrollTo(idx)
                         }
                     }
                 }
-                .scrollBounceBehavior(.basedOnSize)
-                .frame(height: effectiveListHeight)
             }
         }
         .background(
@@ -238,7 +251,7 @@ struct SlashCommandPickerView: View {
         .shadow(color: Color.black.opacity(0.32), radius: 18, x: 0, y: 6)
     }
 
-    private func row(_ command: SlashCommandOption) -> some View {
+    private func row(_ command: SlashCommandOption, isHighlighted: Bool) -> some View {
         let isSkill = (command.kind == "skill")
         let accentColor: Color = isSkill ? .indigo : .blue
         let isSelected = selectedNames.contains(command.name)
@@ -290,6 +303,11 @@ struct SlashCommandPickerView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
+        .background(
+            isHighlighted
+                ? Color.indigo.opacity(colorScheme == .dark ? 0.16 : 0.10)
+                : Color.clear
+        )
         .contentShape(Rectangle())
     }
 }

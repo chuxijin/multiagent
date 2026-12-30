@@ -552,6 +552,17 @@ jobs:
           echo "✅ 已生成 release-assets/checksums.txt:"
           cat release-assets/checksums.txt
 
+      - name: Verify release files before changing the rolling channel
+        env:
+          VERSION_TAG: ${{ needs.resolve-meta.outputs.version_tag }}
+          RELEASE_TAG: ${{ needs.resolve-meta.outputs.release_tag }}
+          BUILD_IOS_IPA: ${{ needs.resolve-meta.outputs.build_ios_ipa }}
+        run: |
+          set -euo pipefail
+          channel=stable
+          if [ "$RELEASE_TAG" = beta ]; then channel=beta; fi
+          python3 scripts/release_assets.py --directory release-assets --tag "$VERSION_TAG" --channel "$channel" --ipa "$BUILD_IOS_IPA"
+
       - name: Update Rolling Beta Tag & Clean Stale Beta Assets
         if: needs.resolve-meta.outputs.release_tag == 'beta'
         env:
@@ -595,8 +606,8 @@ jobs:
             else
               mkdir -p release-meta
               BODY_PATH="release-meta/prerelease_body.md"
-              IPA_LINE_ZH=""
-              IPA_LINE_EN=""
+              IPA_LINE_ZH="- iOS [TestFlight](https://testflight.apple.com/join/YM7f4aSK) 以测试组当前可用构建为准。"
+              IPA_LINE_EN="- iOS builds vary by group on [TestFlight](https://testflight.apple.com/join/YM7f4aSK)."
               if [ "$BUILD_IOS_IPA" = "true" ]; then
                 IPA_LINE_ZH="- **iOS 侧载测试**：下载下方未签名 IPA；安装前需要自行配置兼容的签名与侧载方式。推送服务尚未配置为 MultiAgent 自有服务。"
                 IPA_LINE_EN="- **iOS sideload testing**: the IPA below is unsigned and requires a compatible signing and sideloading setup. Push services are not configured as MultiAgent-operated services."
@@ -606,14 +617,14 @@ jobs:
           >
           > - 本通道为永久固定的测试版入口（\`releases/tag/beta\`），**不会自动推送给正式版用户**（\`mgy update\`、Android 应用内更新与默认安装脚本均仅追踪正式版）。
           > - **网关 CLI 追更测试版**：运行 \`mgy update --beta\`（或首次安装 \`MGY_CHANNEL=beta curl -fsSL https://raw.githubusercontent.com/chuxijin/multiagent/main/scripts/install.sh | bash\`）；切回正式版只需运行 \`mgy update\`（或在正式版发布后自动无缝升回）。
-          > - **Android 测试安装**：仅在确认 APK 签名与设备上已安装版本兼容后安装。应用内更新源尚未切换到 MultiAgent。
+          > - **Android 测试安装**：仅在确认 APK 签名与设备上已安装版本兼容后安装。
           > ${IPA_LINE_ZH}
           >
           > ---
           >
           > - This is the permanent **Rolling Beta Channel** (\`releases/tag/beta\`) and **will not be pushed to stable users** (\`mgy update\`, Android in-app updater, and default install scripts track Stable only).
           > - **Gateway CLI**: run \`mgy update --beta\` to track the latest beta, or \`mgy update\` when a newer stable release ships.
-          > - **Android**: install only after confirming the APK signing certificate is compatible with the version already on your device. The in-app updater has not yet moved to MultiAgent.
+          > - **Android**: install only after confirming the APK signing certificate is compatible with the version already on your device.
           > ${IPA_LINE_EN}
           EOF
               GEN_NOTES="true"
@@ -639,6 +650,18 @@ jobs:
           prerelease: ${{ needs.resolve-meta.outputs.is_prerelease }}
           generate_release_notes: ${{ steps.notes.outputs.generate_release_notes }}
           make_latest: ${{ inputs.draft && 'false' || needs.resolve-meta.outputs.make_latest }}
+
+      - name: Check uploaded release and asset digests
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION_TAG: ${{ needs.resolve-meta.outputs.version_tag }}
+          RELEASE_TAG: ${{ needs.resolve-meta.outputs.release_tag }}
+          BUILD_IOS_IPA: ${{ needs.resolve-meta.outputs.build_ios_ipa }}
+        run: |
+          set -euo pipefail
+          channel=stable
+          if [ "$RELEASE_TAG" = beta ]; then channel=beta; fi
+          python3 scripts/release_assets.py --directory release-assets --tag "$VERSION_TAG" --channel "$channel" --ipa "$BUILD_IOS_IPA" --verify-remote
 
       - name: Mark Rolling Beta Release Superseded by New Stable
         if: needs.resolve-meta.outputs.is_prerelease != 'true' && !inputs.draft

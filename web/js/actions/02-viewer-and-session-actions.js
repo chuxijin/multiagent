@@ -3,7 +3,38 @@ let currentViewerData = null;
 let currentViewerUri = null;
 let currentViewerFilename = "";
 let currentViewerLatexMode = "preview";
+let currentHtmlArtifactZoom = null;
 const mdContentCache = new Map();
+
+function resetHtmlArtifactZoom() {
+  if (currentHtmlArtifactZoom && typeof currentHtmlArtifactZoom.destroy === "function") {
+    currentHtmlArtifactZoom.destroy();
+  }
+  currentHtmlArtifactZoom = null;
+}
+
+function setMdViewerExpanded(expanded) {
+  const sheet = document.getElementById("sheet-markdown-viewer");
+  const card = sheet?.querySelector(".md-viewer-sheet-card");
+  const btn = document.getElementById("btn-md-viewer-expand");
+  const next = Boolean(expanded);
+  card?.classList.toggle("is-expanded", next);
+  if (btn) {
+    btn.classList.toggle("active", next);
+    btn.setAttribute("aria-pressed", next ? "true" : "false");
+  }
+}
+
+function updateMdViewerExpandButton(isHtml) {
+  const btn = document.getElementById("btn-md-viewer-expand");
+  if (!btn) return;
+  if (!isHtml) {
+    btn.classList.add("hidden");
+    setMdViewerExpanded(false);
+    return;
+  }
+  btn.classList.remove("hidden");
+}
 
 async function fetchFileContent(uri, cascadeId) {
   const params = new URLSearchParams();
@@ -77,7 +108,9 @@ function renderViewerContent(contentEl, content, filename, uri) {
 
   if (isHtml && typeof window.buildAntigravityThemedHtml === "function") {
     window.__lastRenderedViewer = null;
+    resetHtmlArtifactZoom();
     sheetBody?.classList.add("is-html-preview");
+    updateMdViewerExpandButton(true);
     const iframe = document.createElement("iframe");
     iframe.className = "html-artifact-preview-frame";
     iframe.setAttribute("sandbox", "allow-scripts");
@@ -87,6 +120,20 @@ function renderViewerContent(contentEl, content, filename, uri) {
     const themedHtml = window.buildAntigravityThemedHtml(content || "", isDark, { mode: "standalone" });
     contentEl.innerHTML = "";
     contentEl.appendChild(iframe);
+    if (typeof window.MgyPreviewZoom?.attachIframeZoom === "function") {
+      const sheetEl = document.getElementById("sheet-markdown-viewer");
+      currentHtmlArtifactZoom = window.MgyPreviewZoom.attachIframeZoom({
+        name: "html-artifact",
+        overlayEl: sheetEl,
+        wrapEl: contentEl,
+        frameEl: iframe,
+        isActiveFn: () => {
+          const s = document.getElementById("sheet-markdown-viewer");
+          return Boolean(s && !s.classList.contains("hidden") && s.querySelector(".md-viewer-sheet-body.is-html-preview"));
+        },
+        bindSameOrigin: false,
+      });
+    }
     if (typeof window.renderSandboxedHtmlInFrame === "function") {
       window.renderSandboxedHtmlInFrame(iframe, themedHtml);
     } else {
@@ -96,13 +143,16 @@ function renderViewerContent(contentEl, content, filename, uri) {
   }
 
   window.__lastRenderedViewer = { contentEl, content: content || "", filename: filename || "", uri: uri || "" };
+  resetHtmlArtifactZoom();
   sheetBody?.classList.remove("is-html-preview");
+  updateMdViewerExpandButton(false);
   if (isNotebook && typeof window.renderJupyterNotebook === "function") {
     const nbHtml = window.renderJupyterNotebook(content || "");
     if (nbHtml) {
       contentEl.innerHTML = nbHtml;
       renderAllMermaidDiagrams(contentEl);
       if (typeof hydrateAllAgentEmbeds === "function") hydrateAllAgentEmbeds(contentEl);
+      window.MgyTableScroll?.sync?.(contentEl);
       maybeTriggerViewerKatexLazyLoad(contentEl, content || "", true);
       return;
     }
@@ -120,6 +170,7 @@ function renderViewerContent(contentEl, content, filename, uri) {
       contentEl.innerHTML = renderMarkdown(converted);
       renderAllMermaidDiagrams(contentEl);
       if (typeof hydrateAllAgentEmbeds === "function") hydrateAllAgentEmbeds(contentEl);
+      window.MgyTableScroll?.sync?.(contentEl);
       maybeTriggerViewerKatexLazyLoad(contentEl, content || "", true);
     }
     return;
@@ -128,6 +179,7 @@ function renderViewerContent(contentEl, content, filename, uri) {
   contentEl.innerHTML = renderViewerDocumentText(content || "", filename);
   renderAllMermaidDiagrams(contentEl);
   if (typeof hydrateAllAgentEmbeds === "function") hydrateAllAgentEmbeds(contentEl);
+  window.MgyTableScroll?.sync?.(contentEl);
   maybeTriggerViewerKatexLazyLoad(contentEl, content || "", false);
 }
 
@@ -361,6 +413,8 @@ async function openMarkdownViewer(uri, title) {
 
 function closeMarkdownViewer() {
   markdownViewerOpenSeq++;
+  resetHtmlArtifactZoom();
+  updateMdViewerExpandButton(false);
   const sheet = document.getElementById("sheet-markdown-viewer");
   if (sheet) {
     sheet.classList.add("hidden");
@@ -531,9 +585,21 @@ function initMarkdownViewer() {
   const retryBtn = document.getElementById("btn-md-viewer-retry");
   const proceedBtn = document.getElementById("btn-md-viewer-proceed");
   const latexModeBtn = document.getElementById("btn-md-viewer-latex-mode");
+  const expandBtn = document.getElementById("btn-md-viewer-expand");
+  const headerEl = sheet?.querySelector(".md-viewer-header");
 
   enableSheetPullToDismiss(sheet, closeMarkdownViewer);
   closeBtn?.addEventListener("click", closeMarkdownViewer);
+  expandBtn?.addEventListener("click", () => {
+    const card = sheet?.querySelector(".md-viewer-sheet-card");
+    setMdViewerExpanded(!card?.classList.contains("is-expanded"));
+  });
+  headerEl?.addEventListener("dblclick", (e) => {
+    if (e.target.closest("button")) return;
+    if (!sheet?.querySelector(".md-viewer-sheet-body.is-html-preview")) return;
+    const card = sheet?.querySelector(".md-viewer-sheet-card");
+    setMdViewerExpanded(!card?.classList.contains("is-expanded"));
+  });
   latexModeBtn?.addEventListener("click", () => {
     currentViewerLatexMode = currentViewerLatexMode === "source" ? "preview" : "source";
     updateLatexViewerModeButton(true);
@@ -585,15 +651,33 @@ function initMarkdownViewer() {
       return;
     }
 
+    const openImageOrMarkdownTarget = (targetUrl, targetTitle) => {
+      if (!targetUrl) return;
+      if (
+        typeof window.isRasterImagePath === "function" &&
+        (window.isRasterImagePath(targetUrl) || window.isRasterImagePath(targetTitle)) &&
+        typeof ImageViewerManager !== "undefined" &&
+        typeof ImageViewerManager.open === "function" &&
+        typeof resolveMediaRawUrl === "function"
+      ) {
+        const rawImgUrl = resolveMediaRawUrl(targetUrl);
+        if (rawImgUrl) {
+          const fullImgUrl = typeof resolveImageOriginalUrl === "function" ? resolveImageOriginalUrl(rawImgUrl) : rawImgUrl;
+          const thumbImgUrl = typeof withImagePreviewUrl === "function" ? withImagePreviewUrl(rawImgUrl, "thumb") : rawImgUrl;
+          ImageViewerManager.open(fullImgUrl, targetTitle || targetUrl, thumbImgUrl);
+          return;
+        }
+      }
+      openMarkdownViewer(targetUrl, targetTitle);
+    };
+
     const desktopFileBtn = e.target.closest('[data-action="open-desktop-file"]');
     if (desktopFileBtn) {
       e.preventDefault();
       e.stopPropagation();
       const targetUrl = desktopFileBtn.getAttribute("data-uri");
       const targetTitle = desktopFileBtn.getAttribute("data-title") || "文档详情";
-      if (targetUrl) {
-        openMarkdownViewer(targetUrl, targetTitle);
-      }
+      openImageOrMarkdownTarget(targetUrl, targetTitle);
       return;
     }
 
@@ -603,9 +687,7 @@ function initMarkdownViewer() {
       e.stopPropagation();
       const targetUrl = card.getAttribute("data-uri");
       const targetTitle = card.getAttribute("data-title") || "文档详情";
-      if (targetUrl) {
-        openMarkdownViewer(targetUrl, targetTitle);
-      }
+      openImageOrMarkdownTarget(targetUrl, targetTitle);
       return;
     }
 
@@ -1001,7 +1083,8 @@ function updateAuthUI() {
   const deviceIdEl = document.getElementById("settings-device-id");
   const btnUnpair = document.getElementById("btn-unpair-device");
   const paired = isDevicePaired();
-  const devId = localStorage.getItem("agy_device_id");
+  let devId = null;
+  try { devId = localStorage.getItem("agy_device_id"); } catch (_) {}
 
   if (paired) {
     if (statusEl) {

@@ -160,7 +160,11 @@ internal suspend fun ApiClient.fetchArchivedConversationsImpl(
     val clampedLimit = limit.coerceIn(1, 200)
     val clampedOffset = offset.coerceAtLeast(0)
     val qEncoded = java.net.URLEncoder.encode(query.trim(), "UTF-8")
-    val sortParam = if (sort == "created") "created" else "activity"
+    val sortParam = when (sort) {
+        "created" -> "created"
+        "last_prompt" -> "last_prompt"
+        else -> "activity"
+    }
     val url = buildString {
         append(baseUrl)
         append("/gateway/conversations/archived?limit=")
@@ -412,6 +416,71 @@ internal suspend fun ApiClient.updateAutoSwitchConfigImpl(
             }
             val bodyStr = response.body?.string() ?: "{}"
             Result.success(json.decodeFromString<AutoSwitchResponse>(bodyStr))
+        }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+}
+
+internal suspend fun ApiClient.fetchQuotaWarmupConfigImpl() : Result<QuotaWarmupResponse> = withContext(Dispatchers.IO) {
+    val baseUrl = currentBaseUrl ?: return@withContext Result.failure(IllegalStateException("未配置网关地址".loc))
+    val url = "$baseUrl/api/v1/cockpit/quota-warmup"
+    try {
+        val req = buildAuthorizedRequest(url).get().build()
+        client.newCall(req).await().use { response ->
+            if (!response.isSuccessful) {
+                return@withContext Result.failure(RuntimeException("HTTP ${response.code}"))
+            }
+            val bodyStr = response.body?.string() ?: "{}"
+            Result.success(json.decodeFromString<QuotaWarmupResponse>(bodyStr))
+        }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+}
+
+internal suspend fun ApiClient.updateQuotaWarmupConfigImpl(
+    patch: JsonObject
+) : Result<QuotaWarmupResponse> = withContext(Dispatchers.IO) {
+    val baseUrl = currentBaseUrl ?: return@withContext Result.failure(IllegalStateException("未配置网关地址".loc))
+    val url = "$baseUrl/api/v1/cockpit/quota-warmup"
+    try {
+        val body = patch.toString().toRequestBody(jsonMediaType)
+        val req = buildAuthorizedRequest(url).post(body).build()
+        client.newCall(req).await().use { response ->
+            if (!response.isSuccessful) {
+                return@withContext Result.failure(RuntimeException("HTTP ${response.code}"))
+            }
+            val bodyStr = response.body?.string() ?: "{}"
+            Result.success(json.decodeFromString<QuotaWarmupResponse>(bodyStr))
+        }
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: Exception) {
+        Result.failure(e)
+    }
+}
+
+internal suspend fun ApiClient.triggerQuotaWarmupNowImpl() : Result<QuotaWarmupResponse> = withContext(Dispatchers.IO) {
+    val baseUrl = currentBaseUrl ?: return@withContext Result.failure(IllegalStateException("未配置网关地址".loc))
+    val url = "$baseUrl/api/v1/cockpit/quota-warmup/trigger"
+    try {
+        val body = "{}".toRequestBody(jsonMediaType)
+        val req = buildAuthorizedRequest(url).post(body).build()
+        client.newCall(req).await().use { response ->
+            val bodyStr = response.body?.string() ?: "{}"
+            if (!response.isSuccessful) {
+                val parsedErr = runCatching {
+                    val decoded = json.decodeFromString<QuotaWarmupResponse>(bodyStr)
+                    decoded.triggerResult?.error ?: decoded.status.lastTriggerError
+                }.getOrNull()
+                return@withContext Result.failure(RuntimeException(parsedErr?.takeIf { it.isNotBlank() } ?: "HTTP ${response.code}"))
+            }
+            Result.success(json.decodeFromString<QuotaWarmupResponse>(bodyStr))
         }
     } catch (ce: CancellationException) {
         throw ce

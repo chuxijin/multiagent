@@ -312,6 +312,7 @@ public nonisolated struct PaginatedMessagesResponse: Codable, Sendable {
     public let proceedArtifactUri: String?
     public let pendingInteraction: PendingInteraction?
     public let queuedMessages: [QueuedMessageItem]?
+    public let scheduledMessages: [ScheduledPromptItem]?
     public let queueMode: String?
     public let managedQueueEnabled: Bool?
     public let deliveryStrategy: String?
@@ -602,6 +603,7 @@ public nonisolated struct FetchMessagesResult: Sendable {
     public let messages: [ChatMessage]
     public let totalSteps: Int
     public let totalTools: Int
+    public let totalMessages: Int
     public let duration: String
     public let hasMore: Bool
     public let nextOffset: Int
@@ -620,6 +622,7 @@ public nonisolated struct FetchMessagesResult: Sendable {
     public let proceedArtifactUri: String?
     public let pendingInteraction: PendingInteraction?
     public let queuedMessages: [QueuedMessageItem]
+    public var scheduledMessages: [ScheduledPromptItem] = []
     public let queueMode: String?
     public let managedQueueEnabled: Bool?
     public let deliveryStrategy: String?

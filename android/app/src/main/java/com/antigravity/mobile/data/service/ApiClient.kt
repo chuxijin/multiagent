@@ -1137,7 +1137,9 @@ class ApiClient(
 
     @kotlinx.serialization.Serializable
     data class AlertPreferencesPayload(
+        @kotlinx.serialization.SerialName("task_approval") val taskApproval: Boolean = true,
         @kotlinx.serialization.SerialName("task_completion") val taskCompletion: Boolean = true,
+        @kotlinx.serialization.SerialName("task_error") val taskError: Boolean = true,
         @kotlinx.serialization.SerialName("task_stall") val taskStall: Boolean = true,
         @kotlinx.serialization.SerialName("cache_miss") val cacheMiss: Boolean = true,
         @kotlinx.serialization.SerialName("cache_miss_mode") val cacheMissMode: String = "shadow",
@@ -1157,6 +1159,8 @@ class ApiClient(
         @kotlinx.serialization.SerialName("quiet_hours_end") val quietHoursEnd: String = "08:00",
         @kotlinx.serialization.SerialName("quiet_hours_allow") val quietHoursAllow: String = "high_risk_only",
         @kotlinx.serialization.SerialName("quiet_hours_tz") val quietHoursTZ: String = "",
+        @kotlinx.serialization.Transient val supportsTaskApproval: Boolean = false,
+        @kotlinx.serialization.Transient val supportsTaskError: Boolean = false,
         @kotlinx.serialization.Transient val supportsDesktopActiveMute: Boolean = false,
         @kotlinx.serialization.Transient val supportsDesktopApprovalDelay: Boolean = false,
         @kotlinx.serialization.Transient val supportsMuteAppPushWhenExternalActive: Boolean = false,
@@ -1166,11 +1170,16 @@ class ApiClient(
             internal fun decodeFromJson(bodyStr: String, json: Json = JsonConfig.instance): AlertPreferencesPayload {
                 val obj = json.parseToJsonElement(bodyStr).jsonObject
                 val base = json.decodeFromJsonElement<AlertPreferencesPayload>(obj)
+                val hasTaskApproval = "task_approval" in obj
+                val hasTaskError = "task_error" in obj
                 val hasMute = "desktop_active_mute" in obj
                 val hasDelay = "desktop_approval_delay_seconds" in obj
                 val hasExternalMute = "mute_app_push_when_external_active" in obj
                 val hasQuietHours = "quiet_hours_enabled" in obj
                 return base.copy(
+                    taskError = if (hasTaskError) base.taskError else base.taskCompletion,
+                    supportsTaskApproval = hasTaskApproval,
+                    supportsTaskError = hasTaskError,
                     supportsDesktopActiveMute = hasMute,
                     supportsDesktopApprovalDelay = hasDelay,
                     supportsMuteAppPushWhenExternalActive = hasExternalMute,
@@ -1198,11 +1207,19 @@ class ApiClient(
             get() = desktopForegroundSupported ?: supportsDesktopApprovalDelay
 
         val visibleTotalCount: Int
-            get() = if (isCacheMissLive) 6 else 5
+            get() {
+                var total = 5
+                if (supportsTaskApproval) total += 1
+                if (supportsTaskError) total += 1
+                if (isCacheMissLive) total += 1
+                return total
+            }
 
         val enabledCount: Int
             get() = buildList {
+                if (supportsTaskApproval) add(taskApproval)
                 add(taskCompletion)
+                if (supportsTaskError) add(taskError)
                 add(taskStall)
                 if (isCacheMissLive) add(cacheMiss)
                 add(quotaLow)
@@ -1211,7 +1228,9 @@ class ApiClient(
             }.count { it }
 
         fun withUpdated(key: String, value: Boolean): AlertPreferencesPayload = when (key) {
+            "task_approval" -> copy(taskApproval = value)
             "task_completion" -> copy(taskCompletion = value)
+            "task_error" -> copy(taskError = value)
             "task_stall" -> copy(taskStall = value)
             "cache_miss" -> copy(cacheMiss = value)
             "quota_low" -> copy(quotaLow = value)
@@ -1275,6 +1294,9 @@ class ApiClient(
     suspend fun claimBankedQuotaReset(resetId: String, requestId: String) : Result<CockpitQuotaResponse> = claimBankedQuotaResetImpl(resetId, requestId)
     suspend fun fetchAutoSwitchConfig() : Result<AutoSwitchResponse> = fetchAutoSwitchConfigImpl()
     suspend fun updateAutoSwitchConfig(patch: JsonObject) : Result<AutoSwitchResponse> = updateAutoSwitchConfigImpl(patch)
+    suspend fun fetchQuotaWarmupConfig() : Result<QuotaWarmupResponse> = fetchQuotaWarmupConfigImpl()
+    suspend fun updateQuotaWarmupConfig(patch: JsonObject) : Result<QuotaWarmupResponse> = updateQuotaWarmupConfigImpl(patch)
+    suspend fun triggerQuotaWarmupNow() : Result<QuotaWarmupResponse> = triggerQuotaWarmupNowImpl()
     suspend fun fetchProjects() : Result<List<ProjectItem>> = fetchProjectsImpl()
     suspend fun fetchArchivedProjects() : Result<List<ProjectItem>> = fetchArchivedProjectsImpl()
     suspend fun setProjectArchived(projectId: String, archived: Boolean) : Result<Unit> = setProjectArchivedImpl(projectId, archived)
@@ -1293,7 +1315,7 @@ class ApiClient(
     // endregion
 
     // region Delegates -> ApiClientMessaging.kt
-    suspend fun fetchMessages(cascadeId: String, limit: Int = 15, offset: Int? = null, fromOffset: Int? = null, afterOffset: Int? = null, knownEpoch: String? = null) : Result<StreamUpdatePayload> = fetchMessagesImpl(cascadeId, limit, offset, fromOffset, afterOffset, knownEpoch)
+    suspend fun fetchMessages(cascadeId: String, limit: Int = 15, offset: Int? = null, fromOffset: Int? = null, afterOffset: Int? = null, knownEpoch: String? = null, lastMessageId: String? = null) : Result<StreamUpdatePayload> = fetchMessagesImpl(cascadeId, limit, offset, fromOffset, afterOffset, knownEpoch, lastMessageId)
     suspend fun sendMessage(cascadeId: String, text: String, model: String? = null, images: List<Pair<ByteArray, String>> = emptyList(), deliveryStrategy: Int? = null, clientMessageId: String? = null, supersedesClientMessageId: String? = null, supersedesMessageId: String? = null, attachmentIds: List<String> = emptyList(), mediaAttachmentIds: List<String> = emptyList(), slashCommands: List<String> = emptyList(), contextItems: List<ContextMentionItem> = emptyList(), draftScopeKey: String? = null, useCloudDraft: Boolean = false, draftRev: Long? = null) : Result<Unit> = sendMessageImpl(cascadeId, text, model, images, deliveryStrategy, clientMessageId, supersedesClientMessageId, supersedesMessageId, attachmentIds, mediaAttachmentIds, slashCommands, contextItems, draftScopeKey, useCloudDraft, draftRev)
     suspend fun fetchQueueModeState() : Result<QueueModeState> = fetchQueueModeStateImpl()
     suspend fun setMessageDeliveryStrategy(strategy: String) : Result<QueueModeState> = setMessageDeliveryStrategyImpl(strategy)
@@ -1310,7 +1332,7 @@ class ApiClient(
     suspend fun triggerAutoCompact(cascadeId: String, source: String = "android_notif_compact") : Result<Unit> = triggerAutoCompactImpl(cascadeId, source)
     suspend fun stopSubagent(conversationId: String) : Result<Unit> = stopSubagentImpl(conversationId)
     suspend fun stopTask(cascadeId: String, taskId: String, stepIndex: Int = 0) : Result<Unit> = stopTaskImpl(cascadeId, taskId, stepIndex)
-    suspend fun submitInteraction(cascadeId: String, trajectoryId: String = "", stepIndex: Int = 0, type: String = "", optionId: String? = null, scope: Int = 1, allow: Boolean = true, writeInResponse: String = "", skipped: Boolean = false, target: String? = null, questionResponses: List<QuestionResponse>? = null, expectedStepIndex: Int? = null, source: String? = null, requestId: String? = null) : Result<Unit> = submitInteractionImpl(cascadeId, trajectoryId, stepIndex, type, optionId, scope, allow, writeInResponse, skipped, target, questionResponses, expectedStepIndex, source, requestId)
+    suspend fun submitInteraction(cascadeId: String, sourceCascadeId: String? = null, trajectoryId: String = "", stepIndex: Int = 0, type: String = "", optionId: String? = null, scope: Int = 1, allow: Boolean = true, writeInResponse: String = "", skipped: Boolean = false, target: String? = null, questionResponses: List<QuestionResponse>? = null, expectedStepIndex: Int? = null, source: String? = null, requestId: String? = null) : Result<Unit> = submitInteractionImpl(cascadeId, sourceCascadeId, trajectoryId, stepIndex, type, optionId, scope, allow, writeInResponse, skipped, target, questionResponses, expectedStepIndex, source, requestId)
     suspend fun proceedArtifact(cascadeId: String, artifactUri: String, model: String? = null) : Result<Unit> = proceedArtifactImpl(cascadeId, artifactUri, model)
     suspend fun fetchFileContent(uri: String, cascadeId: String? = null) : Result<FileContentResponse> = fetchFileContentImpl(uri, cascadeId)
     suspend fun fetchWeChatChatArchive(uri: String, cascadeId: String? = null) : Result<WeChatChatArchive> = fetchWeChatChatArchiveImpl(uri, cascadeId)
@@ -1323,7 +1345,10 @@ class ApiClient(
     // region Delegates -> ApiClientFilesAndGateway.kt
     suspend fun downloadFile(uri: String, targetFile: java.io.File, cascadeId: String? = null, onProgress: ((progress: Float, written: Long, total: Long) -> Unit)? = null) : Result<java.io.File> = downloadFileImpl(uri, targetFile, cascadeId, onProgress)
     suspend fun downloadFileConditional(uri: String, targetFile: java.io.File, cascadeId: String? = null, ifNoneMatch: String? = null, onProgress: ((progress: Float, written: Long, total: Long) -> Unit)? = null) : Result<DownloadedFileResult> = downloadFileConditionalImpl(uri, targetFile, cascadeId, ifNoneMatch, onProgress)
-    suspend fun unpair() : Result<Unit> = unpairImpl()
+    suspend fun unpair(
+        baseUrlOverride: String? = null,
+        tokenOverride: String? = null
+    ) : Result<Unit> = unpairImpl(baseUrlOverride, tokenOverride)
     suspend fun getRevertPreview(cascadeId: String, stepIndex: Int) : Result<RevertPreviewResponse> = getRevertPreviewImpl(cascadeId, stepIndex)
     suspend fun executeRevert(cascadeId: String, stepIndex: Int, conversationOnly: Boolean = false) : Result<Unit> = executeRevertImpl(cascadeId, stepIndex, conversationOnly)
     fun resetCompatRefreshThrottle() = resetCompatRefreshThrottleImpl()
@@ -1394,7 +1419,7 @@ class ApiClient(
     suspend fun fetchGatewaySummary(context: GatewayRequestContext) : Pair<GatewaySummarySnapshot, GatewayStatusMeta?> = fetchGatewaySummaryImpl(context)
     internal suspend fun fetchLegacySummarySnapshot(base: String, context: GatewayRequestContext, summaryClient: OkHttpClient, gwName: String?) : GatewaySummarySnapshot? = fetchLegacySummarySnapshotImpl(base, context, summaryClient, gwName)
     suspend fun fetchMessages(cascadeId: String, limit: Int = 5, context: GatewayRequestContext) : Result<StreamUpdatePayload> = fetchMessagesImpl(cascadeId, limit, context)
-    suspend fun submitInteraction(cascadeId: String, trajectoryId: String = "", stepIndex: Int = 0, type: String = "", optionId: String? = null, scope: Int = 1, allow: Boolean = true, writeInResponse: String = "", skipped: Boolean = false, target: String? = null, questionResponses: List<QuestionResponse>? = null, expectedStepIndex: Int? = null, source: String? = null, context: GatewayRequestContext, requestId: String? = null) : Result<Unit> = submitInteractionImpl(cascadeId, trajectoryId, stepIndex, type, optionId, scope, allow, writeInResponse, skipped, target, questionResponses, expectedStepIndex, source, context, requestId)
+    suspend fun submitInteraction(cascadeId: String, sourceCascadeId: String? = null, trajectoryId: String = "", stepIndex: Int = 0, type: String = "", optionId: String? = null, scope: Int = 1, allow: Boolean = true, writeInResponse: String = "", skipped: Boolean = false, target: String? = null, questionResponses: List<QuestionResponse>? = null, expectedStepIndex: Int? = null, source: String? = null, context: GatewayRequestContext, requestId: String? = null) : Result<Unit> = submitInteractionImpl(cascadeId, sourceCascadeId, trajectoryId, stepIndex, type, optionId, scope, allow, writeInResponse, skipped, target, questionResponses, expectedStepIndex, source, context, requestId)
     suspend fun proceedArtifact(cascadeId: String, artifactUri: String, model: String? = null, context: GatewayRequestContext) : Result<Unit> = proceedArtifactImpl(cascadeId, artifactUri, model, context)
     suspend fun dismissProceed(cascadeId: String, totalSteps: Int = 0) : Result<Unit> = dismissProceedImpl(cascadeId, totalSteps)
     suspend fun dismissProceed(cascadeId: String, totalSteps: Int = 0, context: GatewayRequestContext) : Result<Unit> = dismissProceedImpl(cascadeId, totalSteps, context)
@@ -1461,5 +1486,57 @@ class ApiClient(
     suspend fun fetchModelPreferences() : Result<ModelPreferencesResponse> = fetchModelPreferencesImpl()
     suspend fun saveModelPreferences(favoriteModel1: String, favoriteModel2: String, ifUnset: Boolean = false) : Result<ModelPreferencesResponse> = saveModelPreferencesImpl(favoriteModel1, favoriteModel2, ifUnset)
     suspend fun saveOrchestratorExecutorModel(orchestratorExecutorModel: String) : Result<ModelPreferencesResponse> = saveOrchestratorExecutorModelImpl(orchestratorExecutorModel)
+    // endregion
+
+    // region Delegates -> ScheduledPromptsApi.kt
+    suspend fun fetchScheduledPrompts(cascadeId: String) : Result<ScheduledPromptsResponse> = fetchScheduledPromptsImpl(cascadeId)
+    suspend fun createScheduledPrompt(
+        cascadeId: String,
+        deliverAtMs: Long,
+        triggerKind: String = ScheduledPromptItem.TRIGGER_CUSTOM,
+        text: String,
+        model: String? = null,
+        targetModelName: String? = null,
+        images: List<Pair<ByteArray, String>> = emptyList(),
+        attachmentIds: List<String> = emptyList(),
+        mediaAttachmentIds: List<String> = emptyList(),
+        slashCommands: List<String> = emptyList(),
+        contextItems: List<ContextMentionItem> = emptyList(),
+        draftScopeKey: String? = null,
+        clientMessageId: String? = null
+    ) : Result<ScheduledPromptMutationResponse> = createScheduledPromptImpl(
+        cascadeId = cascadeId,
+        deliverAtMs = deliverAtMs,
+        triggerKind = triggerKind,
+        text = text,
+        model = model,
+        targetModelName = targetModelName,
+        images = images,
+        attachmentIds = attachmentIds,
+        mediaAttachmentIds = mediaAttachmentIds,
+        slashCommands = slashCommands,
+        contextItems = contextItems,
+        draftScopeKey = draftScopeKey,
+        clientMessageId = clientMessageId
+    )
+    suspend fun updateScheduledPrompt(
+        id: String,
+        cascadeId: String,
+        text: String? = null,
+        deliverAtMs: Long? = null,
+        triggerKind: String? = null,
+        model: String? = null,
+        targetModelName: String? = null
+    ) : Result<ScheduledPromptMutationResponse> = updateScheduledPromptImpl(
+        id = id,
+        cascadeId = cascadeId,
+        text = text,
+        deliverAtMs = deliverAtMs,
+        triggerKind = triggerKind,
+        model = model,
+        targetModelName = targetModelName
+    )
+    suspend fun sendScheduledPromptNow(id: String, cascadeId: String) : Result<ScheduledPromptMutationResponse> = sendScheduledPromptNowImpl(id, cascadeId)
+    suspend fun deleteScheduledPrompt(id: String, cascadeId: String) : Result<ScheduledPromptMutationResponse> = deleteScheduledPromptImpl(id, cascadeId)
     // endregion
 }

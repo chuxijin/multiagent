@@ -254,6 +254,16 @@ internal fun ConversationListViewModel.onDemoModeEnteredImpl() {
 internal fun ConversationListViewModel.startAutoRefreshImpl() {
     if (!prefs.isPaired()) return
     if (pollJob?.isActive == true) return
+    // Ensure no stale collector jobs survive if a prior pollJob exited without calling stopAutoRefresh().
+    eventsJob?.cancel()
+    summariesDeltaJob?.cancel()
+    accountSwitchJob?.cancel()
+    quotaChangedJob?.cancel()
+    draftEventsJob?.cancel()
+    draftsRefreshJob?.cancel()
+    draftConnectJob?.cancel()
+    uiPrefsEventsJob?.cancel()
+    orderEventsJob?.cancel()
     eventsClient.start()
     eventsJob = viewModelScope.launch {
         eventsClient.changes.collect { refreshConversationsFromServer() }
@@ -314,7 +324,10 @@ internal fun ConversationListViewModel.startAutoRefreshImpl() {
                 val hasRunning = rawConversations.any { it.status.isRunning || it.status.needsAction }
                 kotlinx.coroutines.delay(if (hasRunning) 4000L else 10000L)
             }
-            if (!prefs.isPaired()) break
+            if (!prefs.isPaired()) {
+                stopAutoRefresh()
+                break
+            }
             refreshConversationsFromServer()
         }
     }
@@ -330,6 +343,9 @@ internal fun ConversationListViewModel.handleConditionalConversationsSuccess(
             serverArchivedCount = it
             _usesServerArchivedPagination.value = true
             _archivedCount.value = it
+        }
+        if (rawConversations.isNotEmpty()) {
+            liveActivityManager?.syncWithConversations(rawConversations)
         }
         clearSyncWarningState()
         return
@@ -492,7 +508,17 @@ internal fun ConversationListViewModel.scheduleActiveTasksAutoPrefetch(items: Li
         val sig = "${item.status.name}|${item.stepCount}|${item.lastModifiedTime.orEmpty()}|${item.isUnread}|${item.queuedCount}"
         val lastAt = lastActivePrefetchAtMs[item.id] ?: 0L
         val lastSig = lastActivePrefetchSig[item.id]
-        val cooldownMs = if (isHot) 3_500L else 5_000L
+        val existingCached = cacheManager.getMemoryCachedSession(item.id)
+        val isCacheKnownStale = existingCached != null && com.antigravity.mobile.ui.screen.isCachedSnapshotKnownStale(
+            expectedStepCount = item.stepCount,
+            cachedStepCount = existingCached.stepCount,
+            expectedIsRunning = item.isWorking,
+            cachedIsRunning = com.antigravity.mobile.data.service.LiveActivityStatusHelper.isStatusRunning(existingCached.status)
+        )
+        val cooldownMs = com.antigravity.mobile.ui.screen.effectiveActivePrefetchCooldownMs(
+            isHot = isHot,
+            isCacheKnownStale = isCacheKnownStale
+        )
         // Only re-fetch when unchanged if actively running/waiting; never loop-fetch unchanged idle/unread chats.
         if (lastSig == sig) {
             if (!isHot) return@filter false
@@ -529,38 +555,18 @@ internal fun ConversationListViewModel.scheduleActiveTasksAutoPrefetch(items: Li
                         cascadeId = item.id,
                         limit = 15,
                         afterOffset = if (useIncremental) existingCached?.messages?.size else null,
-                        knownEpoch = if (useIncremental) existingCached?.historyEpoch else null
+                        knownEpoch = if (useIncremental) existingCached?.historyEpoch else null,
+                        lastMessageId = if (useIncremental) existingCached?.messages?.lastOrNull()?.id?.takeIf { it.isNotBlank() } else null
                     ).onSuccess { payload ->
                         if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@onSuccess
                         val incoming = payload.messages.orEmpty()
                         val mergedMsgs = when {
-                            payload.incremental && !payload.truncated && existingCached != null && existingCached.messages.isNotEmpty() -> {
-                                val combined = existingCached.messages.toMutableList()
-                                val idxById = HashMap<String, Int>(combined.size)
-                                combined.forEachIndexed { idx, m -> idxById[m.id] = idx }
-                                for (m in incoming) {
-                                    val existingIdx = idxById[m.id]
-                                    if (existingIdx != null) combined[existingIdx] = m else {
-                                        idxById[m.id] = combined.size
-                                        combined.add(m)
-                                    }
-                                }
-                                combined
+                            payload.truncated -> deduplicateMessages(incoming)
+                            existingCached != null && existingCached.messages.isNotEmpty() &&
+                                (payload.incremental || (existingCached.messages.size > incoming.size && incoming.isNotEmpty())) -> {
+                                mergeServerMessageWindows(existingCached.messages, incoming)
                             }
-                            existingCached != null && !payload.truncated && existingCached.messages.size > incoming.size && incoming.isNotEmpty() -> {
-                                val combined = existingCached.messages.toMutableList()
-                                val idxById = HashMap<String, Int>(combined.size)
-                                combined.forEachIndexed { idx, m -> idxById[m.id] = idx }
-                                for (m in incoming) {
-                                    val existingIdx = idxById[m.id]
-                                    if (existingIdx != null) combined[existingIdx] = m else {
-                                        idxById[m.id] = combined.size
-                                        combined.add(m)
-                                    }
-                                }
-                                combined
-                            }
-                            else -> incoming
+                            else -> deduplicateMessages(incoming)
                         }
                         if (mergedMsgs.isEmpty()) return@onSuccess
                         val keepPrefixMeta = existingCached != null && !payload.truncated && mergedMsgs.size > incoming.size
@@ -736,12 +742,19 @@ internal fun ConversationListViewModel.resetForGatewaySwitchImpl() {
     _hiddenPendingApprovalCount.value = 0
     _quotaData.value = null
     quotaStateApplySeq = 0L
+    _isRefreshingQuota.value = false
+    _switchingAccountId.value = null
+    _switchAccountError.value = null
     _tokenHistory.value = null
     com.antigravity.mobile.data.model.TokenHistoryCache.history.value = null
     _isLoadingTokenHistory.value = false
     _globalBackgroundTasks.value = emptyList()
+    projectsFetchJob?.cancel()
+    projectsFetchJob = null
     _projects.value = emptyList()
+    _isLoadingProjects.value = false
     _projectsError.value = null
+    isLoadingModelCatalog = false
     lastTokenHistoryFetchAtMs = 0L
     lastTokenHistorySessionKey = null
     lastModelCatalogFetchAtMs = 0L
@@ -1019,12 +1032,31 @@ internal fun ConversationListViewModel.mergeWithLocalConversations(
     return applyReorderBuffer(sorted, forceReorder)
 }
 
+internal fun ConversationListViewModel.persistProjectsCacheOffMain(
+    list: List<ProjectItem>,
+    startEpoch: Long
+) {
+    if (list.isEmpty()) return
+    viewModelScope.launch(Dispatchers.IO) {
+        if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
+        try {
+            val encoded = apiClient.json.encodeToString(list)
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                prefs.cachedProjectsJson = encoded
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (_: Exception) {}
+    }
+}
+
 internal suspend fun ConversationListViewModel.loadInitialDataImpl(): Boolean {
     if (!prefs.isPaired()) return false
     var success = false
     val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
     try {
         val convResult = apiClient.fetchConversationsConditional(ifNoneMatch = null)
+        if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return false
         convResult.onSuccess { res ->
             handleConditionalConversationsSuccess(res, forceReorder = true)
             success = true
@@ -1044,16 +1076,16 @@ internal suspend fun ConversationListViewModel.loadInitialDataImpl(): Boolean {
             }
         }
         apiClient.fetchProjects().onSuccess { list ->
-            _projects.value = list
-            _projectsError.value = null
-            if (list.isNotEmpty()) {
-                try {
-                    prefs.cachedProjectsJson = apiClient.json.encodeToString(list)
-                } catch (_: Exception) {}
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                _projects.value = list
+                _projectsError.value = null
+                persistProjectsCacheOffMain(list, startEpoch)
             }
         }
-        loadModelCatalog(force = false)
-        prewarmMcpAndSkillsCache()
+        if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+            loadModelCatalog(force = false)
+            prewarmMcpAndSkillsCache()
+        }
     } catch (ce: kotlinx.coroutines.CancellationException) {
         throw ce
     } catch (e: Exception) {
@@ -1064,10 +1096,21 @@ internal suspend fun ConversationListViewModel.loadInitialDataImpl(): Boolean {
 
 internal fun ConversationListViewModel.prewarmMcpAndSkillsCache() {
     if (com.antigravity.mobile.data.service.EngineRoute.selectedEngine == "opencode") return
+    val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
     viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
         try {
-            apiClient.fetchMcpServerStates().onSuccess { prefs.saveCachedMcpServers(it) }
-            apiClient.fetchAllSkills().onSuccess { prefs.saveCachedSkills(it) }
+            apiClient.fetchMcpServerStates().onSuccess {
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                    prefs.saveCachedMcpServers(it)
+                }
+            }
+            apiClient.fetchAllSkills().onSuccess {
+                if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                    prefs.saveCachedSkills(it)
+                }
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (_: Exception) {}
     }
 }
@@ -1160,11 +1203,7 @@ internal fun ConversationListViewModel.refreshImpl(onComplete: (() -> Unit)? = n
                     projResult.onSuccess { list ->
                         _projects.value = list
                         _projectsError.value = null
-                        if (list.isNotEmpty()) {
-                            try {
-                                prefs.cachedProjectsJson = apiClient.json.encodeToString(list)
-                            } catch (_: Exception) {}
-                        }
+                        persistProjectsCacheOffMain(list, startEpoch)
                     }
                 }
                 loadModelCatalog(force = true)
@@ -1461,18 +1500,15 @@ internal fun ConversationListViewModel.loadProjectsImpl() {
     viewModelScope.launch {
         apiClient.refreshGatewayCompat(force = true)
     }
-    viewModelScope.launch {
+    projectsFetchJob?.cancel()
+    projectsFetchJob = viewModelScope.launch {
         try {
             val result = apiClient.fetchProjects()
             if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != startEpoch) return@launch
             result.onSuccess { list ->
                 _projects.value = list
                 _projectsError.value = null
-                if (list.isNotEmpty()) {
-                    try {
-                        prefs.cachedProjectsJson = apiClient.json.encodeToString(list)
-                    } catch (_: Exception) {}
-                }
+                persistProjectsCacheOffMain(list, startEpoch)
             }.onFailure { err ->
                 Log.e("ConvListVM", "Failed to load projects: ${err.message}", err)
                 if (_projects.value.isEmpty()) {

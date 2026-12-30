@@ -3,7 +3,9 @@ package relay
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -26,6 +28,7 @@ const (
 	defaultConnsPerNode          = 3
 	maxConnsPerNode              = 4
 	defaultRefreshInterval       = 6 * time.Hour
+	defaultAuthRefreshCooldown   = 2 * time.Minute
 	defaultReprobeInterval       = 20 * time.Minute
 	defaultHealthPingInterval    = 1 * time.Minute
 	defaultDegradedPingThreshold = 450 * time.Millisecond
@@ -70,6 +73,7 @@ type PoolConfig struct {
 	LocalAddr             string          // fallback if Listener is nil
 	ConnsPerNode          int             // parallel yamux connections per node (default 3, max 4; negotiated with server)
 	RefreshInterval       time.Duration   // Worker pool/token refresh interval (default 6h)
+	AuthRefreshCooldown   time.Duration   // minimum interval between reactive 401 token refreshes (default 2m)
 	ReprobeInterval       time.Duration   // local RTT reprobe interval across cached nodes (default 45m)
 	HealthPingInterval    time.Duration   // runtime yamux ping interval to detect congestion (default 2m)
 	DegradedPingThreshold time.Duration   // yamux ping RTT treated as degraded (default 450ms)
@@ -86,6 +90,7 @@ type PoolProvider struct {
 	cfg                   PoolConfig
 	logger                *slog.Logger
 	connsPerNode          int
+	authRefreshCooldown   time.Duration
 	reprobeInterval       time.Duration
 	healthPingInterval    time.Duration
 	degradedPingThreshold time.Duration
@@ -100,6 +105,22 @@ type PoolProvider struct {
 	done        chan struct{}
 	degradeCh   chan struct{}
 	sessions    map[*yamux.Session]struct{}
+
+	authRefreshMu   sync.Mutex
+	lastAuthRefresh time.Time
+}
+
+type dialHTTPError struct {
+	StatusCode int
+	Err        error
+}
+
+func (e *dialHTTPError) Error() string { return e.Err.Error() }
+func (e *dialHTTPError) Unwrap() error { return e.Err }
+
+func isAuthRejectedErr(err error) bool {
+	var he *dialHTTPError
+	return errors.As(err, &he) && he.StatusCode == http.StatusUnauthorized
 }
 
 // NewPoolProvider initializes a multi-node relay pool provider.
@@ -115,6 +136,9 @@ func NewPoolProvider(cfg PoolConfig) (*PoolProvider, error) {
 	}
 	if cfg.RefreshInterval <= 0 {
 		cfg.RefreshInterval = defaultRefreshInterval
+	}
+	if cfg.AuthRefreshCooldown <= 0 {
+		cfg.AuthRefreshCooldown = defaultAuthRefreshCooldown
 	}
 	reprobeInterval := cfg.ReprobeInterval
 	if reprobeInterval <= 0 {
@@ -160,6 +184,7 @@ func NewPoolProvider(cfg PoolConfig) (*PoolProvider, error) {
 		cfg:                   cfg,
 		logger:                logger,
 		connsPerNode:          connsPerNode,
+		authRefreshCooldown:   cfg.AuthRefreshCooldown,
 		reprobeInterval:       reprobeInterval,
 		healthPingInterval:    healthPingInterval,
 		degradedPingThreshold: degradedPingThreshold,
@@ -201,17 +226,33 @@ func (p *PoolProvider) Start(ctx context.Context) error {
 		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
 	p.cancel = cancel
-	p.done = make(chan struct{})
+	p.done = done
 	p.running = true
 	nodesSnap := append([]NodeConfig(nil), p.nodes...)
 	p.mu.Unlock()
 
 	// Pick lowest-RTT healthy node before establishing initial tunnel
 	bestNode, bestRTT := p.selectFastestNode(runCtx, nodesSnap)
+
+	p.mu.Lock()
+	if !p.running || p.done != done || runCtx.Err() != nil {
+		if p.done == done {
+			p.running = false
+		}
+		p.mu.Unlock()
+		close(done)
+		if err := runCtx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	p.mu.Unlock()
+
 	p.setActiveNode(bestNode, bestRTT)
 
-	go p.supervise(runCtx)
+	go p.supervise(runCtx, done)
 	if p.cfg.RefreshFunc != nil {
 		go p.refreshLoop(runCtx)
 	}
@@ -241,9 +282,11 @@ func (p *PoolProvider) Stop() {
 	}
 	p.closeAllSessions()
 	if done != nil {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
 		select {
 		case <-done:
-		case <-time.After(3 * time.Second):
+		case <-timer.C:
 		}
 	}
 }
@@ -357,6 +400,9 @@ type indexedNode struct {
 }
 
 func sortProbeResults(results []nodeProbeResult) {
+	// Sort by a strict total order so ranking is invariant to concurrent probe
+	// completion order (a ±15ms tolerance inside sort.Slice violates transitivity
+	// and can select arbitrarily slower nodes depending on arrival permutation).
 	sort.Slice(results, func(i, j int) bool {
 		if results[i].ok != results[j].ok {
 			return results[i].ok
@@ -373,13 +419,8 @@ func sortProbeResults(results []nodeProbeResult) {
 			if iFallback != jFallback {
 				return !iFallback
 			}
-			// Within 15ms tie, respect Dispatcher's region/priority order.
-			diff := results[i].rtt - results[j].rtt
-			if diff < -15*time.Millisecond {
-				return true
-			}
-			if diff > 15*time.Millisecond {
-				return false
+			if results[i].rtt != results[j].rtt {
+				return results[i].rtt < results[j].rtt
 			}
 		} else {
 			// When both failed, still keep primary direct nodes ahead of fallback nodes.
@@ -391,6 +432,32 @@ func sortProbeResults(results []nodeProbeResult) {
 		}
 		return results[i].idx < results[j].idx
 	})
+
+	// Within 15ms of the fastest node in the winning health/tier bucket, respect
+	// Dispatcher's region/priority order by promoting the lowest-idx tied peer to index 0.
+	if len(results) <= 1 || !results[0].ok {
+		return
+	}
+	bestRTT := results[0].rtt
+	bestSevere := results[0].severeLoss()
+	bestFallback := isFallbackNode(results[0].node)
+	winnerPos := 0
+	for i := 1; i < len(results); i++ {
+		if !results[i].ok ||
+			results[i].severeLoss() != bestSevere ||
+			isFallbackNode(results[i].node) != bestFallback ||
+			results[i].rtt-bestRTT > 15*time.Millisecond {
+			break
+		}
+		if results[i].idx < results[winnerPos].idx {
+			winnerPos = i
+		}
+	}
+	if winnerPos > 0 {
+		winner := results[winnerPos]
+		copy(results[1:winnerPos+1], results[0:winnerPos])
+		results[0] = winner
+	}
 }
 
 func (p *PoolProvider) probeNodeGroup(ctx context.Context, group []indexedNode) []nodeProbeResult {
@@ -510,8 +577,18 @@ func (p *PoolProvider) probeSeries(ctx context.Context, healthURL string, usePro
 		} else {
 			tr.Proxy = nil
 		}
+		if tr.TLSClientConfig == nil {
+			tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+		} else if tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+			tr.TLSClientConfig.MinVersion = tls.VersionTLS12
+		}
 		ownedTransport = tr
-		client = &http.Client{Transport: tr}
+		client = &http.Client{
+			Transport: tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 		defer ownedTransport.CloseIdleConnections()
 	}
 
@@ -669,8 +746,8 @@ func hasEnvProxyForURL(rawURL string) bool {
 	return err == nil && proxyURL != nil
 }
 
-func (p *PoolProvider) supervise(ctx context.Context) {
-	defer close(p.done)
+func (p *PoolProvider) supervise(ctx context.Context, done chan struct{}) {
+	defer close(done)
 
 	consecutiveOnNode := 0
 	totalConsecutiveFailures := 0
@@ -689,12 +766,25 @@ func (p *PoolProvider) supervise(ctx context.Context) {
 			return
 		}
 
-		// If refreshLoop explicitly switched activeNode while this epoch was running, reconnect immediately.
-		if p.ActiveNode().Endpoint != node.Endpoint {
+		// If refreshLoop explicitly switched activeNode or rotated its token while this epoch was running, reconnect immediately.
+		if cur := p.ActiveNode(); cur.ID != node.ID || cur.Endpoint != node.Endpoint || cur.Token != node.Token {
 			consecutiveOnNode = 0
 			backoffStep = 0
 			clear(failedNodes)
 			continue
+		}
+
+		// If the relay rejected our cached token with HTTP 401 (e.g. secret rotation or shared
+		// fallback domain migrated to another VPS), immediately refresh the pool/tokens under cooldown
+		// instead of waiting up to 6h for the periodic refresh ticker.
+		if isAuthRejectedErr(err) && p.cfg.RefreshFunc != nil {
+			if p.refreshOnAuthRejected(ctx, node) {
+				consecutiveOnNode = 0
+				totalConsecutiveFailures = 0
+				backoffStep = 0
+				clear(failedNodes)
+				continue
+			}
 		}
 
 		if allDownOutage {
@@ -901,6 +991,81 @@ func (p *PoolProvider) evaluateAndMigrateIdle(ctx context.Context, nodes []NodeC
 	return false
 }
 
+func (p *PoolProvider) applyRefreshedNodes(ctx context.Context, fresh []NodeConfig, reason string, allowIdleMigrate bool) (changed bool) {
+	// Refresh cached pool nodes and update activeNode in place (preserving activeRTT)
+	// when still present so rotated relay tokens/URLs take effect immediately on reconnect.
+	p.mu.Lock()
+	p.nodes = fresh
+	curNode := p.activeNode
+	stillPresent := false
+	tokenRotated := false
+	urlChanged := false
+	var updatedNode NodeConfig
+	for _, n := range fresh {
+		if n.ID == curNode.ID && n.Endpoint == curNode.Endpoint {
+			stillPresent = true
+			tokenRotated = n.Token != curNode.Token
+			urlChanged = n.URL != curNode.URL
+			p.activeNode = n
+			curNode = n
+			updatedNode = n
+			break
+		}
+	}
+	p.mu.Unlock()
+
+	if stillPresent {
+		if tokenRotated {
+			p.logger.Info("🔑 [RelayPool] 检测到当前中继节点令牌已轮换，已更新活跃节点凭据", "node", updatedNode.ID, "reason", reason)
+		}
+		if urlChanged && p.cfg.OnEndpointChanged != nil {
+			p.cfg.OnEndpointChanged(updatedNode)
+		}
+		if allowIdleMigrate {
+			if p.evaluateAndMigrateIdle(ctx, fresh, curNode, reason, false) {
+				return true
+			}
+		}
+		return tokenRotated || urlChanged
+	}
+
+	bestNode, bestRTT := p.selectFastestNode(ctx, fresh)
+	p.logger.Info("🔄 [RelayPool] 当前节点已从池中下线，平滑迁移至新节点", "from", curNode.ID, "to", bestNode.ID, "reason", reason)
+	p.setActiveNode(bestNode, bestRTT)
+	p.closeAllSessions()
+	return true
+}
+
+func (p *PoolProvider) refreshOnAuthRejected(ctx context.Context, rejectedNode NodeConfig) bool {
+	if p.cfg.RefreshFunc == nil {
+		return false
+	}
+	p.authRefreshMu.Lock()
+	defer p.authRefreshMu.Unlock()
+
+	// Another goroutine may have already refreshed the active node while we waited for the lock.
+	if cur := p.ActiveNode(); cur.ID != rejectedNode.ID || cur.Endpoint != rejectedNode.Endpoint || cur.Token != rejectedNode.Token {
+		return true
+	}
+	if !p.lastAuthRefresh.IsZero() && time.Since(p.lastAuthRefresh) < p.authRefreshCooldown {
+		return false
+	}
+	p.lastAuthRefresh = time.Now()
+
+	refreshCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	p.logger.Warn("🔑 [RelayPool] 中继节点返回 HTTP 401，立即向调度器刷新节点池与令牌", "node", rejectedNode.ID)
+	fresh, err := p.cfg.RefreshFunc(refreshCtx)
+	if err != nil || len(fresh) == 0 {
+		if err != nil {
+			p.logger.Warn("⚠️  [RelayPool] 401 触发令牌刷新失败", "node", rejectedNode.ID, "err", err)
+		}
+		return false
+	}
+	return p.applyRefreshedNodes(ctx, fresh, "auth_401_refresh", false)
+}
+
 func (p *PoolProvider) refreshLoop(ctx context.Context) {
 	ticker := time.NewTicker(p.cfg.RefreshInterval)
 	defer ticker.Stop()
@@ -913,46 +1078,7 @@ func (p *PoolProvider) refreshLoop(ctx context.Context) {
 			if err != nil || len(fresh) == 0 {
 				continue
 			}
-			// Refresh cached pool nodes and update activeNode in place (preserving activeRTT)
-			// when still present so rotated relay tokens/URLs take effect immediately on reconnect.
-			p.mu.Lock()
-			p.nodes = fresh
-			curNode := p.activeNode
-			stillPresent := false
-			tokenRotated := false
-			urlChanged := false
-			var updatedNode NodeConfig
-			for _, n := range fresh {
-				if n.ID == curNode.ID && n.Endpoint == curNode.Endpoint {
-					stillPresent = true
-					tokenRotated = n.Token != curNode.Token
-					urlChanged = n.URL != curNode.URL
-					p.activeNode = n
-					curNode = n
-					updatedNode = n
-					break
-				}
-			}
-			p.mu.Unlock()
-
-			if stillPresent {
-				if tokenRotated {
-					p.logger.Info("🔑 [RelayPool] 检测到当前中继节点令牌已轮换，已更新活跃节点凭据", "node", updatedNode.ID)
-				}
-				if urlChanged && p.cfg.OnEndpointChanged != nil {
-					p.cfg.OnEndpointChanged(updatedNode)
-				}
-			}
-
-			if !stillPresent {
-				bestNode, bestRTT := p.selectFastestNode(ctx, fresh)
-				p.logger.Info("🔄 [RelayPool] 当前节点已从池中下线，平滑迁移至新节点", "from", curNode.ID, "to", bestNode.ID)
-				p.setActiveNode(bestNode, bestRTT)
-				p.closeAllSessions()
-				continue
-			}
-
-			p.evaluateAndMigrateIdle(ctx, fresh, curNode, "pool_refresh", false)
+			p.applyRefreshedNodes(ctx, fresh, "pool_refresh", true)
 		}
 	}
 }
@@ -1110,6 +1236,7 @@ func (p *PoolProvider) dialSlot(ctx context.Context, node NodeConfig, gen string
 	// back to ProxyFromEnvironment only when direct dial fails and an env proxy is set.
 	directDialer := websocket.Dialer{
 		Proxy:             nil,
+		TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 		HandshakeTimeout:  10 * time.Second,
 		ReadBufferSize:    64 << 10,
 		WriteBufferSize:   64 << 10,
@@ -1123,6 +1250,7 @@ func (p *PoolProvider) dialSlot(ctx context.Context, node NodeConfig, gen string
 		}
 		proxyDialer := websocket.Dialer{
 			Proxy:             http.ProxyFromEnvironment,
+			TLSClientConfig:   &tls.Config{MinVersion: tls.VersionTLS12},
 			HandshakeTimeout:  15 * time.Second,
 			ReadBufferSize:    64 << 10,
 			WriteBufferSize:   64 << 10,
@@ -1132,12 +1260,16 @@ func (p *PoolProvider) dialSlot(ctx context.Context, node NodeConfig, gen string
 		ws, resp, err = proxyDialer.DialContext(ctx, targetEndpoint, hdr)
 	}
 	if err != nil {
+		safeErr := redactDialErr(err)
 		if resp != nil {
 			defer resp.Body.Close()
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-			return nil, nil, 1, fmt.Errorf("dial %s:slot%d (HTTP %d): %w (%s)", node.ID, slot, resp.StatusCode, err, strings.TrimSpace(string(body)))
+			return nil, nil, 1, &dialHTTPError{
+				StatusCode: resp.StatusCode,
+				Err:        fmt.Errorf("dial %s:slot%d (HTTP %d): %w (%s)", node.ID, slot, resp.StatusCode, safeErr, strings.TrimSpace(string(body))),
+			}
 		}
-		return nil, nil, 1, fmt.Errorf("dial %s:slot%d: %w", node.ID, slot, err)
+		return nil, nil, 1, fmt.Errorf("dial %s:slot%d: %w", node.ID, slot, safeErr)
 	}
 	serverMax := parsePoolMaxConns(resp)
 	if resp != nil && resp.Body != nil {
@@ -1284,6 +1416,9 @@ func (p *PoolProvider) runNodeEpoch(parentCtx context.Context, node NodeConfig) 
 						return
 					}
 					recordErr(dialErr)
+					if isAuthRejectedErr(dialErr) && p.cfg.RefreshFunc != nil {
+						go p.refreshOnAuthRejected(epochCtx, dialNode)
+					}
 					backoff++
 					if p.activeSessionCount() == 0 {
 						if allDownFailures.Add(1) >= 3 {
@@ -1361,6 +1496,30 @@ func (p *PoolProvider) runNodeEpoch(parentCtx context.Context, node NodeConfig) 
 	return outageTriggered.Load(), retErr
 }
 
+func redactDialErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		safeURL := ue.URL
+		if parsed, parseErr := url.Parse(ue.URL); parseErr == nil {
+			parsed.User = nil
+			parsed.RawQuery = ""
+			parsed.Fragment = ""
+			safeURL = parsed.String()
+		}
+		return &url.Error{
+			Op:  ue.Op,
+			URL: safeURL,
+			Err: redactDialErr(ue.Err),
+		}
+	}
+	return err
+}
+
+var relayStreamCopyPool = newRelayBufferPool(32 << 10)
+
 func pipeStreamToTCP(ctx context.Context, stream *yamux.Stream, localAddr string) {
 	defer stream.Close()
 	dialer := &net.Dialer{Timeout: 5 * time.Second}
@@ -1381,14 +1540,18 @@ func pipeStreamToTCP(ctx context.Context, stream *yamux.Stream, localAddr string
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(localConn, stream)
+		buf := relayStreamCopyPool.Get()
+		defer relayStreamCopyPool.Put(buf)
+		_, _ = io.CopyBuffer(localConn, stream, buf)
 		if tc, ok := localConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		_, _ = io.Copy(stream, localConn)
+		buf := relayStreamCopyPool.Get()
+		defer relayStreamCopyPool.Put(buf)
+		_, _ = io.CopyBuffer(stream, localConn, buf)
 		_ = stream.Close()
 	}()
 	wg.Wait()

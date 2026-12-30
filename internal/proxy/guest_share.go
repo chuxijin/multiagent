@@ -440,17 +440,24 @@ func (p *Proxy) HandleShares(w http.ResponseWriter, r *http.Request) {
 		if req.TTLCamel != nil {
 			ttlSec = *req.TTLCamel
 		}
-		ttl := auth.GuestShareDefaultTTL
+		var ttl time.Duration
 		if ttlSec > 0 {
-			ttl = auth.ClampGuestShareTTL(time.Duration(ttlSec) * time.Second)
+			ttl = time.Duration(ttlSec) * time.Second
 		}
+		ttl = st.ClampTTL(ttl)
 
 		// Record original permission preset and switch this single cascade to REQUEST_REVIEW ("strict").
-		_, origPreset := p.resolveCascadePermissionForShare(r.Context(), cid)
+		// Fail closed if the conversation is currently elevated (auto/turbo) and downgrading to strict fails,
+		// so we never issue an active collaborate share while upstream stays auto-executing.
+		effBefore, origPreset := p.resolveCascadePermissionForShare(r.Context(), cid)
 		permWarning := ""
 		if err := p.setCascadePermissionPresetInternal(r.Context(), cid, "strict"); err != nil {
 			slog.Warn("[GuestShare] Failed to force REQUEST_REVIEW on share create",
 				"cascadeId", shortCascadeID(cid), "err", err)
+			if effBefore == "auto" || effBefore == "turbo" {
+				writeJSONError(w, fmt.Sprintf("failed to reset conversation permission to strict before creating share: %v", err), http.StatusBadGateway)
+				return
+			}
 			permWarning = err.Error()
 		}
 		effAfter, _ := p.resolveCascadePermissionForShare(r.Context(), cid)
@@ -473,6 +480,7 @@ func (p *Proxy) HandleShares(w http.ResponseWriter, r *http.Request) {
 		}
 		if replaced != nil {
 			p.disconnectGuestDevice(replaced.GuestDeviceID)
+			p.ClearGuestManagedQueueItems(cid)
 		}
 		p.notifyStreamTouch(cid)
 
@@ -531,10 +539,11 @@ func (p *Proxy) HandleShareByID(w http.ResponseWriter, r *http.Request) {
 		if req.TTLCamel != nil {
 			ttlSec = *req.TTLCamel
 		}
-		ttl := auth.GuestShareDefaultTTL
+		var ttl time.Duration
 		if ttlSec > 0 {
-			ttl = auth.ClampGuestShareTTL(time.Duration(ttlSec) * time.Second)
+			ttl = time.Duration(ttlSec) * time.Second
 		}
+		ttl = st.ClampTTL(ttl)
 
 		existing, ok := st.GetByID(shareID)
 		if !ok || existing == nil {
@@ -548,9 +557,15 @@ func (p *Proxy) HandleShareByID(w http.ResponseWriter, r *http.Request) {
 		resetToStrict := prevPerm == "auto" || prevPerm == "turbo"
 
 		// B1: Force single conversation back to strict REQUEST_REVIEW on renew.
+		// Fail closed if the conversation was in an elevated permission mode (auto/turbo)
+		// so renew never reactivates the share claiming strict while upstream stays elevated.
 		if err := p.setCascadePermissionPresetInternal(r.Context(), existing.CascadeID, "strict"); err != nil {
 			slog.Warn("[GuestShare] Failed to enforce REQUEST_REVIEW on renew",
 				"cascadeId", shortCascadeID(existing.CascadeID), "err", err)
+			if resetToStrict {
+				writeJSONError(w, fmt.Sprintf("failed to reset conversation permission to strict before renew: %v", err), http.StatusBadGateway)
+				return
+			}
 		}
 
 		sh, err := st.Renew(shareID, ttl)
@@ -622,9 +637,10 @@ func (p *Proxy) HandleShareByID(w http.ResponseWriter, r *http.Request) {
 					if err := p.setCascadePermissionPresetInternal(r.Context(), existing.CascadeID, "strict"); err != nil {
 						slog.Warn("[GuestShare] Failed to fall back to strict when re-enabling collaborate",
 							"cascadeId", shortCascadeID(existing.CascadeID), "err", err)
-					} else {
-						st.SetPermissionModeForCascade(existing.CascadeID, "strict")
+						writeJSONError(w, fmt.Sprintf("failed to reset conversation permission to strict: %v", err), http.StatusBadGateway)
+						return
 					}
+					st.SetPermissionModeForCascade(existing.CascadeID, "strict")
 				} else if !confirmElevated {
 					writeJSONStatus(w, http.StatusConflict, map[string]any{
 						"error":           "elevated_permission_confirmation_required",
@@ -777,10 +793,17 @@ func (p *Proxy) HandleGuestMessage(w http.ResponseWriter, r *http.Request) {
 				"message": guestRateLimitedMessage(uiLang),
 			})
 		case errors.Is(err, auth.ErrGuestShareTurnLimit):
+			maxTurns := sh.MaxGuestTurns
+			if fresh, exists := st.GetByID(sh.ShareID); exists && fresh != nil && fresh.MaxGuestTurns > 0 {
+				maxTurns = fresh.MaxGuestTurns
+			}
+			if maxTurns <= 0 {
+				maxTurns = st.MaxTurns()
+			}
 			writeJSONStatus(w, http.StatusTooManyRequests, map[string]any{
 				"error":           "turn_limit_reached",
-				"max_guest_turns": auth.GuestShareMaxTurns,
-				"message":         guestTurnLimitReachedMessage(uiLang, auth.GuestShareMaxTurns),
+				"max_guest_turns": maxTurns,
+				"message":         guestTurnLimitReachedMessage(uiLang, maxTurns),
 			})
 		default:
 			writeJSONError(w, err.Error(), http.StatusForbidden)
@@ -816,7 +839,14 @@ func (p *Proxy) HandleGuestMessage(w http.ResponseWriter, r *http.Request) {
 		var rnd [6]byte
 		_, _ = rand.Read(rnd[:])
 		clientMsgID := guestQueueClientMsgPrefix + sh.ShareID + ":" + hex.EncodeToString(rnd[:])
-		item := p.EnqueueManagedQueueItem(cid, clientMsgID, "", rawMap)
+		item, enqueued := p.tryEnqueueGuestManagedQueueItem(cid, clientMsgID, rawMap, auth.GuestShareMaxQueueItems)
+		if !enqueued {
+			writeJSONStatus(w, http.StatusTooManyRequests, map[string]any{
+				"error":   "guest_queue_full",
+				"message": guestQueueFullMessage(uiLang, auth.GuestShareMaxQueueItems),
+			})
+			return
+		}
 		writeJSONStatus(w, http.StatusAccepted, map[string]any{
 			"status":           "queued",
 			"queued":           true,
@@ -1345,6 +1375,9 @@ func ApplyGuestShareToStreamPayloadForLang(payload *StreamUpdatePayload, sh *aut
 	payload.LiveTextTranslations = nil
 	payload.CIRuns = nil
 	payload.IsScheduledTask = false
+	payload.QueueMode = ""
+	payload.ManagedQueueEnabled = false
+	payload.DeliveryStrategy = ""
 }
 
 // CountGuestManagedQueueItems returns how many managed queue entries in cascadeID belong to guest shares.

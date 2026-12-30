@@ -663,6 +663,10 @@ func (h *Hub) ensureRemoteEventWatcher(node NodeConfig) {
 		return
 	}
 	h.watchMu.Lock()
+	if !h.isCurrentEnabledNode(node) {
+		h.watchMu.Unlock()
+		return
+	}
 	if h.nodeWatchers == nil {
 		h.nodeWatchers = make(map[string]nodeWatcherEntry)
 	}
@@ -702,7 +706,7 @@ func (h *Hub) runRemoteEventWatcher(ctx context.Context, node NodeConfig) {
 	hasRev := false
 
 	for {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !h.isCurrentEnabledNode(node) {
 			return
 		}
 		wsURL, err := buildNodeWSURL(node.BaseURL, "/gateway/events", "delta=1")
@@ -727,10 +731,8 @@ func (h *Hub) runRemoteEventWatcher(ctx context.Context, node NodeConfig) {
 			_ = resp.Body.Close()
 		}
 		if err != nil {
-			select {
-			case <-ctx.Done():
+			if !waitContextTimer(ctx, backoff) {
 				return
-			case <-time.After(backoff):
 			}
 			backoff *= 2
 			if backoff > maxBackoff {
@@ -754,6 +756,9 @@ func (h *Hub) runRemoteEventWatcher(ctx context.Context, node NodeConfig) {
 			_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 			_, msg, rErr := conn.ReadMessage()
 			if rErr != nil {
+				break
+			}
+			if !h.isCurrentEnabledNode(node) {
 				break
 			}
 			var frame hubEventsFrame
@@ -809,15 +814,27 @@ func (h *Hub) runRemoteEventWatcher(ctx context.Context, node NodeConfig) {
 		close(doneCh)
 		_ = conn.Close()
 
-		select {
-		case <-ctx.Done():
+		if !waitContextTimer(ctx, backoff) {
 			return
-		case <-time.After(backoff):
 		}
 	}
 }
 
+func waitContextTimer(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
 func (h *Hub) handleRemoteSummariesDelta(node NodeConfig, rawDelta *proxy.SummariesDeltaPayload) {
+	if !h.isCurrentEnabledNode(node) {
+		return
+	}
 	if rawDelta == nil || (len(rawDelta.Upserted) == 0 && len(rawDelta.Removed) == 0) {
 		h.BumpEvents()
 		return

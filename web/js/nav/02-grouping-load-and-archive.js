@@ -19,6 +19,9 @@ window.setGroupByWorkspace = setGroupByWorkspace;
 function isWsFolderCollapsed(folderKey) {
   if (!folderKey) return false;
   if (showArchivedOnly || activeStatusFilter !== "all") return false;
+  if (isPinnedConvsSectionKey(folderKey)) {
+    return isPinnedConvsSectionCollapsed();
+  }
   const colSet = new Set(gatewayOrderState.collapsedFolderIds || []);
   const expSet = new Set(gatewayOrderState.expandedFolderIds || []);
   const pinSet = new Set(gatewayOrderState.pinnedFolderIds || []);
@@ -31,6 +34,11 @@ function isWsFolderCollapsed(folderKey) {
 
 function setWsFolderCollapsed(folderKey, collapsed) {
   if (!folderKey) return;
+  if (isPinnedConvsSectionKey(folderKey)) {
+    setPinnedConvsSectionCollapsed(collapsed);
+    if (collapsed) expandedOverflowWsFolders.delete(folderKey);
+    return;
+  }
   const expSet = new Set(gatewayOrderState.expandedFolderIds || []);
   const colSet = new Set(gatewayOrderState.collapsedFolderIds || []);
   if (collapsed) {
@@ -50,7 +58,7 @@ function setWsFolderCollapsed(folderKey, collapsed) {
 }
 
 function setAllWsFoldersCollapsed(allFolderKeys, collapsed) {
-  const keys = Array.from(new Set((allFolderKeys || []).filter(Boolean)));
+  const keys = Array.from(new Set((allFolderKeys || []).filter((k) => Boolean(k) && !isPinnedConvsSectionKey(k))));
   if (collapsed) {
     gatewayOrderState.expandedFolderIds = [];
     gatewayOrderState.collapsedFolderIds = Array.from(new Set([
@@ -135,7 +143,7 @@ function applyGatewayOrderSnapshot(d, skipKeys = null) {
     changed = true;
   }
   if (!skip("orderMode") && typeof d.orderMode === "string") {
-    const remoteOrder = d.orderMode === "creation" ? "created" : "recent";
+    const remoteOrder = normalizeConversationSortOrder(d.orderMode);
     if (getConversationSortOrder() !== remoteOrder) {
       setConversationSortOrder(remoteOrder, true);
       return true;
@@ -596,7 +604,8 @@ async function loadArchivedConversationsPage(reset = false, queryOverride = null
     renderConversationList(currentTrajectories || {}, { forceReorder: true });
   }
   try {
-    const sortParam = getConversationSortOrder() === "created" ? "created" : "activity";
+    const curSort = getConversationSortOrder();
+    const sortParam = curSort === "created" ? "created" : (curSort === "last_prompt" ? "last_prompt" : "activity");
     const params = new URLSearchParams({
       limit: "50",
       offset: String(offset),
@@ -712,6 +721,29 @@ let webActivePrefetchQueue = [];
 const WEB_ACTIVE_PREFETCH_MAX_CONCURRENCY = 2;
 const WEB_AUTO_PREFETCH_TOP_N = 3;
 const WEB_AUTO_PREFETCH_COOLDOWN_MS = 30000;
+const WEB_URGENT_PREFETCH_COOLDOWN_MS = 1500;
+
+function isCachedStepsKnownStale(cached, summary) {
+  if (!cached || !summary || typeof summary !== "object") return false;
+  const expectedStepCount = Number(summary.stepCount) || 0;
+  const cachedStepLen = Array.isArray(cached.steps) ? cached.steps.length : 0;
+  const cachedOffset = Number(cached.stepsOffset) || 0;
+  const cachedTotalSteps = Number(cached.totalSteps) || (cachedOffset + cachedStepLen);
+  if (expectedStepCount > 0 && cachedTotalSteps > 0 && expectedStepCount > cachedTotalSteps) {
+    return true;
+  }
+  const summaryStatus = String(summary.resolvedStatus || summary.status || "").toUpperCase();
+  const expectedRunning = summaryStatus === "CASCADE_RUN_STATUS_RUNNING" ||
+    summaryStatus === "CASCADE_RUN_STATUS_BUSY" ||
+    (typeof hasActiveRunningTasks === "function" && hasActiveRunningTasks(summary.runningTasks));
+  if (!expectedRunning && Boolean(cached.isRunning)) {
+    return true;
+  }
+  return false;
+}
+if (typeof window !== "undefined") {
+  window.isCachedStepsKnownStale = isCachedStepsKnownStale;
+}
 
 function isSaveDataEnabled() {
   try {
@@ -836,7 +868,12 @@ function scheduleWebActiveTasksPrefetch(trajectories) {
     const prev = webActivePrefetchMeta.get(c.cid);
     // Strict 1-shot per signature: never re-fetch unchanged unread/action snapshots
     if (prev && prev.sig === c.sig) return false;
-    return !prev || (now - prev.at) >= WEB_AUTO_PREFETCH_COOLDOWN_MS;
+    const existingCache = (typeof getSessionStepsCache === "function"
+      ? getSessionStepsCache(c.cid)
+      : (typeof sessionStepsCache === "object" && sessionStepsCache ? sessionStepsCache[c.cid] : null)) || null;
+    const isStale = isCachedStepsKnownStale(existingCache, trajectories[c.cid]);
+    const cooldownMs = isStale ? WEB_URGENT_PREFETCH_COOLDOWN_MS : WEB_AUTO_PREFETCH_COOLDOWN_MS;
+    return !prev || (now - prev.at) >= cooldownMs;
   });
   if (toFetch.length === 0) return;
 

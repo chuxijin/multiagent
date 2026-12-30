@@ -50,8 +50,8 @@ android {
         applicationId = "com.chuxijin.multiagent"
         minSdk = 26
         targetSdk = 36
-        versionCode = 109
-        versionName = "1.3.9"
+        versionCode = 125
+        versionName = "1.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

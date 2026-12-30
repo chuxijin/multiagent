@@ -273,6 +273,13 @@ private enum DemoRouter {
         case ("POST", "/gateway/plugins/updates/dismiss"):
             return json(["ok": true])
 
+        case ("GET", "/gateway/scheduled-prompts"):
+            return rawJSON(gw.scheduledPromptsPayload(cascadeId: param("cascadeId")))
+
+        case ("POST", "/gateway/scheduled-prompts"):
+            let (status, payload) = gw.createScheduledPromptPayload(data: body)
+            return rawJSON(payload, status: status)
+
         case ("GET", "/gateway/automations"):
             return json(gw.automationsPayload())
 
@@ -427,6 +434,16 @@ private enum DemoRouter {
                 "cockpit_installed": true
             ])
 
+        case ("GET", "/api/v1/cockpit/quota-warmup"):
+            return json(gw.quotaWarmupPayload())
+
+        case ("POST", "/api/v1/cockpit/quota-warmup"):
+            let obj = bodyJSON(body)
+            return json(gw.updateQuotaWarmup(patch: obj))
+
+        case ("POST", "/api/v1/cockpit/quota-warmup/trigger"):
+            return json(gw.triggerQuotaWarmup())
+
         case ("GET", "/api/v1/version"):
             return json(["version": "2.36.0-demo", "gateway": "multigravity-demo"])
 
@@ -452,6 +469,21 @@ private enum DemoRouter {
             return Result(contentType: DemoGateway.mime(for: file.name), body: file.data)
 
         default:
+            let schedPrefix = "/gateway/scheduled-prompts/"
+            if path.hasPrefix(schedPrefix) {
+                let tail = String(path.dropFirst(schedPrefix.count))
+                if method == "POST", tail.hasSuffix("/send-now") {
+                    let id = String(tail.dropLast("/send-now".count))
+                    let (status, payload) = gw.sendScheduledPromptNowPayload(id: id)
+                    return rawJSON(payload, status: status)
+                } else if method == "PUT" {
+                    let (status, payload) = gw.updateScheduledPromptPayload(id: tail, data: body)
+                    return rawJSON(payload, status: status)
+                } else if method == "DELETE" {
+                    let (status, payload) = gw.deleteScheduledPromptPayload(id: tail)
+                    return rawJSON(payload, status: status)
+                }
+            }
             return json([:])
         }
     }

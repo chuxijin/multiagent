@@ -75,7 +75,8 @@ fun MarkdownContentView(
     blockSpacing: Dp = 10.dp,
     isStreaming: Boolean = false,
     onQuoteSelection: ((String) -> Unit)? = null,
-    onSideQuestionSelection: ((String) -> Unit)? = null
+    onSideQuestionSelection: ((String) -> Unit)? = null,
+    onOpenMessageMenu: (() -> Unit)? = LocalMarkdownMessageMenuAction.current
 ) {
     val colors = AntigravityTheme.colors
     val isExport = LocalShareExport.current
@@ -126,15 +127,17 @@ fun MarkdownContentView(
     // on demand inside KaTeXRenderEngine.render() while still coalescing into one Batch Atlas.
 
     val densityPx = LocalDensity.current.density
-    var measuredWidthDp by remember { mutableStateOf<Float?>(null) }
+    val measuredWidthDpState = remember { mutableStateOf<Float?>(null) }
+    val widthProvider = remember(measuredWidthDpState) { { measuredWidthDpState.value } }
     val inheritedDetailsOwnerId = LocalMarkdownDetailsOwnerId.current
     val fallbackDetailsOwnerId = rememberSaveable { java.util.UUID.randomUUID().toString() }
     val effectiveDetailsOwnerId = inheritedDetailsOwnerId ?: fallbackDetailsOwnerId
 
     val body: @Composable () -> Unit = {
     CompositionLocalProvider(
-        LocalMarkdownAvailableWidthDp provides measuredWidthDp,
-        LocalMarkdownDetailsOwnerId provides effectiveDetailsOwnerId
+        LocalMarkdownAvailableWidthDp provides widthProvider,
+        LocalMarkdownDetailsOwnerId provides effectiveDetailsOwnerId,
+        LocalMarkdownMessageMenuAction provides onOpenMessageMenu
     ) {
     Column(
         modifier = modifier
@@ -142,8 +145,9 @@ fun MarkdownContentView(
             .onSizeChanged { sz ->
                 if (sz.width > 0 && densityPx > 0f) {
                     val dpW = sz.width / densityPx
-                    if (measuredWidthDp == null || kotlin.math.abs(measuredWidthDp!! - dpW) > 1f) {
-                        measuredWidthDp = dpW
+                    val prev = measuredWidthDpState.value
+                    if (prev == null || kotlin.math.abs(prev - dpW) > 1f) {
+                        measuredWidthDpState.value = dpW
                     }
                 }
             },

@@ -146,11 +146,26 @@ func summaryInt(s map[string]interface{}, key string) int {
 	}
 }
 
+// isStandaloneForkSummaryMap reports whether a summary map represents a standalone forked or
+// promoted conversation (Desktop forkParentConversationId or negative forkStepIndex branch).
+func isStandaloneForkSummaryMap(s map[string]interface{}) bool {
+	if s == nil {
+		return false
+	}
+	if fp, _ := s["forkParentConversationId"].(string); strings.TrimSpace(fp) != "" {
+		return true
+	}
+	if bp, _ := s["branchParentId"].(string); strings.TrimSpace(bp) != "" && summaryInt(s, "forkStepIndex") < 0 {
+		return true
+	}
+	return false
+}
+
 func isSummarySubagentMap(s map[string]interface{}) bool {
 	if s == nil {
 		return false
 	}
-	if summaryBool(s, "isSideQuestion") {
+	if summaryBool(s, "isSideQuestion") || isStandaloneForkSummaryMap(s) {
 		return false
 	}
 	if summaryBool(s, "isSubagent") {
@@ -172,10 +187,10 @@ func isSummarySubagentMap(s map[string]interface{}) bool {
 		if summaryInt(meta, "nestingDepth") > 0 {
 			return true
 		}
-		if _, hasSpec := meta["subagentSpec"]; hasSpec {
+		if spec, ok := meta["subagentSpec"]; ok && spec != nil {
 			return true
 		}
-		if _, hasScript := meta["agentScript"]; hasScript {
+		if isSubagentAgentScriptValue(meta["agentScript"]) {
 			return true
 		}
 	}
@@ -259,12 +274,13 @@ func ComputeCanonicalSummaryState(s map[string]interface{}, queuedCount int, now
 		needsInput = false
 	}
 
-	hasError := !errDismissed && (summaryBool(s, "hasError") ||
+	hasScheduleError := summaryInt(s, "scheduledErrorCount") > 0
+	hasError := (!errDismissed && (summaryBool(s, "hasError") ||
 		st == "CASCADE_RUN_STATUS_ERROR" ||
 		st == "ERROR" ||
 		st == "CASCADE_RUN_STATUS_FAILED" ||
 		st == "FAILED" ||
-		termUp == "EXECUTOR_TERMINATION_REASON_ERROR")
+		termUp == "EXECUTOR_TERMINATION_REASON_ERROR")) || hasScheduleError
 
 	isCancelled := st == "CASCADE_RUN_STATUS_CANCELLED" ||
 		st == "CASCADE_RUN_STATUS_CANCELED" ||

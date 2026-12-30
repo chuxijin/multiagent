@@ -42,9 +42,141 @@
   const TRAJECTORIES_ENDPOINT = "/exa.language_server_pb.LanguageServerService/GetAllCascadeTrajectories";
   const REACHABLE_CONVS_TTL_MS = 15000;
   let reachableCascadeIds = null; // null = not yet loaded (fail-open); Set<string> = authoritative snapshot
+  const trajectoryMetaByCid = new Map(); // cid -> { projectId, workspaceUri, workspaceName, title, isOutsideProject }
   let reachableCascadeFetchedAt = 0;
   let reachableCascadeInFlight = false;
   let reachableCascadeEtag = "";
+
+  function normalizeWorkspaceNameCandidate(raw) {
+    const s = String(raw == null ? "" : raw).trim();
+    if (!s || /^(chat|outside-of-project)$/i.test(s)) return "";
+    return s;
+  }
+
+  function extractTrajectorySummaryMeta(item) {
+    if (!item || typeof item !== "object") return null;
+    const ann = isPlainObject(item.annotations) ? item.annotations : null;
+    const tMeta = isPlainObject(item.trajectoryMetadata) ? item.trajectoryMetadata : null;
+    const annPid = String((ann && ann.projectId) || "").trim();
+    const metaPid = String((tMeta && tMeta.projectId) || item.projectId || "").trim();
+    const isOutsideProject = annPid === "outside-of-project" || (!annPid && metaPid === "outside-of-project");
+    const projectId = isOutsideProject ? "" : (annPid || metaPid);
+    const title = sanitizeDraftTitleLine((ann && ann.title) || item.summary || "");
+    let workspaceUri = "";
+    let workspaceName = "";
+    if (!isOutsideProject) {
+      if (tMeta && Array.isArray(tMeta.workspaceUris)) {
+        for (const u of tMeta.workspaceUris) {
+          const clean = String(u || "").trim();
+          if (clean) { workspaceUri = clean; break; }
+        }
+      }
+      if (!workspaceUri && Array.isArray(item.workspaces)) {
+        for (const w of item.workspaces) {
+          const clean = String((w && (w.workspaceFolderAbsoluteUri || w.gitRootAbsoluteUri)) || "").trim();
+          if (clean) { workspaceUri = clean; break; }
+        }
+      }
+      workspaceName = normalizeWorkspaceNameCandidate(item.workspaceName);
+      if (!workspaceName && projectId) {
+        const pm = lookupProjectMetadata(projectId);
+        if (pm) {
+          workspaceName = normalizeWorkspaceNameCandidate(pm.workspaceName);
+          if (!workspaceUri && pm.workspaceUri) workspaceUri = pm.workspaceUri;
+        }
+      }
+      if (!workspaceName && workspaceUri) {
+        workspaceName = normalizeWorkspaceNameCandidate(uriBasename(workspaceUri));
+      }
+      if (!workspaceName && Array.isArray(item.workspaces)) {
+        for (const w of item.workspaces) {
+          const compName = w && w.repository && w.repository.computedName ? String(w.repository.computedName) : "";
+          if (compName) {
+            const parts = compName.split("/").filter(Boolean);
+            const candidate = normalizeWorkspaceNameCandidate(parts.length ? parts[parts.length - 1] : compName);
+            if (candidate) { workspaceName = candidate; break; }
+          }
+        }
+      }
+    }
+    return { projectId, workspaceUri, workspaceName, title, isOutsideProject };
+  }
+
+  function isRedundantDraftTitle(titleStr, previewStr, workspaceName) {
+    const tNorm = String(titleStr || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!tNorm) return true;
+    const wsNorm = String(workspaceName || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (wsNorm && tNorm === wsNorm) return true;
+    const pNorm = String(previewStr || "").replace(/\s+/g, " ").trim().toLowerCase();
+    if (!pNorm) return false;
+    const tPlain = tNorm.replace(/[…\.]{1,3}$/, "").trim();
+    if (!tPlain) return true;
+    return pNorm === tNorm || pNorm === tPlain || pNorm.startsWith(tPlain);
+  }
+
+  function resolveDraftCardMeta(st, draft, previewText) {
+    const sk = String((st && st.scopeKey) || (draft && draft.scopeKey) || "");
+    const isExplicitHome = sk === "new:home" || sk === "new:project:outside-of-project";
+    const scopePid = sk.startsWith("new:project:") ? sk.slice(12).trim() : "";
+    const convCid = sk.startsWith("conv:") ? sk.slice(5).trim() : "";
+    const tMeta = convCid ? (trajectoryMetaByCid.get(convCid) || null) : null;
+    const scopeProjMeta = (scopePid && scopePid !== "outside-of-project") ? lookupProjectMetadata(scopePid) : null;
+
+    let workspaceUri = "";
+    let workspaceName = "";
+    if (!isExplicitHome) {
+      workspaceUri = String((draft && draft.workspaceUri) || (scopeProjMeta && scopeProjMeta.workspaceUri) || (tMeta && !tMeta.isOutsideProject ? tMeta.workspaceUri : "") || "").trim();
+      workspaceName =
+        normalizeWorkspaceNameCandidate(draft && draft.workspaceName) ||
+        normalizeWorkspaceNameCandidate(st && st.workspaceName) ||
+        normalizeWorkspaceNameCandidate(scopeProjMeta && scopeProjMeta.workspaceName) ||
+        normalizeWorkspaceNameCandidate(tMeta && !tMeta.isOutsideProject ? tMeta.workspaceName : "");
+      if (!workspaceName && tMeta && !tMeta.isOutsideProject && tMeta.projectId) {
+        const tmProj = lookupProjectMetadata(tMeta.projectId);
+        if (tmProj) {
+          workspaceName = normalizeWorkspaceNameCandidate(tmProj.workspaceName);
+          if (!workspaceUri && tmProj.workspaceUri) workspaceUri = tmProj.workspaceUri;
+        }
+      }
+      if (!workspaceName && workspaceUri) {
+        workspaceName = normalizeWorkspaceNameCandidate(uriBasename(workspaceUri));
+      }
+      if (!workspaceName && scopePid && scopePid !== "outside-of-project") {
+        workspaceName = normalizeWorkspaceNameCandidate(scopePid);
+      }
+    }
+
+    const isIndividual = !workspaceName;
+    const workspaceLabel = isIndividual ? T.scopeIndividual : workspaceName;
+    const cleanPath = workspaceUri ? workspaceUri.replace(/^file:\/\//i, "") : "";
+    let decodedPath = cleanPath;
+    if (decodedPath) {
+      try { decodedPath = decodeURIComponent(decodedPath); } catch (_) {}
+    }
+    const workspaceTooltip = isIndividual
+      ? T.scopeIndividual
+      : (decodedPath && decodedPath !== workspaceName ? `${workspaceName} · ${decodedPath}` : workspaceName);
+
+    const cleanDraftTitle = sanitizeDraftTitleLine((draft && draft.title) || (st && st.title) || "");
+    let convTitle = "";
+    if (convCid) {
+      const candidate = cleanDraftTitle || (tMeta && tMeta.title) || convCid.slice(0, 8);
+      if (candidate && !isRedundantDraftTitle(candidate, previewText, workspaceName)) {
+        convTitle = candidate;
+      }
+    } else if (cleanDraftTitle && !isRedundantDraftTitle(cleanDraftTitle, previewText, workspaceName)) {
+      convTitle = cleanDraftTitle;
+    }
+
+    return {
+      isIndividual,
+      workspaceName,
+      workspaceUri,
+      workspaceLabel,
+      workspaceTooltip,
+      convTitle,
+    };
+  }
 
   function hasSidebarConversationNode(cid) {
     if (!cid || typeof document === "undefined" || typeof document.querySelector !== "function") return false;
@@ -101,6 +233,11 @@
       const sums = data && isPlainObject(data.trajectorySummaries) ? data.trajectorySummaries : null;
       if (!sums) return;
       reachableCascadeIds = new Set(Object.keys(sums));
+      trajectoryMetaByCid.clear();
+      for (const [cid, sum] of Object.entries(sums)) {
+        const meta = extractTrajectorySummaryMeta(sum);
+        if (meta) trajectoryMetaByCid.set(cid, meta);
+      }
       reachableCascadeFetchedAt = Date.now();
       if (inboxPopoverOpen) {
         renderInboxBadgeAndPopover();
@@ -110,6 +247,58 @@
     } finally {
       reachableCascadeInFlight = false;
     }
+  }
+
+  function buildHomeRouteUrl(projectId) {
+    const pid = String(projectId || "").trim();
+    const sp = new URLSearchParams(location.search || "");
+    for (const k of [
+      "cascadeId",
+      "focused",
+      "tab",
+      "q",
+      "ws",
+      "message",
+      "sideThread",
+      "panel",
+      "customizationsLocationId",
+      "template",
+      "section",
+      "projectId",
+    ]) {
+      sp.delete(k);
+    }
+    if (isNavigableProjectId(pid) || pid === "outside-of-project") {
+      sp.set("project", pid);
+    } else {
+      sp.delete("project");
+    }
+    const qs = sp.toString();
+    return qs ? ("/?" + qs) : "/";
+  }
+
+  function navigateToHomeRoute(projectId) {
+    const targetUrl = buildHomeRouteUrl(projectId);
+    const currentUrl = (location.pathname || "/") + (location.search || "");
+    if (currentUrl === targetUrl) return false;
+    try {
+      if (typeof history !== "undefined" && typeof history.pushState === "function") {
+        history.pushState(null, "", targetUrl);
+        const popEv = (typeof PopStateEvent === "function")
+          ? new PopStateEvent("popstate")
+          : (typeof Event === "function" ? new Event("popstate") : null);
+        if (popEv && typeof window.dispatchEvent === "function") {
+          window.dispatchEvent(popEv);
+        }
+        return true;
+      }
+    } catch (_) {}
+    if (typeof location.assign === "function") {
+      location.assign(targetUrl);
+      return true;
+    }
+    location.href = targetUrl;
+    return true;
   }
 
   function navigateToConversation(cid) {
@@ -148,6 +337,7 @@
       btn.id = "mgy-drafts-inbox-btn";
       btn.setAttribute("data-mgy-ai-ui", "1");
       btn.setAttribute("data-mgy-drafts-ui", "1");
+      if (IS_RTL) btn.setAttribute("dir", "rtl");
       btn.addEventListener("click", (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
@@ -155,6 +345,7 @@
         if (inboxPopoverOpen) {
           pullDraftsFromGateway({ initial: false });
           refreshReachableConversations(false);
+          refreshProjectsCacheIfNeeded(false, { allowWithoutActiveProject: true });
         }
         renderInboxBadgeAndPopover();
       });
@@ -219,42 +410,59 @@
     pop.style.display = "flex";
 
     const activeCid = getActiveCascadeId();
-    const hasOtherConvItem = items.some(({ st }) => st.scopeKey.startsWith("conv:") && st.scopeKey.slice(5) !== activeCid);
-    if (hasOtherConvItem && reachableCascadeIds === null) {
+    const hasConvItem = items.some(({ st }) => st.scopeKey.startsWith("conv:"));
+    if (hasConvItem && reachableCascadeIds === null) {
       refreshReachableConversations(false);
     }
-    const popSig = activeCid + "::" + items.map(({ st, text, atts }) => {
+    const needsProjectsCache = items.some(({ st, draft }) => {
+      if (st.scopeKey.startsWith("new:project:")) {
+        return !normalizeWorkspaceNameCandidate(draft && draft.workspaceName) && !lookupProjectMetadata(st.scopeKey.slice(12));
+      }
+      if (st.scopeKey.startsWith("conv:")) {
+        const tm = trajectoryMetaByCid.get(st.scopeKey.slice(5));
+        return Boolean(tm && !tm.isOutsideProject && tm.projectId && !tm.workspaceName && !lookupProjectMetadata(tm.projectId));
+      }
+      return false;
+    });
+    if (needsProjectsCache && projectsCacheFetchedAt === 0) {
+      refreshProjectsCacheIfNeeded(false, { allowWithoutActiveProject: true });
+    }
+    const enrichedItems = items.map((entry) => {
+      const { st, draft, text, atts } = entry;
+      const sk = st.scopeKey;
+      const scopeLabel = sk.startsWith("session:") ? T.scopeSession : (sk.startsWith("new:") ? T.scopeNew : T.scopeConv);
+      const cleanPreview = stripRawMentionSentinelText(text);
+      const previewText = cleanPreview.trim() || (atts.length > 0 ? T.attachmentsOnly : scopeLabel);
+      const meta = resolveDraftCardMeta(st, draft, previewText);
+      return { ...entry, scopeLabel, previewText, meta };
+    });
+    const popSig = activeCid + "::" + enrichedItems.map(({ st, text, atts, meta }) => {
       const targetCid = st.scopeKey.startsWith("conv:") ? st.scopeKey.slice(5) : "";
       const openFlag = (targetCid && canOpenConversation(targetCid, activeCid)) ? "1" : "0";
-      return `${st.scopeKey}@${st.rev}@${st.updatedAtMs}@${text.length}@${attachmentsSignature(atts)}@${openFlag}`;
+      return `${st.scopeKey}@${st.rev}@${st.updatedAtMs}@${text.length}@${attachmentsSignature(atts)}@${openFlag}@${meta.isIndividual ? "1" : "0"}@${meta.workspaceLabel}@${meta.convTitle}`;
     }).join("||");
     if (pop.dataset.renderSig === popSig) return;
     pop.dataset.renderSig = popSig;
     pop.innerHTML = `
       <div class="mgy-dr-pop-hdr">
-        <span class="mgy-dr-pop-title">${ICONS.inbox}<span>${esc(T.inboxTitle)}</span><span class="mgy-dr-badge">${esc(T.inboxCount(items.length))}</span></span>
+        <span class="mgy-dr-pop-title">${ICONS.inbox}<span>${esc(T.inboxTitle)}</span><span class="mgy-dr-badge">${esc(T.inboxCount(enrichedItems.length))}</span></span>
         <span style="display:inline-flex;align-items:center;gap:2px;">
           <button type="button" class="mgy-dr-icon-btn" data-dr-refresh title="${esc(T.refresh)}">${ICONS.refresh}</button>
           <button type="button" class="mgy-dr-icon-btn" data-dr-close title="${esc(T.close)}">${ICONS.close}</button>
         </span>
       </div>
       <div class="mgy-dr-pop-list">
-        ${items.map(({ st, draft, text, atts }) => {
+        ${enrichedItems.map(({ st, draft, atts, scopeLabel, previewText, meta }) => {
           const sk = st.scopeKey;
-          const scopeLabel = sk.startsWith("session:") ? T.scopeSession : (sk.startsWith("new:") ? T.scopeNew : T.scopeConv);
           const devLabel = (draft && draft.updatedByDeviceLabel) || "";
           const rel = fmtRelTime(st.updatedAtMs);
-          const cleanDraftTitle = sanitizeDraftTitleLine(draft && draft.title);
-          const subTitle = cleanDraftTitle || (draft && draft.workspaceName) || (sk.startsWith("conv:") ? sk.slice(5, 13) : "");
-          const cleanPreview = stripRawMentionSentinelText(text);
-          const previewText = cleanPreview.trim() || (atts.length > 0 ? T.attachmentsOnly : scopeLabel);
           const targetCid = sk.startsWith("conv:") ? sk.slice(5) : "";
           const canOpen = Boolean(targetCid) && canOpenConversation(targetCid, activeCid);
           const attHtml = atts.length > 0 ? `
             <div class="mgy-dr-card-atts">
               ${atts.slice(0, 4).map((a) => isImageAttachment(a)
                 ? `<img class="mgy-dr-mini-thumb" src="${ATTACHMENTS_ENDPOINT}/${encodeURIComponent(a.attachmentId)}?preview=thumb" alt="${esc(a.filename)}" title="${esc(a.filename)}" />`
-                : `<span class="mgy-dr-mini-file" title="${esc(a.filename)}">${ICONS.file}<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(a.filename)}</span></span>`
+                : `<span class="mgy-dr-mini-file" title="${esc(a.filename)}">${ICONS.file}<span dir="ltr" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(a.filename)}</span></span>`
               ).join("")}
               ${atts.length > 4 ? `<span class="mgy-dr-pill neutral">+${atts.length - 4}</span>` : ""}
             </div>` : "";
@@ -263,10 +471,16 @@
               <div class="mgy-dr-card-top">
                 <span class="mgy-dr-pill">${esc(scopeLabel)}</span>
                 ${devLabel ? `<span class="mgy-dr-pill neutral">${esc(devLabel)}</span>` : ""}
-                ${subTitle ? `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;">${esc(subTitle)}</span>` : ""}
-                ${rel ? `<span style="margin-inline-start:auto;flex-shrink:0;">${esc(rel)}</span>` : ""}
+                ${rel ? `<span class="mgy-dr-card-time">${esc(rel)}</span>` : ""}
               </div>
-              <div class="mgy-dr-card-text">${esc(previewText)}</div>
+              <div class="mgy-dr-card-ctx">
+                <span class="mgy-dr-ws-pill${meta.isIndividual ? " is-individual" : ""}" data-dr-workspace="${meta.isIndividual ? "individual" : "project"}" title="${esc(meta.workspaceTooltip)}">
+                  <span class="mgy-dr-ws-ico" aria-hidden="true">${meta.isIndividual ? ICONS.chat : ICONS.folder}</span>
+                  <span class="mgy-dr-ws-name" dir="auto">${esc(meta.workspaceLabel)}</span>
+                </span>
+                ${meta.convTitle ? `<span class="mgy-dr-conv-title" dir="auto" title="${esc(meta.convTitle)}">${esc(meta.convTitle)}</span>` : ""}
+              </div>
+              <div class="mgy-dr-card-text" dir="auto">${esc(previewText)}</div>
               ${attHtml}
               <div class="mgy-dr-card-actions">
                 <button type="button" class="mgy-dr-btn primary" data-dr-resume="${esc(sk)}">${ICONS.arrowDownLeft}<span>${esc(T.resumeBtn)}</span></button>
@@ -283,6 +497,7 @@
     if (refBtn) refBtn.addEventListener("click", () => {
       pullDraftsFromGateway({ initial: false });
       refreshReachableConversations(true);
+      refreshProjectsCacheIfNeeded(true, { allowWithoutActiveProject: true });
     });
     const clsBtn = pop.querySelector("[data-dr-close]");
     if (clsBtn) clsBtn.addEventListener("click", () => { inboxPopoverOpen = false; renderInboxBadgeAndPopover(); });
@@ -643,9 +858,10 @@
     }
 
     bar.style.display = "flex";
+    const resumedMeta = resumedScope ? resolveDraftCardMeta(st, st && st.serverDraft, st && st.text) : null;
     const resumedTitle = sanitizeDraftTitleLine(st && st.serverDraft && st.serverDraft.title);
     const resumedLabel = resumedScope
-      ? (resumedTitle || (st && st.serverDraft && st.serverDraft.workspaceName) || resumedScope.replace(/^(session|new):/, ""))
+      ? ((resumedMeta && !resumedMeta.isIndividual ? resumedMeta.workspaceLabel : "") || resumedTitle || (resumedMeta ? resumedMeta.workspaceLabel : "") || resumedScope.replace(/^(session|new):/, ""))
       : "";
     const barSig = `${activeScope}::${resumedScope}::${resumedLabel}::${uploadingCount}::${attachmentsSignature(roamingAtts)}`;
     if (bar.dataset.renderSig === barSig) return;
@@ -1126,6 +1342,9 @@
     connectEventsSocket();
     // Kick off initial pull immediately (0ms delay) so authoritative Gateway draft hydrates
     // before any stale localStorage/Lexical edit can race, with an offline fallback timer.
+    if (getActiveProjectId()) {
+      refreshProjectsCacheIfNeeded(false);
+    }
     pullDraftsFromGateway({ initial: true });
     setTimeout(() => { initialBootPullDone = true; }, 2500);
 
@@ -1157,6 +1376,7 @@
       const text = String(st.text || "").trim();
       const atts = Array.isArray(st.attachments) ? st.attachments : [];
       if (!text && atts.length === 0) continue;
+      const resolvedMeta = resolveDraftCardMeta(st, st.serverDraft, text);
       byScope.set(st.scopeKey, {
         scopeKey: st.scopeKey,
         cascadeId: st.scopeKey.startsWith("conv:") ? st.scopeKey.slice(5) : "",
@@ -1164,7 +1384,7 @@
         attachmentCount: atts.length,
         updatedAtMs: Number(st.updatedAtMs || (st.serverDraft && st.serverDraft.updatedAtMs) || 0) || Date.now(),
         deviceLabel: String(st.updatedByDeviceLabel || (st.serverDraft && st.serverDraft.updatedByDeviceLabel) || DEVICE_LABEL),
-        workspaceName: String(st.workspaceName || (st.serverDraft && st.serverDraft.workspaceName) || ""),
+        workspaceName: resolvedMeta.workspaceName || "",
         title: String(st.title || (st.serverDraft && st.serverDraft.title) || ""),
       });
     }
@@ -1181,6 +1401,7 @@
           const txt = extractPlainTextFromLexical(entry.editorStateJson).trim();
           const mediaCount = Array.isArray(entry.media) ? entry.media.length : 0;
           if (!txt && mediaCount === 0) continue;
+          const localProjMeta = sk.startsWith("new:project:") ? lookupProjectMetadata(sk.slice(12)) : null;
           byScope.set(sk, {
             scopeKey: sk,
             cascadeId: sk.startsWith("conv:") ? sk.slice(5) : "",
@@ -1188,13 +1409,130 @@
             attachmentCount: mediaCount,
             updatedAtMs: Date.now(),
             deviceLabel: DEVICE_LABEL,
-            workspaceName: "",
+            workspaceName: (localProjMeta && localProjMeta.workspaceName) || "",
             title: "",
           });
         }
       }
     } catch (_) {}
     return Array.from(byScope.values()).sort((a, b) => (b.updatedAtMs || 0) - (a.updatedAtMs || 0));
+  }
+
+  function hasNonAutoContextMentions(editorStateJson) {
+    if (!isValidLexicalEditorState(editorStateJson)) return false;
+    let found = false;
+    const walk = (node) => {
+      if (found || !node || typeof node !== "object") return;
+      if (isContextScopeMentionNode(node) && !isAutoContextMentionNode(node)) {
+        const rawData = isPlainObject(node.data) ? node.data.data : null;
+        let parsedScope = null;
+        if (typeof rawData === "string" && rawData.trim()) {
+          try { parsedScope = JSON.parse(rawData); } catch (_) {}
+        } else if (isPlainObject(rawData)) {
+          parsedScope = rawData;
+        }
+        const scopeObj = isPlainObject(parsedScope && parsedScope.scopeItem) ? parsedScope.scopeItem : parsedScope;
+        const isSlash = Boolean(scopeObj && (isPlainObject(scopeObj.slashCommand) || isPlainObject(scopeObj.slash_command)));
+        if (!isSlash) {
+          found = true;
+          return;
+        }
+      }
+      if (Array.isArray(node.children)) {
+        for (let i = 0; i < node.children.length; i++) {
+          walk(node.children[i]);
+          if (found) return;
+        }
+      }
+    };
+    walk(editorStateJson.root);
+    return found;
+  }
+
+  function captureComposerForSchedule(cascadeId) {
+    const cid = String(cascadeId || getActiveCascadeId() || "").trim();
+    const activeLk = cid || getActiveLocalKey();
+    const resumed = cid ? (resumedScopeByLocalKey.get(cid) || "") : "";
+    const scopeKey = resumed || (cid ? ("conv:" + cid) : getActiveEffectiveScopeKey());
+    const snap = readLiveEditorSnapshot();
+    const text = snap ? String(snap.text || "").trim() : "";
+    const hasContextMentions = Boolean(snap && hasNonAutoContextMentions(snap.editorStateJson));
+
+    const st = scopeKey ? scopeStates.get(scopeKey) : null;
+    const syncedAttachments = (st && !st.deleted && Array.isArray(st.attachments))
+      ? st.attachments.map((a) => ({
+          attachmentId: String(a.attachmentId || "").toLowerCase(),
+          kind: String(a.kind || "").toLowerCase(),
+          filename: String(a.filename || a.attachmentId || "").trim(),
+          mimeType: String(a.mimeType || "").trim(),
+          sizeBytes: Number(a.sizeBytes || 0) || 0,
+        })).filter((a) => /^[0-9a-f]{16}$/.test(a.attachmentId))
+      : [];
+
+    let hasUnsyncedNativeAttachments = false;
+    try {
+      const comp = findComposerContainer();
+      const nativeEls = (comp && typeof comp.querySelectorAll === "function")
+        ? Array.from(comp.querySelectorAll('[data-testid="input-attachment"]'))
+        : [];
+      if (nativeEls.length > 0) {
+        const reconciled = reconcileNativeDisplayedAttachments(scopeKey, syncedAttachments);
+        if (reconciled.matchedIds.size < nativeEls.length) {
+          hasUnsyncedNativeAttachments = true;
+        }
+      }
+      if (!hasUnsyncedNativeAttachments && activeLk) {
+        const localShas = collectLocalStorageMediaShas(activeLk);
+        if (localShas.size > 0) {
+          const syncedShas = new Set(
+            ((st && !st.deleted && Array.isArray(st.attachments)) ? st.attachments : [])
+              .map((a) => String(a && a.sha256 || "").toLowerCase())
+              .filter(Boolean)
+          );
+          for (const sha of localShas) {
+            if (!syncedShas.has(sha)) {
+              hasUnsyncedNativeAttachments = true;
+              break;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+
+    return {
+      cascadeId: cid,
+      scopeKey,
+      text,
+      syncedAttachments,
+      hasUnsyncedNativeAttachments,
+      hasContextMentions,
+    };
+  }
+
+  function clearComposerAfterScheduled(cascadeId, scopeKeyOverride) {
+    const cid = String(cascadeId || getActiveCascadeId() || "").trim();
+    const activeLk = cid || getActiveLocalKey();
+    const resumed = cid ? (resumedScopeByLocalKey.get(cid) || "") : "";
+    const candidateScopes = [];
+    const pushScope = (s) => {
+      const clean = String(s || "").trim();
+      if (clean && !candidateScopes.includes(clean)) candidateScopes.push(clean);
+    };
+    pushScope(scopeKeyOverride);
+    pushScope(resumed);
+    if (cid) pushScope("conv:" + cid);
+
+    if (candidateScopes.length > 0) {
+      markScopesSentLocally(candidateScopes, activeLk, resumed, false, false);
+    }
+    if (cid) {
+      try { writeLocalDraftEntry(cid, null); } catch (_) {}
+    }
+    if (!cid || getActiveCascadeId() === cid) {
+      applyTextToLiveEditor("", { userInitiated: true, keepFocus: false });
+    }
+    renderAllUI();
+    return true;
   }
 
   // Expose testable helpers on window.__MGY_DESKTOP_DRAFTS__
@@ -1221,6 +1559,8 @@
       reconcileNativeDisplayedAttachments,
       removeAttachmentFromScope,
       getScopeState,
+      captureComposerForSchedule,
+      clearComposerAfterScheduled,
       refresh: () => pullDraftsFromGateway({ initial: false }),
       flush: () => flushAllDirtyScopes(false),
       getScopes: () => Array.from(scopeStates.values()),
@@ -1228,8 +1568,21 @@
       resumeDraft: resumeRemoteDraftIntoComposer,
       deleteDraft: deleteRemoteDraft,
       navigateToConversation,
+      navigateToHomeRoute,
+      buildHomeRouteUrl,
+      findProjectIdForMeta,
       canOpenConversation,
       refreshReachableConversations,
+      refreshProjectsCache: (force) => refreshProjectsCacheIfNeeded(Boolean(force), { allowWithoutActiveProject: true }),
+      resolveDraftCardMeta,
+      openInboxPopover: () => {
+        inboxPopoverOpen = true;
+        renderInboxBadgeAndPopover();
+      },
+      closeInboxPopover: () => {
+        inboxPopoverOpen = false;
+        renderInboxBadgeAndPopover();
+      },
     };
   } catch (_) {}
 

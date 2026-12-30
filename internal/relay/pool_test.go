@@ -1150,3 +1150,251 @@ func TestShouldMigrateUnderSevereCongestion(t *testing.T) {
 		t.Fatalf("expected emergency fallback to migrate back to zero-loss primary direct node even while busy")
 	}
 }
+
+func TestSortProbeResults_PermutationInvariantAndBoundedTieBreak(t *testing.T) {
+	base := []nodeProbeResult{
+		{node: NodeConfig{ID: "n0", Priority: 10}, rtt: 120 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 0},
+		{node: NodeConfig{ID: "n1", Priority: 10}, rtt: 110 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 1},
+		{node: NodeConfig{ID: "n2", Priority: 10}, rtt: 100 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 2},
+		{node: NodeConfig{ID: "n3", Priority: 10}, rtt: 90 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 3},
+	}
+
+	// Generate all 4! = 24 permutations to simulate arbitrary concurrent arrival order from probeNodeGroup.
+	var perms [][]int
+	var gen func(cur []int, used uint8)
+	gen = func(cur []int, used uint8) {
+		if len(cur) == len(base) {
+			cp := append([]int(nil), cur...)
+			perms = append(perms, cp)
+			return
+		}
+		for i := 0; i < len(base); i++ {
+			if used&(1<<i) != 0 {
+				continue
+			}
+			gen(append(cur, i), used|(1<<i))
+		}
+	}
+	gen(nil, 0)
+
+	minRTT := 90 * time.Millisecond
+	var wantOrder []string
+	for _, p := range perms {
+		in := make([]nodeProbeResult, len(base))
+		for i, k := range p {
+			in[i] = base[k]
+		}
+		sortProbeResults(in)
+		if in[0].node.ID != "n2" {
+			t.Fatalf("perm %v: expected winner n2 (100ms, smallest idx within 15ms of 90ms), got %s (%v)", p, in[0].node.ID, in[0].rtt)
+		}
+		if in[0].rtt > minRTT+15*time.Millisecond {
+			t.Fatalf("perm %v: winner %s (%v) exceeds minRTT+15ms (%v)", p, in[0].node.ID, in[0].rtt, minRTT+15*time.Millisecond)
+		}
+		gotOrder := make([]string, len(in))
+		for i, r := range in {
+			gotOrder[i] = r.node.ID
+		}
+		if wantOrder == nil {
+			wantOrder = gotOrder
+		} else {
+			for i := range wantOrder {
+				if gotOrder[i] != wantOrder[i] {
+					t.Fatalf("perm %v: output order %v differs from canonical order %v", p, gotOrder, wantOrder)
+				}
+			}
+		}
+	}
+
+	// Tie-break boundary: exact 15ms difference respects Dispatcher idx order; 16ms picks faster node.
+	tie15 := []nodeProbeResult{
+		{node: NodeConfig{ID: "faster-idx1", Priority: 10}, rtt: 50 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 1},
+		{node: NodeConfig{ID: "pref-idx0", Priority: 10}, rtt: 65 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 0},
+	}
+	sortProbeResults(tie15)
+	if tie15[0].node.ID != "pref-idx0" {
+		t.Fatalf("expected 15ms tie to keep Dispatcher-preferred idx 0, got %s", tie15[0].node.ID)
+	}
+
+	over15 := []nodeProbeResult{
+		{node: NodeConfig{ID: "pref-idx0", Priority: 10}, rtt: 66 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 0},
+		{node: NodeConfig{ID: "faster-idx1", Priority: 10}, rtt: 50 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 1},
+	}
+	sortProbeResults(over15)
+	if over15[0].node.ID != "faster-idx1" {
+		t.Fatalf("expected 16ms faster node to beat idx 0, got %s", over15[0].node.ID)
+	}
+
+	// Tier isolation: tie-break promotion must never pull in a fallback or severely lossy node.
+	mixed := []nodeProbeResult{
+		{node: NodeConfig{ID: "fallback-fast", Priority: 999}, rtt: 20 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 0},
+		{node: NodeConfig{ID: "lossy-fast", Priority: 10}, rtt: 30 * time.Millisecond, successes: 1, attempts: 3, ok: true, idx: 1},
+		{node: NodeConfig{ID: "primary-healthy", Priority: 10}, rtt: 80 * time.Millisecond, successes: 3, attempts: 3, ok: true, idx: 2},
+	}
+	sortProbeResults(mixed)
+	if mixed[0].node.ID != "primary-healthy" {
+		t.Fatalf("expected healthy primary node to win over fallback and lossy peers, got %s", mixed[0].node.ID)
+	}
+}
+
+func TestPoolProvider_Auth401TriggersImmediateTokenRefreshAndCooldown(t *testing.T) {
+	oldSecret := "old-lax-secret-0123456789abcdef0123"
+	newSecret := "new-sg4-secret-fedcba9876543210fedc"
+
+	srv, err := NewServer(ServerConfig{
+		SigningSecret:   newSecret,
+		ControlHosts:    []string{"relay.multigravity.app"},
+		AllowedSuffixes: []string{".jiuge.space"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Host = "relay.multigravity.app"
+		srv.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	claims := TokenClaims{
+		Version:   1,
+		ShortID:   "a1b2c3d4",
+		OwnerHash: "0123456789abcdef0123456789abcdef",
+		Domain:    "r-a1b2c3d4.jiuge.space",
+		Region:    "global",
+		IssuedAt:  time.Now().Unix(),
+	}
+	staleTok, err := SignToken(oldSecret, claims)
+	if err != nil {
+		t.Fatalf("SignToken stale: %v", err)
+	}
+	freshTok, err := SignToken(newSecret, claims)
+	if err != nil {
+		t.Fatalf("SignToken fresh: %v", err)
+	}
+
+	wsEndpoint := "ws" + strings.TrimPrefix(ts.URL, "http") + TunnelUpgradePath
+	healthURL := ts.URL + "/healthz"
+
+	var refreshCalls atomic.Int32
+	connectedCh := make(chan NodeConfig, 2)
+	ln := NewStreamListener()
+	defer ln.Close()
+
+	pool, err := NewPoolProvider(PoolConfig{
+		Nodes: []NodeConfig{{
+			ID:        "lax-cf",
+			Region:    "global",
+			Priority:  999,
+			Endpoint:  wsEndpoint,
+			HealthURL: healthURL,
+			Subdomain: "r-a1b2c3d4.jiuge.space",
+			URL:       "https://r-a1b2c3d4.jiuge.space",
+			Token:     staleTok,
+		}},
+		Listener:            ln,
+		ConnsPerNode:        1,
+		RefreshInterval:     6 * time.Hour,
+		AuthRefreshCooldown: 5 * time.Second,
+		RefreshFunc: func(ctx context.Context) ([]NodeConfig, error) {
+			refreshCalls.Add(1)
+			// Simulate cutover where lax-cf was replaced by sg4-cf sharing the same endpoint.
+			return []NodeConfig{{
+				ID:        "sg4-cf",
+				Region:    "global",
+				Priority:  999,
+				Endpoint:  wsEndpoint,
+				HealthURL: healthURL,
+				Subdomain: "r-a1b2c3d4.jiuge.space",
+				URL:       "https://r-a1b2c3d4.jiuge.space",
+				Token:     freshTok,
+			}}, nil
+		},
+		OnConnected: func(node NodeConfig) {
+			select {
+			case connectedCh <- node:
+			default:
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPoolProvider: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := pool.Start(ctx); err != nil {
+		t.Fatalf("pool.Start: %v", err)
+	}
+	defer pool.Stop()
+
+	select {
+	case node := <-connectedCh:
+		if node.ID != "sg4-cf" {
+			t.Fatalf("expected connected node sg4-cf after 401 refresh, got %s", node.ID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for 401-triggered refresh and reconnect (refreshCalls=%d)", refreshCalls.Load())
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 reactive refresh call, got %d", got)
+	}
+
+	// Verify cooldown prevents refresh storms when server persistently returns 401.
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/healthz" {
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"status":"ok"}`)
+			return
+		}
+		http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
+	}))
+	defer rejectSrv.Close()
+
+	var stormCalls atomic.Int32
+	ln2 := NewStreamListener()
+	defer ln2.Close()
+	pool2, err := NewPoolProvider(PoolConfig{
+		Nodes: []NodeConfig{{
+			ID:        "sg4-cf",
+			Region:    "global",
+			Priority:  999,
+			Endpoint:  "ws" + strings.TrimPrefix(rejectSrv.URL, "http") + TunnelUpgradePath,
+			HealthURL: rejectSrv.URL + "/healthz",
+			Subdomain: "r-a1b2c3d4.jiuge.space",
+			URL:       "https://r-a1b2c3d4.jiuge.space",
+			Token:     staleTok,
+		}},
+		Listener:            ln2,
+		ConnsPerNode:        1,
+		RefreshInterval:     6 * time.Hour,
+		AuthRefreshCooldown: 10 * time.Second,
+		RefreshFunc: func(ctx context.Context) ([]NodeConfig, error) {
+			stormCalls.Add(1)
+			return []NodeConfig{{
+				ID:        "sg4-cf",
+				Region:    "global",
+				Priority:  999,
+				Endpoint:  "ws" + strings.TrimPrefix(rejectSrv.URL, "http") + TunnelUpgradePath,
+				HealthURL: rejectSrv.URL + "/healthz",
+				Subdomain: "r-a1b2c3d4.jiuge.space",
+				URL:       "https://r-a1b2c3d4.jiuge.space",
+				Token:     staleTok,
+			}}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewPoolProvider pool2: %v", err)
+	}
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	defer cancel2()
+	if err := pool2.Start(ctx2); err != nil {
+		t.Fatalf("pool2.Start: %v", err)
+	}
+	time.Sleep(1500 * time.Millisecond)
+	pool2.Stop()
+	if got := stormCalls.Load(); got != 1 {
+		t.Fatalf("expected cooldown to cap 401 refreshes to 1, got %d", got)
+	}
+}

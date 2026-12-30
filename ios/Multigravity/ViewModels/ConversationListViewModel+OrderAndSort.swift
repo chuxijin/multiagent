@@ -5,9 +5,11 @@ import QuartzCore
 import SwiftUI
 
 extension ConversationListViewModel {
+    public static let pinnedConversationsSectionID = "pinned:conversations"
+
     func reorderablePeers(of item: ConversationItem) -> [ConversationItem] {
         Self.groupConversationsWithBranches(visibleConversations).map(\.root).filter {
-            !$0.isDraft && $0.manualFolderID == item.manualFolderID && $0.isPinned == item.isPinned
+            !$0.isDraft && !$0.isArchived && $0.isPinned == item.isPinned && (item.isPinned || $0.manualFolderID == item.manualFolderID)
         }
     }
 
@@ -183,7 +185,10 @@ extension ConversationListViewModel {
     }
 
     static func isNonProjectGroupID(_ folderID: String) -> Bool {
-        folderID.hasPrefix("status:") || folderID.hasPrefix("env:") || folderID.hasPrefix("repo:")
+        folderID == pinnedConversationsSectionID
+            || folderID.hasPrefix("status:")
+            || folderID.hasPrefix("env:")
+            || folderID.hasPrefix("repo:")
     }
 
     func orderedPinnedFolderIDs() -> [String] {
@@ -207,6 +212,7 @@ extension ConversationListViewModel {
     }
 
     func savePinnedConversationOrder(syncRemote: Bool = true) {
+        manualOrderRevision &+= 1
         UserDefaults.standard.set(pinnedConversationOrder, forKey: pinnedConversationOrderStorageKey)
         if syncRemote {
             schedulePushConversationOrderPrefsToGateway(fields: [.pinnedConversationOrder])
@@ -236,7 +242,11 @@ extension ConversationListViewModel {
             ifUnsetOnly: ifUnsetOnly ? true : nil
         )
         if fields.contains(.orderMode) {
-            patch.orderMode = settings.conversationListOrder == .creationTime ? "creation" : "activity"
+            switch settings.conversationListOrder {
+            case .creationTime: patch.orderMode = "creation"
+            case .lastPrompt: patch.orderMode = "last_prompt"
+            case .recentActivity: patch.orderMode = "activity"
+            }
         }
         if fields.contains(.folderOrderAnchored) {
             patch.folderOrderAnchored = folderOrderAnchored
@@ -366,7 +376,7 @@ extension ConversationListViewModel {
         if remoteRev == 0 && remoteUpdated == 0 {
             // Gateway has never persisted unified order yet; if iOS has custom preferences, seed gateway once
             let localRanks = manualOrder.filter { $0.key != "__flat__" && !$0.value.isEmpty }
-            if settings.conversationListOrder == .creationTime || folderOrderAnchored || !pinnedFolderIDs.isEmpty || !customFolderOrder.isEmpty || !pinnedConversationOrder.isEmpty || !localRanks.isEmpty {
+            if settings.conversationListOrder != .recentActivity || folderOrderAnchored || !pinnedFolderIDs.isEmpty || !customFolderOrder.isEmpty || !pinnedConversationOrder.isEmpty || !localRanks.isEmpty {
                 schedulePushConversationOrderPrefsToGateway(fields: .all, ifUnsetOnly: true)
             }
             return
@@ -393,7 +403,16 @@ extension ConversationListViewModel {
 
         var anyChanged = false
         if !excluding.contains(.orderMode) {
-            let targetOrder: AppSettings.ConversationListOrder = (remote.orderMode.lowercased() == "creation") ? .creationTime : .recentActivity
+            let normalizedMode = remote.orderMode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let targetOrder: AppSettings.ConversationListOrder
+            switch normalizedMode {
+            case "creation", "manual", "created", "creation_time", "custom":
+                targetOrder = .creationTime
+            case "last_prompt", "last_user_prompt", "lastprompt", "prompt":
+                targetOrder = .lastPrompt
+            default:
+                targetOrder = .recentActivity
+            }
             if settings.conversationListOrder != targetOrder {
                 settings.conversationListOrder = targetOrder
                 anyChanged = true
@@ -460,21 +479,21 @@ extension ConversationListViewModel {
     }
 
     public func canMoveConversation(_ item: ConversationItem, down: Bool) -> Bool {
-        guard canReorderConversations, !item.isDraft else { return false }
+        guard canReorderConversation(item), !item.isDraft else { return false }
         let peers = reorderablePeers(of: item)
         guard let index = peers.firstIndex(where: { $0.id == item.id }) else { return false }
         return peers.indices.contains(index + (down ? 1 : -1))
     }
 
     public func canMoveConversationToTop(_ item: ConversationItem) -> Bool {
-        guard canReorderConversations, !item.isDraft else { return false }
+        guard canReorderConversation(item), !item.isDraft else { return false }
         let peers = reorderablePeers(of: item)
         guard let index = peers.firstIndex(where: { $0.id == item.id }) else { return false }
         return index > 0
     }
 
     func moveConversation(_ item: ConversationItem, down: Bool) {
-        guard canReorderConversations else { return }
+        guard canReorderConversation(item) else { return }
         let peers = reorderablePeers(of: item)
         guard let index = peers.firstIndex(where: { $0.id == item.id }) else { return }
         let neighbor = index + (down ? 1 : -1)
@@ -483,7 +502,7 @@ extension ConversationListViewModel {
     }
 
     public func moveConversationToTop(_ item: ConversationItem) {
-        guard canReorderConversations, !item.isDraft else { return }
+        guard canReorderConversation(item), !item.isDraft else { return }
         let peers = reorderablePeers(of: item)
         guard let first = peers.first, first.id != item.id else { return }
         moveConversation(item.id, relativeTo: first, after: false, gatewayEpoch: GatewayRuntimeState.shared.epoch)
@@ -516,6 +535,11 @@ extension ConversationListViewModel {
             pinnedConversationOrder = ConversationManualOrder.merging(order, into: pinnedConversationOrder)
             savePinnedConversationOrder(syncRemote: false)
             changedFields.insert(.pinnedConversationOrder)
+            if animated {
+                withAnimation(.snappy) { refreshConversationOrder() }
+            } else {
+                refreshConversationOrder()
+            }
         } else {
             var ranks = manualOrder
             ranks[target.manualFolderID] = ConversationManualOrder.merging(
@@ -523,14 +547,14 @@ extension ConversationListViewModel {
             )
             saveManualOrder(ranks)
             changedFields.insert(.customConversationOrder)
-        }
-        if settings.conversationListOrder != .creationTime {
-            settings.conversationListOrder = .creationTime
-            changedFields.insert(.orderMode)
-        } else if animated {
-            withAnimation(.snappy) { refreshConversationOrder() }
-        } else {
-            refreshConversationOrder()
+            if settings.conversationListOrder != .creationTime {
+                settings.conversationListOrder = .creationTime
+                changedFields.insert(.orderMode)
+            } else if animated {
+                withAnimation(.snappy) { refreshConversationOrder() }
+            } else {
+                refreshConversationOrder()
+            }
         }
         schedulePushConversationOrderPrefsToGateway(fields: changedFields)
         return true
@@ -550,7 +574,13 @@ extension ConversationListViewModel {
         _ items: [ConversationItem],
         sortOrder: AppSettings.ConversationSortOrder
     ) -> [ConversationItem] {
-        sortItems(items, order: sortOrder == .created ? .creationTime : .recentActivity, manualRanks: [:], pinnedOrder: [])
+        let mapped: AppSettings.ConversationListOrder
+        switch sortOrder {
+        case .created: mapped = .creationTime
+        case .lastPrompt: mapped = .lastPrompt
+        case .recent: mapped = .recentActivity
+        }
+        return sortItems(items, order: mapped, manualRanks: [:], pinnedOrder: [])
     }
 
     static func isActivelyWorking(_ item: ConversationItem) -> Bool {
@@ -627,7 +657,11 @@ extension ConversationListViewModel {
         guard items.count > 1 else { return items }
         let groups = groupForSorting(items)
         let pinnedRank = Dictionary(pinnedOrder.enumerated().map { ($0.element, $0.offset) }, uniquingKeysWith: { first, _ in first })
-        let isCreation = order != .recentActivity
+        let isCreation = order == .creationTime
+        let isLastPrompt = order == .lastPrompt
+        func activityDate(for item: ConversationItem) -> Date {
+            isLastPrompt ? item.serverLastUserInputAt : item.serverLastModified
+        }
 
         struct SortableGroup {
             let root: ConversationItem
@@ -653,6 +687,9 @@ extension ConversationListViewModel {
                     let aWorking = isActivelyWorking(a)
                     let bWorking = isActivelyWorking(b)
                     if aWorking != bWorking { return aWorking }
+                    let aTime = activityDate(for: a)
+                    let bTime = activityDate(for: b)
+                    if aTime != bTime { return aTime > bTime }
                     let aMod = a.serverLastModified
                     let bMod = b.serverLastModified
                     return aMod == bMod ? a.id < b.id : aMod > bMod
@@ -663,7 +700,7 @@ extension ConversationListViewModel {
 
             let hasAction = group.root.status.needsAction || sortedBranches.contains(where: { $0.status.needsAction })
             let isWorking = isActivelyWorking(group.root) || sortedBranches.contains(where: { isActivelyWorking($0) })
-            let latestActivityAt = sortedBranches.reduce(group.root.serverLastModified) { max($0, $1.serverLastModified) }
+            let latestActivityAt = sortedBranches.reduce(activityDate(for: group.root)) { max($0, activityDate(for: $1)) }
             return SortableGroup(
                 root: group.root,
                 branches: sortedBranches,

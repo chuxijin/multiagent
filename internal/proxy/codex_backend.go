@@ -98,7 +98,7 @@ func nextEngineRev() int64 {
 
 func getCodexClient() *codex.Client {
 	codexOnce.Do(func() {
-		codexClient = codex.NewClient()
+		codexClient = codex.NewFederatedClient()
 		codexClient.Start()
 		go watchCodexCacheInvalidation(codexClient)
 	})
@@ -341,11 +341,20 @@ func (p *Proxy) handleCodexStatus(w http.ResponseWriter, r *http.Request, c *cod
 		Timestamp:      time.Now(),
 	}
 	if connected && ep != nil {
+		scheme := ""
+		version := "codex-app-server"
+		if ep.Source != "" {
+			version += "/" + ep.Source
+		} else if ep.SocketPath != "" {
+			scheme = "unix"
+			version = "codex-app-server/shared-desktop"
+		}
 		st.Upstream = &inspector.InstanceInfo{
 			PID:       ep.PID,
 			Port:      ep.Port,
+			Scheme:    scheme,
 			IsHealthy: true,
-			Version:   "codex-app-server",
+			Version:   version,
 		}
 	} else {
 		st.UpstreamReason = "codex_app_server_not_connected"
@@ -364,11 +373,18 @@ func (p *Proxy) handleCodexBootstrap(w http.ResponseWriter, r *http.Request, c *
 		"timestamp":       time.Now(),
 	}
 	if connected && ep != nil {
+		scheme := "ws"
+		version := "codex-app-server"
+		if ep.SocketPath != "" {
+			scheme = "unix"
+			version = "codex-app-server/shared-desktop"
+		}
 		status["upstream"] = map[string]any{
 			"pid":        ep.PID,
 			"port":       ep.Port,
+			"scheme":     scheme,
 			"is_healthy": true,
-			"version":    "codex-app-server",
+			"version":    version,
 		}
 	}
 	writeJSONResponse(w, http.StatusOK, map[string]any{

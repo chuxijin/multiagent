@@ -321,6 +321,12 @@ func buildRouterWithOptions(
 	}
 
 	// Wire ephemeral single-conversation guest share store into Proxy (and CLIProxy if present).
+	if maxTTL := config.GetShareMaxTTL(); maxTTL > 0 {
+		authStore.GuestShares().SetMaxTTL(maxTTL)
+	}
+	if maxTurns := config.GetShareMaxTurns(); maxTurns > 0 {
+		authStore.GuestShares().SetMaxTurns(maxTurns)
+	}
 	explicitShareBaseURL := config.GetShareBaseURL()
 	shareBaseURLFn := func(r *http.Request) string {
 		if explicitShareBaseURL != "" {
@@ -490,6 +496,56 @@ func buildRouterWithOptions(
 				_ = store.UpdateGatewayLabel(deviceID, req.ShowGatewayLabel, req.GatewayLabel)
 			}
 
+			if tokenType == "live_activity_update" {
+				if la := sink.LiveActivity(); la != nil && strings.TrimSpace(req.CascadeID) != "" {
+					cid := strings.TrimSpace(req.CascadeID)
+					devID := deviceID
+					tok := pushToken
+					cliP := opts.CLIProxy
+					la.ScheduleReconcileLateUpdateToken(
+						opts.ShutdownCtx,
+						devID,
+						cid,
+						tok,
+						func(reconcileCtx context.Context, id string) (*proxy.TrajectoryDetails, error) {
+							var (
+								owner   *proxy.Proxy
+								details *proxy.TrajectoryDetails
+								err     error
+							)
+							if p != nil {
+								details, err = p.FetchTrajectoryDetailsContext(reconcileCtx, id, 250*time.Millisecond)
+								if err == nil && details != nil {
+									owner = p
+								}
+							}
+							if owner == nil && cliP != nil {
+								details, err = cliP.FetchTrajectoryDetailsContext(reconcileCtx, id, 250*time.Millisecond)
+								if err == nil && details != nil {
+									owner = cliP
+								}
+							}
+							if owner == nil || details == nil {
+								return details, err
+							}
+							if !details.HasRunningSubagents && owner.HasActiveSubagentOrSwarm(id, 2*time.Second) {
+								details.HasRunningSubagents = true
+							}
+							return details, nil
+						},
+						func(id string) bool {
+							if p != nil && len(p.PeekCachedPendingImmediateMessages(id)) > 0 {
+								return true
+							}
+							if cliP != nil && len(cliP.PeekCachedPendingImmediateMessages(id)) > 0 {
+								return true
+							}
+							return false
+						},
+					)
+				}
+			}
+
 			slog.Info(fmt.Sprintf("[PushToken] 📱 Registered %s %s token (%s)", apnsPlatform, tokenType, config.RedactFCMKey(pushToken)),
 				"device_id", deviceID, "env", req.APNSEnv)
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -516,7 +572,9 @@ func buildRouterWithOptions(
 			if tokenType != "preferences" {
 				cfg.FCMDeviceToken = pushToken
 				cfg.FCMEnabled = true
-				cfg.Enabled = true
+				if req.NotificationsEnabled == nil || *req.NotificationsEnabled {
+					cfg.Enabled = true
+				}
 			}
 			newNotif := notifier.NewNotifier(cfg)
 			gwID, gwName := p.GatewayIdentity()
@@ -543,6 +601,12 @@ func buildRouterWithOptions(
 		); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
+		}
+		if req.LiveActivitiesEnabled != nil {
+			if err := sink.UpdateFCMLiveActivitiesPreference(deviceID, req.LiveActivitiesEnabled); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 		}
 
 		respPlatform := strings.TrimSpace(req.Platform)
@@ -620,7 +684,9 @@ func buildRouterWithOptions(
 		updated.DesktopPresenceSupported = &supported
 		updated.DesktopForegroundSupported = &fgSupported
 		slog.Info("[PushPrefs] Updated notification alert preferences",
+			"task_approval", updated.TaskApproval,
 			"task_completion", updated.TaskCompletion,
+			"task_error", updated.TaskError,
 			"task_stall", updated.TaskStall,
 			"cache_miss", updated.CacheMiss,
 			"cache_miss_mode", updated.CacheMissMode,
@@ -1017,6 +1083,71 @@ func buildRouterWithOptions(
 		}
 		writeJSON(w, http.StatusOK, resp)
 	})
+	rootMux.HandleFunc("GET /api/v1/cockpit/quota-warmup", func(w http.ResponseWriter, r *http.Request) {
+		setJSONDeadline(w)
+		writeJSON(w, http.StatusOK, cockpit.GetQuotaWarmupResponse())
+	})
+	rootMux.HandleFunc("POST /api/v1/cockpit/quota-warmup", func(w http.ResponseWriter, r *http.Request) {
+		setJSONDeadline(w)
+		if rejectUnpairedLAN(w, r, "forbidden: pairing required to modify quota warmup settings") {
+			return
+		}
+		var patch cockpit.QuotaWarmupConfigPatch
+		if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&patch); err != nil {
+			writeGatewayAPIError(w, r, http.StatusBadRequest, "invalid_request", "api.err.invalid_request")
+			return
+		}
+		resp, err := cockpit.UpdateQuotaWarmupConfig(patch)
+		if err != nil {
+			slog.Warn("[QuotaWarmup] failed to update config", "err", err)
+			writeGatewayAPIError(w, r, http.StatusInternalServerError, "save_quota_warmup_failed", "api.err.save_auto_switch_failed")
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
+	rootMux.HandleFunc("POST /api/v1/cockpit/quota-warmup/trigger", func(w http.ResponseWriter, r *http.Request) {
+		if rejectUnpairedLAN(w, r, "forbidden: pairing required to trigger quota warmup") {
+			return
+		}
+		qp := activeQuotaProxy(p, opts.CLIProxy)
+		if qp == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+				"error": "Antigravity language server unavailable",
+				"code":  "UPSTREAM_UNAVAILABLE",
+			})
+			return
+		}
+		liveEmail, _, _ := qp.GetActiveUserStatus()
+		resp, err := cockpit.TriggerQuotaWarmupNow(r.Context(), cockpit.QuotaWarmupRuntime{
+			ExecuteWarmup: func(ctx context.Context, modelID string) (cockpit.QuotaWarmupExecResult, error) {
+				return qp.RunQuotaWarmup(ctx, modelID)
+			},
+			RefreshAfter: func(ctx context.Context) {
+				cockpit.InvalidateQuotaCache()
+				_, _, _, _ = fetchQuotaPanelSnapshot(qp, false)
+				qp.BroadcastQuotaChanged(liveEmail, cockpit.CurrentAccountEpoch(), "quota_warmup_manual")
+			},
+		})
+		if err != nil {
+			if errors.Is(err, cockpit.ErrQuotaWarmupAlreadyRunning) {
+				writeJSON(w, http.StatusConflict, map[string]string{
+					"error": err.Error(),
+					"code":  "WARMUP_ALREADY_RUNNING",
+				})
+				return
+			}
+			if errors.Is(err, cockpit.ErrQuotaWarmupUnavailable) {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+					"error": err.Error(),
+					"code":  "UPSTREAM_UNAVAILABLE",
+				})
+				return
+			}
+			writeJSON(w, http.StatusBadGateway, resp)
+			return
+		}
+		writeJSON(w, http.StatusOK, resp)
+	})
 
 	// Shared proxy, file, attachment, WebSocket, and ConnectRPC routes
 	registerProxyRoutes(rootMux, p)
@@ -1389,8 +1520,13 @@ func resolvePairedStreamDeviceID(r *http.Request, store *auth.AuthStore) string 
 		}
 		if r.URL != nil {
 			if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
-				if dev, ok := store.ValidateWSTicket(ticket); ok && dev != nil && strings.TrimSpace(dev.DeviceID) != "" {
-					return strings.TrimSpace(dev.DeviceID)
+				// Use non-destructive PeekWSTicketDevice instead of ValidateWSTicket:
+				// resolvePairedStreamDeviceID may be called multiple times for the same request
+				// (e.g., Hub.WrapHandler's LAN-restriction check followed by HandleEvents/bridgeWSToNode),
+				// and consuming the one-time ticket on the first call breaks WS device tracking
+				// and instant revocation teardown (DisconnectDevice).
+				if devID, ok := store.PeekWSTicketDevice(ticket); ok && strings.TrimSpace(devID) != "" {
+					return strings.TrimSpace(devID)
 				}
 			}
 		}

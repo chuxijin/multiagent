@@ -14,7 +14,7 @@ public struct ConversationListView: View {
     @State var isCompactSearchPresented: Bool = false
     @State var pendingSplitSearchFocus: Bool = false
     @State var splitSearchFocusTask: Task<Void, Never>? = nil
-    @State var swipedBranchChildId: String? = nil
+    @State var branchSwipeCoordinator = BranchChildSwipeCoordinator()
     @State var layoutGeometry = AdaptiveLayoutGeometry()
     @State var chatSessionStore = ChatSessionStore.shared
     @State var settings = AppSettings.shared
@@ -23,10 +23,20 @@ public struct ConversationListView: View {
     @State var settingsInitialDestination: SettingsInitialDestination? = nil
     @State var desktopWorkbenchTargetCascadeID: String? = nil
     @State var gatewaySwitchRefreshTask: Task<Void, Never>? = nil
+    @State var pendingControlDeepLinkTask: Task<Void, Never>? = nil
     @State var versionGuard = GatewayVersionGuard.shared
     @State var conversationDragState = ConversationOrderDragState()
+    enum AddHostSheetDismissAction {
+        case scan
+        case manual
+    }
+
     @State var showQRScanner = false
     @State var showManualInput = false
+    @State var showAddHostOnboardingSheet = false
+    @State var pendingAddHostSheetAction: AddHostSheetDismissAction? = nil
+    @State var showDemoDesktopSetupSheet = false
+    @State var showExitDemoAlert = false
     @State var showNewConversation = false
     @State var pendingCreatedConversation: ConversationItem? = nil
     @State var pendingChatLaunchActions: [String: HomeScreenQuickAction.ChatLaunchAction] = [:]
@@ -35,6 +45,11 @@ public struct ConversationListView: View {
     @State var accountQuotaInitialTab = 0
     @State var showBackgroundTasksSheet = false
     @State var showArchivedModalSheet = false
+    @State var showDuoNotificationCenter = false
+    @State var duoNotificationInitialFilter: DuoNotificationFilter = .all
+    @State var duoNotificationInitialHostGatewayId: String? = nil
+    @State var duoNotificationInitialHostLabel: String? = nil
+    @State var duoNotificationPresentationToken: UUID = UUID()
     @State var showSyncWarningTroubleshootSheet = false
     @State var syncWarningTroubleshootError: String? = nil
     @State var pendingOpenSettingsAfterSyncTroubleshoot = false
@@ -264,6 +279,14 @@ public struct ConversationListView: View {
             let tab = (notif.userInfo?["tab"] as? Int) ?? 0
             openAccountQuotaSheet(initialTab: tab)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .projectArchiveStateChanged)) { _ in
+            guard AppSettings.shared.isPaired else { return }
+            Task {
+                await viewModel.loadArchivedProjects()
+                _ = await ProjectCacheManager.shared.fetchAndCacheProjects()
+                await viewModel.fetchConversations(isBackgroundPoll: false)
+            }
+        }
     }
 
     var rootLayoutContent: some View {
@@ -286,9 +309,8 @@ public struct ConversationListView: View {
                     },
                     onEasterEggTap: handleEasterEggTap
                 )
-                // Keep the welcome page readable on wide screens.
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
+                // OnboardingGuideView constrains its own inner column width so the ambient glow spans full screen.
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if usesDesktopWorkbench {
                 DesktopWorkbenchView(
                     targetCascadeID: desktopWorkbenchTargetCascadeID,
@@ -537,27 +559,6 @@ public struct ConversationListView: View {
     }
     
     var selectedConversationID: String? { navigationPath.last?.id }
-    
-    /// Opens a conversation: replaces the detail on iPad, pushes on iPhone.
-    func compatBanner(_ text: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundColor(.red)
-                .padding(.top, 2)
-            Text(text)
-                .font(.system(size: 13.5))
-                .foregroundColor(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.red.opacity(0.35), lineWidth: 1))
-        .padding(.horizontal, 16)
-        .padding(.vertical, 6)
-    }
 
     var hardwareKeyboardShortcuts: some View {
         ZStack {
@@ -597,10 +598,9 @@ public struct ConversationListView: View {
     var listWithChrome: some View {
         pairedContentView
             .safeAreaInset(edge: .top, spacing: 0) {
-                // 升级自检：基础能力缺失时在首页顶部提示（任何状态下可见，包括加载失败）
-                if GatewayCompatStore.shared.compat.isIncompatible {
-                    compatBanner(GatewayCompatStore.shared.compat.bannerText)
-                }
+                // 升级自检：独立子视图隔离 GatewayCompatStore 观察，避免 /gateway/status 仅把
+                // checked 从 false 改为 true（横幅仍隐藏）时触发整个 ConversationListView / NavigationStack 重建。
+                GatewayCompatBannerInset()
             }
             .navigationTitle(resolvedHomeLargeTitle)
             .modifier(ConversationSearch(
@@ -611,7 +611,9 @@ public struct ConversationListView: View {
                 isSearchFocused: $isSplitSearchFocused,
                 isSearchPresented: $isCompactSearchPresented,
                 onBottomCapsuleAppear: handleSplitSearchFieldAppeared
-            ))
+            ) {
+                homeQuickViewMenuSplitCircleButton
+            })
             .onChange(of: viewModel.searchQuery) { _, newQuery in
                 // Defer side effects onto the next VSync so `.searchable` Liquid Glass `glassEffect()`
                 // never updates twice within a single SwiftUI frame during rapid typing or clear.
@@ -654,6 +656,72 @@ public struct ConversationListView: View {
                 // (which causes UIKit to reinstate its inline "Multigravity" label at alpha 1.0).
                 ToolbarItem(placement: .principal) {
                     collapsedNavigationTitleView
+                }
+                if #available(iOS 26.0, *) {
+                    if !usesSplitLayout {
+                        #if compiler(>=6.4.1)
+                        if #available(iOS 27.1, *) {
+                            VerticalBarNotificationCenterToolbarContent(
+                                isPaired: settings.isPaired,
+                                onOpenNotificationCenter: { filter in
+                                    openDuoNotificationCenter(filter: filter)
+                                },
+                                onMarkAllRead: {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    DuoNotificationStore.shared.markAllRead(syncWith: viewModel)
+                                },
+                                onOpenNotificationSettings: {
+                                    dismissHomeDiscoveryTooltips()
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    settingsInitialDestination = .notificationAlerts
+                                    showSettings = true
+                                }
+                            )
+                            VerticalBarHostNetworkToolbarContent(
+                                isPaired: settings.isPaired,
+                                isDemoMode: settings.isDemoMode,
+                                linkMonitor: viewModel.linkMonitor,
+                                onOpenSettingsRoot: {
+                                    dismissHomeDiscoveryTooltips()
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    settingsInitialDestination = nil
+                                    showSettings = true
+                                },
+                                onOpenPairedHosts: {
+                                    dismissHomeDiscoveryTooltips()
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    settingsInitialDestination = .pairedHosts
+                                    showSettings = true
+                                },
+                                onOpenNetworkDiagnostics: {
+                                    dismissHomeDiscoveryTooltips()
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    settingsInitialDestination = .networkDiagnostics
+                                    showSettings = true
+                                },
+                                onSelectGatewayProfile: { profile in
+                                    dismissHomeDiscoveryTooltips()
+                                    resetEasterEggTapStreak()
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    _ = GatewaySwitcher.shared.switchTo(
+                                        profileId: profile.id,
+                                        currentConversations: viewModel.conversations,
+                                        showToast: true
+                                    )
+                                }
+                            )
+                        }
+                        #endif
+                        ToolbarItem(placement: .bottomBar) {
+                            homeQuickViewMenuToolbarButton
+                        }
+                        ToolbarSpacer(.fixed, placement: .bottomBar)
+                        DefaultToolbarItem(kind: .search, placement: .bottomBar)
+                    }
+                } else if !usesSplitLayout {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        homeQuickViewMenuToolbarButton
+                    }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     ToolbarNewChatControl(
@@ -811,31 +879,22 @@ public struct ConversationListView: View {
                     Divider().ignoresSafeArea()
                 }
             }
-            NavigationStack {
-                ZStack {
-                    if let item = navigationPath.last {
-                        chatDestination(for: item)
-                            .id(item.id)
-                    } else {
-                        ContentUnavailableView {
-                            Label("选择一个会话", systemImage: "bubble.left.and.text.bubble.right")
-                        } description: {
-                            Text("从左侧选择会话查看，或新建一个会话")
-                        } actions: {
-                            Button("新建会话") { showNewConversation = true }
-                                .buttonStyle(.borderedProminent)
-                        }
-                    }
-                }
-                .navigationDestination(for: ConversationItem.self) { pushedItem in
+            SplitDetailNavigationColumn(
+                selectedItem: navigationPath.last,
+                isSidebarShown: showSidebar,
+                onToggleSidebar: {
+                    toggleSidebar()
+                },
+                onRequestNewConversation: {
+                    showNewConversation = true
+                },
+                detailContent: { item in
+                    chatDestination(for: item)
+                },
+                pushedContent: { pushedItem in
                     chatDestination(for: pushedItem, forceNonSplitDetail: true)
                 }
-                .toolbar {
-                    SidebarToggleToolbarItem(isShown: showSidebar) {
-                        toggleSidebar()
-                    }
-                }
-            }
+            )
         }
         .modifier(DisableVerticalToolbarIfAvailable())
     }
@@ -1109,4 +1168,79 @@ public struct ConversationListView: View {
         }
     }
 
+}
+
+/// Isolated observer for `GatewayCompatStore.shared.compat` so non-incompatible status refreshes
+/// (`checked: false -> true`, `coreOk: true`) never invalidate `ConversationListView` or its `NavigationStack`.
+private struct GatewayCompatBannerInset: View {
+    private let compatStore = GatewayCompatStore.shared
+
+    var body: some View {
+        if compatStore.compat.isIncompatible {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.red)
+                    .padding(.top, 2)
+                Text(compatStore.compat.bannerText)
+                    .font(.system(size: 13.5))
+                    .foregroundColor(.primary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 12)
+            .background(Color.red.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.red.opacity(0.35), lineWidth: 1))
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
+        }
+    }
+}
+
+/// Isolated right-column `NavigationStack(path:)` for iPad / wide split layout so parent
+/// `ConversationListView` state churn (search, list sync, sheets, settings probes) never
+/// re-polls `.navigationDestination(for: ConversationItem.self)` inside an unpathed stack.
+private struct SplitDetailNavigationColumn<DetailContent: View, PushedContent: View>: View {
+    let selectedItem: ConversationItem?
+    let isSidebarShown: Bool
+    let onToggleSidebar: () -> Void
+    let onRequestNewConversation: () -> Void
+    @ViewBuilder let detailContent: (ConversationItem) -> DetailContent
+    @ViewBuilder let pushedContent: (ConversationItem) -> PushedContent
+
+    @State private var detailPath: [ConversationItem] = []
+
+    var body: some View {
+        NavigationStack(path: $detailPath) {
+            ZStack {
+                if let item = selectedItem {
+                    detailContent(item)
+                } else {
+                    ContentUnavailableView {
+                        Label("选择一个会话", systemImage: "bubble.left.and.text.bubble.right")
+                    } description: {
+                        Text("从左侧选择会话查看，或新建一个会话")
+                    } actions: {
+                        Button("新建会话", action: onRequestNewConversation)
+                            .buttonStyle(.borderedProminent)
+                    }
+                }
+            }
+            .navigationDestination(for: ConversationItem.self) { pushedItem in
+                pushedContent(pushedItem)
+            }
+            .toolbar {
+                SidebarToggleToolbarItem(isShown: isSidebarShown, action: onToggleSidebar)
+            }
+        }
+        .onChange(of: selectedItem?.id) { oldID, newID in
+            guard oldID != newID, !detailPath.isEmpty else { return }
+            DispatchQueue.main.async {
+                if !detailPath.isEmpty {
+                    detailPath = []
+                }
+            }
+        }
+    }
 }

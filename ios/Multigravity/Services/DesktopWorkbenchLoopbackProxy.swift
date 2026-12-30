@@ -26,6 +26,8 @@ import Security
 public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendable {
     public static let bootstrapPath = "/__mgy_app_boot"
     public static let sessionCookieName = "__mgy_loopback_sid"
+    public static let devPreviewMountHeader = "X-Mgy-Dev-Preview-Mount"
+    public static let upstreamSetCookiesHeader = "X-Mgy-Upstream-Set-Cookies"
     private static let wsGUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
     private static let maxHeaderBytes = 64 * 1024
     private static let maxRequestBodyBytes = 64 * 1024 * 1024
@@ -52,10 +54,13 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
         var listener: NWListener?
         var port: UInt16 = 0
         var isRunning: Bool = false
+        var isStarting: Bool = false
+        var startupGeneration: UInt64 = 0
         var secret: String = DesktopWorkbenchLoopbackProxy.generateSecretHex()
         var activeConnections: [ObjectIdentifier: NWConnection] = [:]
         var activeWebSockets: [ObjectIdentifier: GatewayWebSocketTask] = [:]
-        var startupFinish: (@Sendable (Result<UInt16, Error>) -> Void)? = nil
+        var startupWaiters: [@Sendable (Result<StartResult, Error>) -> Void] = []
+        var startupTimeoutItem: DispatchWorkItem? = nil
     }
 
     private let stateLock = OSAllocatedUnfairLock(initialState: State())
@@ -64,17 +69,22 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
 
     private let resolveUpstreamEndpoints: @Sendable () async -> (primary: URL?, fallbackCloud: URL?)
     private let onDesktopStatusObserved: (@Sendable (String) -> Void)?
+    private let onDiagnosticEvent: (@Sendable (String, String) -> Void)?
     private let allowedPathPrefix: String?
+    private let upstreamMountPrefix: String?
     private let injectDesktopCookies: Bool
 
     public init(
         resolveUpstreamEndpoints: @escaping @Sendable () async -> (primary: URL?, fallbackCloud: URL?),
         onDesktopStatusObserved: (@Sendable (String) -> Void)? = nil,
         allowedPathPrefix: String? = nil,
-        injectDesktopCookies: Bool = true
+        upstreamMountPrefix: String? = nil,
+        injectDesktopCookies: Bool = true,
+        onDiagnosticEvent: (@Sendable (String, String) -> Void)? = nil
     ) {
         self.resolveUpstreamEndpoints = resolveUpstreamEndpoints
         self.onDesktopStatusObserved = onDesktopStatusObserved
+        self.onDiagnosticEvent = onDiagnosticEvent
         let cleanPrefix = allowedPathPrefix?
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -82,6 +92,14 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
             self.allowedPathPrefix = "/\(cleanPrefix)"
         } else {
             self.allowedPathPrefix = nil
+        }
+        let cleanMount = upstreamMountPrefix?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if let cleanMount, !cleanMount.isEmpty {
+            self.upstreamMountPrefix = "/\(cleanMount)"
+        } else {
+            self.upstreamMountPrefix = nil
         }
         self.injectDesktopCookies = injectDesktopCookies
     }
@@ -139,7 +157,13 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
     public func bootstrapURL(targetPath: String) -> URL? {
         let (port, secret) = stateLock.withLock { ($0.isRunning ? $0.port : UInt16(0), $0.secret) }
         guard port > 0 else { return nil }
-        guard let safeTarget = Self.sanitizeScopedBootstrapTarget(targetPath, allowedPrefix: allowedPathPrefix) else {
+        let safeTarget: String?
+        if let upstreamMountPrefix {
+            safeTarget = Self.sanitizeRootBootstrapTarget(targetPath, mountPrefix: upstreamMountPrefix)
+        } else {
+            safeTarget = Self.sanitizeScopedBootstrapTarget(targetPath, allowedPrefix: allowedPathPrefix)
+        }
+        guard let safeTarget else {
             return nil
         }
         var comps = URLComponents()
@@ -167,146 +191,209 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
     }
 
     /// Ensures the loopback listener is active. Returns `restarted = true` if a new listener/port was bound.
+    /// Concurrent callers during an in-flight startup coalesce onto the same `NWListener` instead of cancelling each other.
     public func ensureStarted() async throws -> StartResult {
-        let existing: UInt16? = stateLock.withLock { st in
-            if st.isRunning, st.port > 0, let l = st.listener, l.state == .ready {
-                return st.port
-            }
-            return nil
-        }
-        if let existing {
-            return StartResult(port: existing, restarted: false)
+        enum StartAction {
+            case alreadyRunning(UInt16)
+            case joinInFlight
+            case startNew(UInt64)
         }
 
-        stop()
+        return try await withCheckedThrowingContinuation { continuation in
+            let action: StartAction = stateLock.withLock { st in
+                if st.isRunning, st.port > 0, let l = st.listener, l.state == .ready {
+                    return .alreadyRunning(st.port)
+                }
+                if st.isStarting {
+                    st.startupWaiters.append { result in
+                        continuation.resume(with: result)
+                    }
+                    return .joinInFlight
+                }
+                st.isStarting = true
+                st.startupGeneration &+= 1
+                let generation = st.startupGeneration
+                st.startupWaiters.append { result in
+                    continuation.resume(with: result)
+                }
+                return .startNew(generation)
+            }
+
+            switch action {
+            case .alreadyRunning(let port):
+                continuation.resume(returning: StartResult(port: port, restarted: false))
+            case .joinInFlight:
+                return
+            case .startNew(let generation):
+                startNewListenerForPendingWaiters(generation: generation)
+            }
+        }
+    }
+
+    private func completeStartup(for listener: NWListener, generation: UInt64, result: Result<StartResult, Error>) {
+        let (waiters, timer, shouldCancelListener) = stateLock.withLock { st -> ([@Sendable (Result<StartResult, Error>) -> Void], DispatchWorkItem?, Bool) in
+            guard st.listener === listener, st.isStarting, st.startupGeneration == generation else {
+                return ([], nil, false)
+            }
+            st.isStarting = false
+            let t = st.startupTimeoutItem
+            st.startupTimeoutItem = nil
+            let w = st.startupWaiters
+            st.startupWaiters.removeAll()
+            switch result {
+            case .success(let startResult):
+                st.port = startResult.port
+                st.isRunning = true
+                return (w, t, false)
+            case .failure:
+                st.port = 0
+                st.isRunning = false
+                st.listener = nil
+                return (w, t, true)
+            }
+        }
+        timer?.cancel()
+        if shouldCancelListener {
+            listener.stateUpdateHandler = nil
+            listener.newConnectionHandler = nil
+            listener.cancel()
+        }
+        for waiter in waiters {
+            waiter(result)
+        }
+    }
+
+    private func startNewListenerForPendingWaiters(generation: UInt64) {
+        // Tear down any dead prior listener/sockets ONLY if this startup generation is still current,
+        // preventing an ABA race if `stop()` + a newer `ensureStarted()` interleaved before we acquired the lock.
+        let (stillCurrent, oldListener, oldConns, oldSockets, oldTimer) = stateLock.withLock { st -> (Bool, NWListener?, [NWConnection], [GatewayWebSocketTask], DispatchWorkItem?) in
+            guard st.isStarting, st.startupGeneration == generation else {
+                return (false, nil, [], [], nil)
+            }
+            let l = st.listener
+            let c = Array(st.activeConnections.values)
+            let ws = Array(st.activeWebSockets.values)
+            let t = st.startupTimeoutItem
+            st.listener = nil
+            st.port = 0
+            st.isRunning = false
+            st.startupTimeoutItem = nil
+            st.activeConnections.removeAll()
+            st.activeWebSockets.removeAll()
+            return (true, l, c, ws, t)
+        }
+        guard stillCurrent else { return }
+        oldTimer?.cancel()
+        oldListener?.stateUpdateHandler = nil
+        oldListener?.newConnectionHandler = nil
+        oldListener?.cancel()
+        for ws in oldSockets { ws.cancel() }
+        for c in oldConns { c.cancel() }
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
         params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
 
-        let listener = try NWListener(using: params)
+        let listener: NWListener
+        do {
+            listener = try NWListener(using: params)
+        } catch {
+            let waiters = stateLock.withLock { st -> [@Sendable (Result<StartResult, Error>) -> Void] in
+                guard st.isStarting, st.startupGeneration == generation else { return [] }
+                st.isStarting = false
+                let w = st.startupWaiters
+                st.startupWaiters.removeAll()
+                return w
+            }
+            for waiter in waiters {
+                waiter(.failure(error))
+            }
+            return
+        }
+
         let secret = Self.generateSecretHex()
-        stateLock.withLock { st in
+        let timeoutWork = DispatchWorkItem { [weak self] in
+            self?.completeStartup(for: listener, generation: generation, result: .failure(URLError(.timedOut)))
+        }
+
+        let registered = stateLock.withLock { st -> Bool in
+            guard st.isStarting, st.startupGeneration == generation else { return false }
             st.listener = listener
             st.port = 0
             st.isRunning = false
             st.secret = secret
+            st.startupTimeoutItem = timeoutWork
+            return true
+        }
+        guard registered else {
+            timeoutWork.cancel()
+            listener.cancel()
+            return
         }
 
-        let boundPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
-            struct StartupSettlement: @unchecked Sendable {
-                var done = false
-                var timeoutItem: DispatchWorkItem?
-            }
-            let settlement = OSAllocatedUnfairLock(initialState: StartupSettlement())
-            let finish: @Sendable (Result<UInt16, Error>) -> Void = { [weak self] result in
-                let (shouldDeliver, timer) = settlement.withLock { st -> (Bool, DispatchWorkItem?) in
-                    if st.done { return (false, nil) }
-                    st.done = true
-                    let t = st.timeoutItem
-                    st.timeoutItem = nil
-                    return (true, t)
-                }
-                timer?.cancel()
-                guard shouldDeliver else { return }
-                self?.stateLock.withLock { st in
-                    if st.listener === listener {
-                        st.startupFinish = nil
-                    }
-                }
-                continuation.resume(with: result)
-            }
-            let registered = stateLock.withLock { st -> Bool in
-                guard st.listener === listener else { return false }
-                st.startupFinish = finish
-                return true
-            }
-            guard registered else {
+        listener.newConnectionHandler = { [weak self] conn in
+            self?.acceptConnection(conn)
+        }
+
+        listener.stateUpdateHandler = { [weak self] state in
+            guard let self else {
                 listener.cancel()
-                finish(.failure(URLError(.cancelled)))
                 return
             }
-
-            listener.newConnectionHandler = { [weak self] conn in
-                self?.acceptConnection(conn)
-            }
-
-            listener.stateUpdateHandler = { [weak self] state in
-                guard let self else {
-                    finish(.failure(URLError(.cancelled)))
-                    return
+            switch state {
+            case .ready:
+                if let rawPort = listener.port?.rawValue, rawPort > 0 {
+                    self.completeStartup(for: listener, generation: generation, result: .success(StartResult(port: rawPort, restarted: true)))
+                } else {
+                    self.completeStartup(for: listener, generation: generation, result: .failure(URLError(.cannotConnectToHost)))
                 }
-                switch state {
-                case .ready:
-                    if let rawPort = listener.port?.rawValue, rawPort > 0 {
-                        let stillCurrent = self.stateLock.withLock { st -> Bool in
-                            guard st.listener === listener else { return false }
-                            st.port = rawPort
-                            st.isRunning = true
-                            return true
-                        }
-                        if stillCurrent {
-                            finish(.success(rawPort))
-                        } else {
-                            finish(.failure(URLError(.cancelled)))
-                        }
-                    } else {
-                        finish(.failure(URLError(.cannotConnectToHost)))
+            case .failed(let error):
+                self.stateLock.withLock { st in
+                    if st.listener === listener && !st.isStarting {
+                        st.isRunning = false
+                        st.port = 0
                     }
-                case .failed(let error):
-                    self.stateLock.withLock { st in
-                        if st.listener === listener {
-                            st.isRunning = false
-                            st.port = 0
-                        }
-                    }
-                    finish(.failure(error))
-                case .cancelled:
-                    self.stateLock.withLock { st in
-                        if st.listener === listener {
-                            st.isRunning = false
-                            st.port = 0
-                        }
-                    }
-                    finish(.failure(URLError(.cancelled)))
-                default:
-                    break
                 }
-            }
-
-            listener.start(queue: listenerQueue)
-
-            let timeoutWork = DispatchWorkItem {
-                finish(.failure(URLError(.timedOut)))
-            }
-            let shouldScheduleTimeout = settlement.withLock { st -> Bool in
-                if st.done { return false }
-                st.timeoutItem = timeoutWork
-                return true
-            }
-            if shouldScheduleTimeout {
-                listenerQueue.asyncAfter(deadline: .now() + 5.0, execute: timeoutWork)
+                self.completeStartup(for: listener, generation: generation, result: .failure(error))
+            case .cancelled:
+                self.stateLock.withLock { st in
+                    if st.listener === listener && !st.isStarting {
+                        st.isRunning = false
+                        st.port = 0
+                    }
+                }
+                self.completeStartup(for: listener, generation: generation, result: .failure(URLError(.cancelled)))
+            default:
+                break
             }
         }
 
-        return StartResult(port: boundPort, restarted: true)
+        listener.start(queue: listenerQueue)
+        listenerQueue.asyncAfter(deadline: .now() + 5.0, execute: timeoutWork)
     }
 
     public func stop() {
-        let (listener, conns, sockets, pendingStartup) = stateLock.withLock { st -> (NWListener?, [NWConnection], [GatewayWebSocketTask], (@Sendable (Result<UInt16, Error>) -> Void)?) in
+        let (listener, conns, sockets, timer, waiters) = stateLock.withLock { st -> (NWListener?, [NWConnection], [GatewayWebSocketTask], DispatchWorkItem?, [@Sendable (Result<StartResult, Error>) -> Void]) in
             let l = st.listener
             let c = Array(st.activeConnections.values)
             let ws = Array(st.activeWebSockets.values)
-            let finish = st.startupFinish
+            let t = st.startupTimeoutItem
+            let w = st.startupWaiters
             st.listener = nil
             st.port = 0
             st.isRunning = false
-            st.startupFinish = nil
+            st.isStarting = false
+            st.startupGeneration &+= 1
+            st.startupTimeoutItem = nil
+            st.startupWaiters.removeAll()
             st.activeConnections.removeAll()
             st.activeWebSockets.removeAll()
-            return (l, c, ws, finish)
+            return (l, c, ws, t, w)
         }
-        pendingStartup?(.failure(URLError(.cancelled)))
+        timer?.cancel()
+        for waiter in waiters {
+            waiter(.failure(URLError(.cancelled)))
+        }
         listener?.stateUpdateHandler = nil
         listener?.newConnectionHandler = nil
         listener?.cancel()
@@ -402,6 +489,15 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
         func firstHeader(_ name: String) -> String? {
             headers[name.lowercased()]?.first
         }
+
+        func combinedCookieHeader() -> String? {
+            guard let values = headers["cookie"], !values.isEmpty else { return nil }
+            let joined = values
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .joined(separator: "; ")
+            return joined.isEmpty ? nil : joined
+        }
     }
 
     private func handleConnection(_ conn: NWConnection) async {
@@ -428,21 +524,33 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
                 return
             }
 
-            let cookieSecret = Self.extractCookieValue(req.firstHeader("cookie"), name: Self.sessionCookieName)
+            let cookieSecret = Self.extractCookieValue(req.combinedCookieHeader(), name: Self.sessionCookieName)
             guard Self.constantTimeEquals(cookieSecret, secret) else {
+                onDiagnosticEvent?("WARN", "Loopback 403 unauthorized session path=\(Self.redactedLogPath(req.path))")
                 await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Unauthorized loopback session")
                 return
             }
 
-            guard Self.isPathAllowedByScope(req.path, allowedPrefix: allowedPathPrefix) else {
-                await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Path out of scope")
-                return
+            if let upstreamMountPrefix {
+                guard Self.isSafeRootMountedPath(req.path),
+                      Self.mapLocalTargetToUpstream(req.rawTarget, mountPrefix: upstreamMountPrefix) != nil else {
+                    onDiagnosticEvent?("WARN", "Loopback 403 invalid root-mount path=\(Self.redactedLogPath(req.path))")
+                    await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Path out of scope")
+                    return
+                }
+            } else {
+                guard Self.isPathAllowedByScope(req.path, allowedPrefix: allowedPathPrefix) else {
+                    onDiagnosticEvent?("WARN", "Loopback 403 out of scope path=\(Self.redactedLogPath(req.path))")
+                    await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Path out of scope")
+                    return
+                }
             }
 
             let isWS = req.firstHeader("upgrade")?.caseInsensitiveCompare("websocket") == .orderedSame
                 && (req.firstHeader("connection")?.lowercased().contains("upgrade") == true)
             if isWS {
                 guard Self.isValidLoopbackOriginHeader(req.firstHeader("origin"), expectedPort: expectedPort) else {
+                    onDiagnosticEvent?("WARN", "Loopback 403 invalid WS origin path=\(Self.redactedLogPath(req.path))")
                     await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Invalid WebSocket origin")
                     return
                 }
@@ -450,7 +558,8 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
                 return
             }
 
-            if Self.isSidecarEventStreamRequest(method: req.method, path: req.path, acceptHeader: req.firstHeader("accept")) {
+            let effectiveSSEPath = upstreamMountPrefix.flatMap { Self.mapLocalTargetToUpstream(req.path, mountPrefix: $0) } ?? req.path
+            if Self.isSidecarEventStreamRequest(method: req.method, path: effectiveSSEPath, acceptHeader: req.firstHeader("accept")) {
                 let handled = await handleSidecarSSEViaRPCMux(req: req, reader: reader, conn: conn)
                 if handled {
                     return
@@ -471,7 +580,13 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
             return
         }
         let target: String
-        if let allowedPathPrefix {
+        if let upstreamMountPrefix {
+            guard let rootTarget = Self.sanitizeRootBootstrapTarget(queryItems["target"], mountPrefix: upstreamMountPrefix) else {
+                await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Invalid bootstrap target")
+                return
+            }
+            target = rootTarget
+        } else if let allowedPathPrefix {
             guard let scoped = Self.sanitizeScopedBootstrapTarget(queryItems["target"], allowedPrefix: allowedPathPrefix) else {
                 await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Invalid bootstrap target")
                 return
@@ -503,15 +618,26 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
             return false
         }
 
+        let upstreamRawTarget: String
+        if let upstreamMountPrefix {
+            guard let mapped = Self.mapLocalTargetToUpstream(req.rawTarget, mountPrefix: upstreamMountPrefix) else {
+                await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Path out of scope")
+                return false
+            }
+            upstreamRawTarget = mapped
+        } else {
+            upstreamRawTarget = req.rawTarget
+        }
+
         let buildUpstreamRequest: (URL) -> URLRequest? = { base in
-            guard let targetURL = Self.buildUpstreamURL(base: base, rawTarget: req.rawTarget) else {
+            guard let targetURL = Self.buildUpstreamURL(base: base, rawTarget: upstreamRawTarget) else {
                 return nil
             }
             var urlReq = URLRequest(url: targetURL)
             urlReq.httpMethod = req.method.uppercased()
             urlReq.timeoutInterval = 120
             var hasAcceptLang = false
-            let isScopedSidecarOrPreview = (self.allowedPathPrefix != nil)
+            let isScopedSidecarOrPreview = (self.allowedPathPrefix != nil || self.upstreamMountPrefix != nil)
             for (k, values) in req.headers {
                 if Self.hopByHopRequestHeaders.contains(k) || k == "cookie" || k == "authorization" {
                     continue
@@ -524,8 +650,11 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
                     urlReq.addValue(v, forHTTPHeaderField: k)
                 }
             }
+            if self.upstreamMountPrefix != nil {
+                urlReq.setValue("root", forHTTPHeaderField: Self.devPreviewMountHeader)
+            }
             let forwardedCookie = Self.stripLoopbackCookie(
-                req.firstHeader("cookie"),
+                req.combinedCookieHeader(),
                 injectDesktopCookies: self.injectDesktopCookies
             )
             if !forwardedCookie.isEmpty {
@@ -564,10 +693,12 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
                     (data, response) = try await NetworkTransport.shared.send(request: fallbackReq)
                     usedBase = fallbackBase
                 } catch let fallbackErr {
+                    onDiagnosticEvent?("ERROR", "HTTP forward failed (fallback) \(req.method) \(Self.redactedLogPath(req.path)): \(fallbackErr.localizedDescription)")
                     await sendSimpleResponse(conn, status: 502, reason: "Bad Gateway", body: fallbackErr.localizedDescription)
                     return false
                 }
             } else {
+                onDiagnosticEvent?("ERROR", "HTTP forward failed \(req.method) \(Self.redactedLogPath(req.path)): \(error.localizedDescription)")
                 await sendSimpleResponse(conn, status: 502, reason: "Bad Gateway", body: error.localizedDescription)
                 return false
             }
@@ -576,6 +707,15 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
         guard let http = response as? HTTPURLResponse else {
             await sendSimpleResponse(conn, status: 502, reason: "Bad Gateway", body: "Non-HTTP upstream response")
             return false
+        }
+
+        if http.statusCode >= 400 {
+            let errTag = Self.extractSafeDiagnosticErrorCode(headers: http.allHeaderFields, data: data)
+            let errPart = errTag.map { " (\($0))" } ?? ""
+            onDiagnosticEvent?(
+                http.statusCode >= 500 ? "ERROR" : "WARN",
+                "HTTP \(http.statusCode)\(errPart) \(req.method) \(Self.redactedLogPath(req.path))"
+            )
         }
 
         if let desktopStatus = http.value(forHTTPHeaderField: "X-Mgy-Desktop-Status")?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -603,8 +743,21 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
                 }
                 continue
             }
+            if lower == Self.upstreamSetCookiesHeader.lowercased() {
+                if upstreamMountPrefix != nil {
+                    for rawCookie in Self.parseUpstreamSetCookiesHeader(val) {
+                        if let clean = Self.sanitizeSetCookieForLoopback(rawCookie, rejectReservedGatewayCookies: true) {
+                            head += "Set-Cookie: \(clean)\r\n"
+                        }
+                    }
+                }
+                continue
+            }
             if lower == "location" {
-                let rewritten = Self.rewriteRedirectLocation(val, upstreamBase: usedBase)
+                var rewritten = Self.rewriteRedirectLocation(val, upstreamBase: usedBase)
+                if let upstreamMountPrefix {
+                    rewritten = Self.stripMountPrefixFromLocation(rewritten, mountPrefix: upstreamMountPrefix)
+                }
                 if !rewritten.isEmpty {
                     head += "Location: \(rewritten)\r\n"
                 }
@@ -671,18 +824,32 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
             return
         }
 
+        let upstreamWSTarget: String
+        if let upstreamMountPrefix {
+            guard let mapped = Self.mapLocalTargetToUpstream(req.rawTarget, mountPrefix: upstreamMountPrefix) else {
+                await sendSimpleResponse(conn, status: 403, reason: "Forbidden", body: "Path out of scope")
+                return
+            }
+            upstreamWSTarget = mapped
+        } else {
+            upstreamWSTarget = req.rawTarget
+        }
+
         let tryOpen: (URL) async -> GatewayWebSocketTask? = { base in
-            guard let wsURL = Self.buildUpstreamWSURL(base: base, rawTarget: req.rawTarget) else { return nil }
+            guard let wsURL = Self.buildUpstreamWSURL(base: base, rawTarget: upstreamWSTarget) else { return nil }
             var wsReq = URLRequest(url: wsURL)
             wsReq.timeoutInterval = 15
             let forwardedCookie = Self.stripLoopbackCookie(
-                req.firstHeader("cookie"),
+                req.combinedCookieHeader(),
                 injectDesktopCookies: self.injectDesktopCookies
             )
             if !forwardedCookie.isEmpty {
                 wsReq.setValue(forwardedCookie, forHTTPHeaderField: "Cookie")
             }
             wsReq.setValue(DeviceTitleTargetLanguage.current().bcp47Tag, forHTTPHeaderField: "Accept-Language")
+            if self.upstreamMountPrefix != nil {
+                wsReq.setValue("root", forHTTPHeaderField: Self.devPreviewMountHeader)
+            }
             if let token = KeychainHelper.shared.read(key: .deviceToken)?.trimmingCharacters(in: .whitespacesAndNewlines),
                !token.isEmpty {
                 wsReq.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -734,6 +901,7 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
         }
 
         guard let wsTask = upstreamWS else {
+            onDiagnosticEvent?("WARN", "WS upgrade failed path=\(Self.redactedLogPath(req.path))")
             await sendSimpleResponse(conn, status: 502, reason: "Bad Gateway", body: "Upstream WebSocket failed")
             return
         }
@@ -746,11 +914,16 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
         }
 
         let accept = Self.computeWebSocketAccept(clientKey: clientKey)
-        let handshake =
+        var handshake =
             "HTTP/1.1 101 Switching Protocols\r\n" +
             "Upgrade: websocket\r\n" +
             "Connection: Upgrade\r\n" +
-            "Sec-WebSocket-Accept: \(accept)\r\n\r\n"
+            "Sec-WebSocket-Accept: \(accept)\r\n"
+        if let negotiated = wsTask.negotiatedSubprotocol.map({ Self.sanitizeHTTPHeaderValue($0).trimmingCharacters(in: .whitespacesAndNewlines) }),
+           !negotiated.isEmpty {
+            handshake += "Sec-WebSocket-Protocol: \(negotiated)\r\n"
+        }
+        handshake += "\r\n"
         do {
             try await sendAll(conn, Data(handshake.utf8))
         } catch {
@@ -950,10 +1123,19 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
 
         let streamID: UInt32 = 1
         let safeHeaders = Self.filterRPCMuxSidecarHeaders(req.headers)
+        let upstreamSSETarget: String
+        if let upstreamMountPrefix {
+            guard let mapped = Self.mapLocalTargetToUpstream(req.rawTarget, mountPrefix: upstreamMountPrefix) else {
+                return false
+            }
+            upstreamSSETarget = mapped
+        } else {
+            upstreamSSETarget = req.rawTarget
+        }
         guard let openFrame = Self.encodeRPCMuxOpenFrame(
             streamID: streamID,
             method: "GET",
-            path: req.rawTarget,
+            path: upstreamSSETarget,
             headers: safeHeaders
         ) else {
             return false
@@ -1038,7 +1220,10 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
                     if lower == "content-type" { hasContentType = true }
                     let val = Self.sanitizeHTTPHeaderValue(String(describing: rawVal))
                     if lower == "location" {
-                        let rewritten = Self.rewriteRedirectLocation(val, upstreamBase: usedBase)
+                        var rewritten = Self.rewriteRedirectLocation(val, upstreamBase: usedBase)
+                        if let upstreamMountPrefix {
+                            rewritten = Self.stripMountPrefixFromLocation(rewritten, mountPrefix: upstreamMountPrefix)
+                        }
                         if !rewritten.isEmpty {
                             head += "Location: \(rewritten)\r\n"
                         }
@@ -1128,13 +1313,22 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
         }
 
         let body: Data
-        if let te = headers["transfer-encoding"]?.first?.lowercased(), te.contains("chunked") {
-            body = try await readChunkedBody(reader: reader)
-        } else if let clStr = headers["content-length"]?.first, let cl = Int(clStr), cl > 0 {
-            guard cl <= Self.maxRequestBodyBytes else {
-                throw URLError(.dataLengthExceedsMaximum)
+        let teValues = headers["transfer-encoding"] ?? []
+        let clValues = headers["content-length"] ?? []
+        if !teValues.isEmpty {
+            // RFC 9112 §6.3: reject ambiguous requests carrying both Transfer-Encoding and Content-Length.
+            guard clValues.isEmpty else {
+                throw URLError(.cannotParseResponse)
             }
-            body = try await reader.readExact(cl)
+            let joinedTE = teValues.joined(separator: ",").lowercased()
+            let codings = joinedTE.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            guard codings == ["chunked"] else {
+                throw URLError(.cannotParseResponse)
+            }
+            body = try await readChunkedBody(reader: reader)
+        } else if !clValues.isEmpty {
+            let cl = try HTTP11Codec.validatedContentLength(values: clValues, maxBytes: Self.maxRequestBodyBytes)
+            body = cl > 0 ? try await reader.readExact(cl) : Data()
         } else {
             body = Data()
         }
@@ -1158,22 +1352,36 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
                 throw URLError(.cannotParseResponse)
             }
             let hex = sizeLine.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
-            guard let chunkLen = Int(hex, radix: 16), chunkLen >= 0 else {
+            guard !hex.isEmpty,
+                  hex.unicodeScalars.allSatisfy({
+                      ($0.value >= 0x30 && $0.value <= 0x39)
+                          || ($0.value >= 0x41 && $0.value <= 0x46)
+                          || ($0.value >= 0x61 && $0.value <= 0x66)
+                  }),
+                  let chunkLen = Int(hex, radix: 16),
+                  chunkLen >= 0 else {
                 throw URLError(.cannotParseResponse)
             }
             if chunkLen == 0 {
-                // Consume trailer lines until blank CRLF
+                // Consume trailer lines until blank CRLF (strictly bounded to prevent trailer-flood DoS).
+                let maxTrailerLines = 64
+                var trailerCount = 0
                 while let trailer = try await reader.readUntil(crlf, maxBytes: 4096) {
                     if trailer.isEmpty { break }
+                    trailerCount += 1
+                    if trailerCount > maxTrailerLines {
+                        throw URLError(.cannotParseResponse)
+                    }
                 }
                 break
             }
-            guard out.count + chunkLen <= Self.maxRequestBodyBytes else {
-                throw URLError(.dataLengthExceedsMaximum)
-            }
+            try HTTP11Codec.validateNextChunkLength(chunkLen, currentTotal: out.count, maxBytes: Self.maxRequestBodyBytes)
             let chunk = try await reader.readExact(chunkLen)
             out.append(chunk)
-            _ = try await reader.readExact(2) // CRLF
+            let terminator = try await reader.readExact(2)
+            guard terminator == crlf else {
+                throw URLError(.cannotParseResponse)
+            }
         }
         return out
     }
@@ -1384,13 +1592,164 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
 
     static func sanitizeScopedBootstrapTarget(_ raw: String?, allowedPrefix: String?) -> String? {
         let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if t.isEmpty || !t.hasPrefix("/") || t.hasPrefix("//") || t.contains("\r") || t.contains("\n") || t.contains("\0") || t.contains("\\") {
+        if t.isEmpty || !t.hasPrefix("/") || t.hasPrefix("//") || t.contains("\\") || HTTP11Codec.containsASCIIControlCharacter(t) {
             return nil
         }
         guard isPathAllowedByScope(t, allowedPrefix: allowedPrefix) else {
             return nil
         }
         return t
+    }
+
+    static func isSafeRootMountedPath(_ rawPath: String) -> Bool {
+        let pathOnly: String = {
+            if let qIdx = rawPath.firstIndex(where: { $0 == "?" || $0 == "#" }) {
+                return String(rawPath[..<qIdx])
+            }
+            return rawPath
+        }()
+        if pathOnly.isEmpty || !pathOnly.hasPrefix("/") || pathOnly.hasPrefix("//") {
+            return false
+        }
+        if pathOnly.contains("\\") || pathOnly.contains("\r") || pathOnly.contains("\n") || pathOnly.contains("\0") {
+            return false
+        }
+        let lower = pathOnly.lowercased()
+        if lower.contains("%2e") || lower.contains("%5c") || lower.contains("%00") {
+            return false
+        }
+        let segments = pathOnly.split(separator: "/", omittingEmptySubsequences: false)
+        for seg in segments {
+            if seg == ".." || seg == "." {
+                return false
+            }
+        }
+        return true
+    }
+
+    static func sanitizeRootBootstrapTarget(_ raw: String?, mountPrefix: String) -> String? {
+        let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let candidate = trimmed.isEmpty ? "/" : trimmed
+        guard !candidate.contains("\\"), !HTTP11Codec.containsASCIIControlCharacter(candidate) else {
+            return nil
+        }
+        let stripped = stripMountPrefixFromLocation(candidate, mountPrefix: mountPrefix)
+        guard isSafeRootMountedPath(stripped) else {
+            return nil
+        }
+        return stripped
+    }
+
+    static func mapLocalTargetToUpstream(_ rawTarget: String, mountPrefix: String) -> String? {
+        guard !rawTarget.contains("#"),
+              !rawTarget.contains("\r"), !rawTarget.contains("\n"), !rawTarget.contains("\0"), !rawTarget.contains("\\") else {
+            return nil
+        }
+        let pathPart: String
+        let queryPart: String
+        if let qIdx = rawTarget.firstIndex(of: "?") {
+            pathPart = String(rawTarget[..<qIdx])
+            queryPart = String(rawTarget[qIdx...])
+        } else {
+            pathPart = rawTarget
+            queryPart = ""
+        }
+        guard isSafeRootMountedPath(pathPart) else { return nil }
+        // Collapse repeated internal slashes (e.g. Vite /@fs//...) so upstream canonical path checks pass.
+        var collapsed = ""
+        collapsed.reserveCapacity(pathPart.count)
+        var prevSlash = false
+        for ch in pathPart {
+            if ch == "/" {
+                if !prevSlash { collapsed.append(ch) }
+                prevSlash = true
+            } else {
+                collapsed.append(ch)
+                prevSlash = false
+            }
+        }
+        guard isSafeRootMountedPath(collapsed) else { return nil }
+        let normMount = "/" + mountPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let mappedPath: String
+        if collapsed == normMount || collapsed.hasPrefix(normMount + "/") {
+            // Backward compatibility: older gateways without root-mount support still emit prefixed links.
+            mappedPath = collapsed
+        } else {
+            mappedPath = normMount + collapsed
+        }
+        guard mappedPath == normMount || mappedPath.hasPrefix(normMount + "/"),
+              !mappedPath.contains("//") else {
+            return nil
+        }
+        return mappedPath + queryPart
+    }
+
+    static func stripMountPrefixFromLocation(_ location: String, mountPrefix: String) -> String {
+        let clean = Self.sanitizeHTTPHeaderValue(location).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.hasPrefix("/"), !clean.hasPrefix("//") else { return clean }
+        let normMount = "/" + mountPrefix.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if clean == normMount {
+            return "/"
+        }
+        if clean.hasPrefix(normMount + "/") {
+            let rest = String(clean.dropFirst(normMount.count))
+            return rest.isEmpty ? "/" : rest
+        }
+        if clean.hasPrefix(normMount + "?") || clean.hasPrefix(normMount + "#") {
+            return "/" + String(clean.dropFirst(normMount.count))
+        }
+        return clean
+    }
+
+    static func isReservedGatewayCookieName(_ name: String) -> Bool {
+        let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty { return true }
+        return lower == sessionCookieName
+            || lower == "csrftoken"
+            || lower == "csrf_token"
+            || lower.hasPrefix("agy_")
+            || lower.hasPrefix("mgy_")
+    }
+
+    static func parseUpstreamSetCookiesHeader(_ rawValue: String) -> [String] {
+        guard let data = rawValue.data(using: .utf8),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [String] else {
+            return []
+        }
+        return Array(arr.prefix(16))
+    }
+
+    private static func redactedLogPath(_ path: String) -> String {
+        let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.count > 120 ? String(trimmed.prefix(120)) + "…" : trimmed
+    }
+
+    static func extractSafeDiagnosticErrorCode(headers: [AnyHashable: Any], data: Data) -> String? {
+        func sanitize(_ raw: String?) -> String? {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty, trimmed.count <= 48 else {
+                return nil
+            }
+            for scalar in trimmed.unicodeScalars {
+                let v = scalar.value
+                let ok = (v >= 0x30 && v <= 0x39)
+                    || (v >= 0x41 && v <= 0x5A)
+                    || (v >= 0x61 && v <= 0x7A)
+                    || v == 0x5F || v == 0x2D || v == 0x3A
+                if !ok { return nil }
+            }
+            return trimmed
+        }
+        if let hdrVal = headers.first(where: { String(describing: $0.key).caseInsensitiveCompare("X-Mgy-Error") == .orderedSame })?.value,
+           let clean = sanitize(String(describing: hdrVal)) {
+            return clean
+        }
+        if !data.isEmpty,
+           let obj = try? JSONSerialization.jsonObject(with: Data(data.prefix(512))) as? [String: Any],
+           let code = sanitize(obj["error"] as? String) {
+            return code
+        }
+        return nil
     }
 
     static func isSidecarEventStreamRequest(method: String, path: String, acceptHeader: String?) -> Bool {
@@ -1520,13 +1879,14 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
         return out
     }
 
-    static func sanitizeSetCookieForLoopback(_ rawSetCookie: String) -> String? {
+    static func sanitizeSetCookieForLoopback(_ rawSetCookie: String, rejectReservedGatewayCookies: Bool = false) -> String? {
         let trimmed = Self.sanitizeHTTPHeaderValue(rawSetCookie).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
         let parts = trimmed.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         guard let first = parts.first, let eq = first.firstIndex(of: "=") else { return nil }
         let name = String(first[..<eq]).trimmingCharacters(in: .whitespaces)
         if name == sessionCookieName { return nil }
+        if rejectReservedGatewayCookies && isReservedGatewayCookieName(name) { return nil }
         var rebuilt: [String] = [first]
         for attr in parts.dropFirst() {
             let lower = attr.lowercased()
@@ -1538,7 +1898,7 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
 
     static func sanitizeBootstrapTarget(_ raw: String?) -> String {
         let t = raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if t.isEmpty || !t.hasPrefix("/") || t.hasPrefix("//") || t.contains("\r") || t.contains("\n") || t.contains("\\") {
+        if t.isEmpty || !t.hasPrefix("/") || t.hasPrefix("//") || t.contains("\\") || HTTP11Codec.containsASCIIControlCharacter(t) {
             return "/?view=desktop&embed=app"
         }
         return t
@@ -1562,14 +1922,7 @@ public nonisolated final class DesktopWorkbenchLoopbackProxy: @unchecked Sendabl
     }
 
     static func parseQueryParams(_ rawQuery: String?) -> [String: String] {
-        guard let rawQuery, !rawQuery.isEmpty else { return [:] }
-        var comps = URLComponents()
-        comps.percentEncodedQuery = rawQuery
-        var out: [String: String] = [:]
-        for item in comps.queryItems ?? [] {
-            out[item.name] = item.value ?? ""
-        }
-        return out
+        HTTP11Codec.safeParseQueryParams(rawQuery)
     }
 
     static func desktopLangQueryParam(_ appLangPref: String) -> String {

@@ -395,7 +395,7 @@ func (s *cascadeStreamSlot) run() {
 			(err != nil || (rawResp != nil && len(rawResp.Trajectory.Steps) == 0)) &&
 			port > 0 &&
 			!errors.Is(err, errUpstreamTrajectoryTooLarge) {
-			if p.IsCloudCascade(cascadeID) {
+			if p.IsCloudCascade(cascadeID) || p.IsRemoteControlCascade(cascadeID) {
 				if errors.Is(err, ErrUpstreamCascadeNotFound) {
 					p.maybeEvictNotFoundCascade(cascadeID)
 				}
@@ -456,7 +456,7 @@ func (s *cascadeStreamSlot) run() {
 		}
 		subFrame := p.newSubagentFrameView()
 		cmSig := p.contextMeterCacheSignature(cascadeID)
-		rawSig := rawTrajectorySignature(rawResp) + "|" + p.subagentLiveSignatureWithView(rawResp, subFrame) + "|" + p.sideQuestionLiveSignature(cascadeID) + "|" + GetSwarmSignature(cascadeID) + "|" + desktopModel + "|" + p.liveStreamAuxSignature(cascadeID) + "|" + p.proceedDismissedSignature(cascadeID, len(rawResp.Trajectory.Steps)) + "|ar:" + strconv.FormatInt(AttentionRevision(cascadeID), 10) + "|" + p.nextPromptSignature(cascadeID) + "|" + p.liveTextTranslateSignature(cascadeID) + "|" + cmSig + "|" + p.voiceChatsSignature(cascadeID) + "|ci:" + p.ciRunsSignature(cascadeID)
+		rawSig := rawTrajectorySignature(rawResp) + "|" + p.subagentLiveSignatureWithView(rawResp, subFrame) + "|" + p.sideQuestionLiveSignatureContext(s.ctx, cascadeID) + "|" + GetSwarmSignature(cascadeID) + "|" + desktopModel + "|" + p.liveStreamAuxSignature(cascadeID) + "|" + p.proceedDismissedSignature(cascadeID, len(rawResp.Trajectory.Steps)) + "|ar:" + strconv.FormatInt(AttentionRevision(cascadeID), 10) + "|" + p.nextPromptSignature(cascadeID) + "|" + p.liveTextTranslateSignature(cascadeID) + "|" + cmSig + "|" + p.voiceChatsSignature(cascadeID) + "|ci:" + p.ciRunsSignature(cascadeID)
 		if !firstFetch && rawSig == lastRawSig && (time.Since(lastTitleLookupTime) < 2*time.Second || cachedStreamTitle != "") {
 			s.deliverLatestToUnseeded(rawResp)
 			if lastDetails.Status == "CASCADE_RUN_STATUS_RUNNING" || len(lastDetails.QueuedMessages) > 0 {
@@ -501,17 +501,15 @@ func (s *cascadeStreamSlot) run() {
 		if time.Since(t2) > 100*time.Millisecond {
 			slog.Debug("stream perf: slow ParseTrajectoryDetails", "cascade_id", cascadeID, "took", time.Since(t2))
 		}
-		details.Subagents = p.enrichSubagentsWithView(details.Subagents, subFrame)
+		details.Subagents = p.enrichSubagentsForCascadeWithView(cascadeID, details.Subagents, subFrame)
 		for _, sa := range details.Subagents {
 			if sa.Status == subagentStatusRunning {
-				details.Status = "CASCADE_RUN_STATUS_RUNNING"
-				details.HasRunningSubagents = true
+				promoteDetailsForActiveSubagents(&details)
 				break
 			}
 		}
 		if !details.HasRunningSubagents && subFrame.hasRunningDescendant(cascadeID) {
-			details.Status = "CASCADE_RUN_STATUS_RUNNING"
-			details.HasRunningSubagents = true
+			promoteDetailsForActiveSubagents(&details)
 		}
 		if details.PendingInteraction == nil {
 			p.attachWaitingSubagentPendingInteraction(s.ctx, cascadeID, &details, subFrame, port, token)
@@ -531,9 +529,14 @@ func (s *cascadeStreamSlot) run() {
 				cards, _ := p.buildSideQuestionCardsForLangFast(cascadeID, details.AllMessages, streamUILang)
 				details.SideQuestions = cards
 				cid, pPort, pTok := cascadeID, port, token
+				slotCtx := s.ctx
 				safeGo("streamHub.sideQuestions", func() {
-					p.collectSideQuestionEntries(context.Background(), cid, pPort, pTok)
-					p.notifyStreamTouch(cid)
+					bgCtx, bgCancel := context.WithTimeout(slotCtx, 10*time.Second)
+					defer bgCancel()
+					p.collectSideQuestionEntries(bgCtx, cid, pPort, pTok)
+					if slotCtx.Err() == nil {
+						p.notifyStreamTouch(cid)
+					}
 				})
 			} else {
 				details.SideQuestions = p.buildSideQuestionCardsForLang(s.ctx, cascadeID, details.AllMessages, port, token, streamUILang)
@@ -577,6 +580,7 @@ func (s *cascadeStreamSlot) run() {
 			details.QueuedMessages = p.FilterQueuedMessagesAgainstTrajectory(cascadeID, details.QueuedMessages, rawResp.Trajectory.Steps, details.AllMessages)
 		}
 		details.AllMessages = p.AppendPendingImmediateUserMessages(cascadeID, rawResp, rawResp.Trajectory.Steps, details.AllMessages)
+		details.ScheduledMessages = p.GetScheduledPrompts(cascadeID)
 		p.TryDispatchManagedQueueAsync(cascadeID, &details)
 		if firstFetch {
 			defaultTrajectoryProgressHub.publish(cascadeID, TrajectoryFetchProgress{
@@ -592,8 +596,11 @@ func (s *cascadeStreamSlot) run() {
 				baseMeta = cachedMeta
 			} else {
 				cid, pPort, pTok := cascadeID, port, token
+				slotCtx := s.ctx
 				safeGo("streamHub.generatorMetadata", func() {
-					if m := p.fetchUpstreamGeneratorMetadata(cid, pPort, pTok); m != nil {
+					bgCtx, bgCancel := context.WithTimeout(slotCtx, 10*time.Second)
+					defer bgCancel()
+					if m := p.fetchUpstreamGeneratorMetadataContext(bgCtx, cid, pPort, pTok); m != nil && slotCtx.Err() == nil {
 						p.notifyStreamTouch(cid)
 					}
 				})

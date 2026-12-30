@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"antigravity-mobile/internal/codex"
 	"antigravity-mobile/internal/opencode"
 	"antigravity-mobile/internal/updater"
 )
@@ -93,6 +94,7 @@ func (p *Proxy) handleEngineVersions(w http.ResponseWriter, r *http.Request) {
 		LatestVersion   string `json:"latestVersion,omitempty"`
 		UpdateAvailable bool   `json:"updateAvailable"`
 		Connected       bool   `json:"connected"`
+		ConnectionType  string `json:"connectionType,omitempty"`
 		LaunchSupported bool   `json:"launchSupported"`
 		Error           string `json:"error,omitempty"`
 	}
@@ -142,7 +144,7 @@ func (p *Proxy) handleEngineVersions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	codexClient := getCodexClient()
-	connected, _ := codexClient.Status()
+	connected, endpoint := codexClient.Status()
 	if !connected {
 		// The first status request starts the client asynchronously. Wait briefly
 		// for the initial WebSocket handshake so mobile clients do not cache a
@@ -150,10 +152,11 @@ func (p *Proxy) handleEngineVersions(w http.ResponseWriter, r *http.Request) {
 		readyCtx, readyCancel := context.WithTimeout(ctx, 3*time.Second)
 		_ = codexClient.WaitReady(readyCtx)
 		readyCancel()
-		connected, _ = codexClient.Status()
+		connected, endpoint = codexClient.Status()
 	}
 	result["codex"] = engineVersion{
 		Version: installed["codex"], Connected: connected,
+		ConnectionType:  codexConnectionType(endpoint),
 		LaunchSupported: desktopEngineLaunchSupported("codex", installed["codex"]),
 	}
 	if installed["opencode"] != "" {
@@ -163,6 +166,19 @@ func (p *Proxy) handleEngineVersions(w http.ResponseWriter, r *http.Request) {
 	openCodeVersion.LaunchSupported = desktopEngineLaunchSupported("opencode", installed["opencode"])
 	result["opencode"] = openCodeVersion
 	writeJSONResponse(w, http.StatusOK, map[string]any{"engines": result})
+}
+
+func codexConnectionType(endpoint *codex.EndpointInfo) string {
+	if endpoint == nil {
+		return "offline"
+	}
+	if endpoint.Source != "" {
+		return endpoint.Source
+	}
+	if endpoint.SocketPath != "" {
+		return "unix-socket"
+	}
+	return "websocket"
 }
 
 // fetchOpenCodeDesktopLatestVersion reads OpenCode's official desktop update feed.

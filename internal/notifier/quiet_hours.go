@@ -4,9 +4,12 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	_ "time/tzdata"
 )
+
+var quietHoursLocCache sync.Map // clean IANA tz name -> *time.Location
 
 const (
 	DefaultQuietHoursStart   = "23:00"
@@ -44,27 +47,37 @@ func NormalizeQuietHoursAllow(raw string) string {
 	}
 }
 
-// SanitizeQuietHoursTZ validates an optional IANA timezone name (empty = gateway host time.Local).
-func SanitizeQuietHoursTZ(raw string) string {
+func loadQuietHoursLocation(raw string) (string, *time.Location) {
 	clean := strings.TrimSpace(raw)
 	if clean == "" || strings.EqualFold(clean, "local") {
-		return ""
+		return "", nil
 	}
 	if len(clean) > 64 || strings.Contains(clean, "..") || strings.HasPrefix(clean, "/") || strings.ContainsRune(clean, 0) {
-		return ""
+		return "", nil
 	}
-	if _, err := time.LoadLocation(clean); err != nil {
-		return ""
+	if cached, ok := quietHoursLocCache.Load(clean); ok {
+		if loc, ok := cached.(*time.Location); ok && loc != nil {
+			return clean, loc
+		}
 	}
+	loc, err := time.LoadLocation(clean)
+	if err != nil || loc == nil {
+		return "", nil
+	}
+	quietHoursLocCache.Store(clean, loc)
+	return clean, loc
+}
+
+// SanitizeQuietHoursTZ validates an optional IANA timezone name (empty = gateway host time.Local).
+func SanitizeQuietHoursTZ(raw string) string {
+	clean, _ := loadQuietHoursLocation(raw)
 	return clean
 }
 
 // ResolveQuietHoursLocation returns the time.Location used to evaluate Quiet Hours.
 func ResolveQuietHoursLocation(tz string) *time.Location {
-	if clean := SanitizeQuietHoursTZ(tz); clean != "" {
-		if loc, err := time.LoadLocation(clean); err == nil && loc != nil {
-			return loc
-		}
+	if _, loc := loadQuietHoursLocation(tz); loc != nil {
+		return loc
 	}
 	return time.Local
 }
@@ -99,13 +112,21 @@ func IsWithinQuietHours(prefs AlertPreferences, now time.Time) bool {
 }
 
 func isHighRiskPushPayload(payload PushPayload) bool {
-	if payload.Category == "antigravity_action_high" {
-		return true
-	}
 	if strings.EqualFold(strings.TrimSpace(payload.Level), "critical") {
 		return true
 	}
-	return false
+	if payload.Meta != nil {
+		if strings.EqualFold(strings.TrimSpace(payload.Meta.RiskLevel), "high") {
+			return true
+		}
+		if payload.Category == "antigravity_action_high" {
+			// Under MGY_PUSH_REDACT=1, routine approvals and NotifyProceed reuse category
+			// "antigravity_action_high" solely to suppress lock-screen quick-approve buttons;
+			// sanitized PushMeta still carries RiskLevel="high" only for genuine high-risk actions.
+			return false
+		}
+	}
+	return payload.Category == "antigravity_action_high"
 }
 
 // ShouldSuppressForQuietHours evaluates whether a push notification should be silenced

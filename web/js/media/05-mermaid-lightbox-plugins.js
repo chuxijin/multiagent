@@ -309,12 +309,13 @@ if (typeof window !== "undefined") {
   window.clearMediaCaches = clearMediaCaches;
 }
 
-function setMarkdownCacheEntry(key, html) {
+function setMarkdownCacheEntry(key, src, html) {
   const bytes = typeof html === "string" ? html.length * 2 : 0;
   if (bytes > MAX_MARKDOWN_CACHE_SINGLE_BYTES) return;
   if (markdownCache.has(key)) {
     const prev = markdownCache.get(key);
-    markdownCacheBytes = Math.max(0, markdownCacheBytes - (typeof prev === "string" ? prev.length * 2 : 0));
+    const prevHtml = typeof prev === "string" ? prev : (prev && typeof prev.html === "string" ? prev.html : "");
+    markdownCacheBytes = Math.max(0, markdownCacheBytes - prevHtml.length * 2);
     markdownCache.delete(key);
   }
   while (
@@ -324,10 +325,11 @@ function setMarkdownCacheEntry(key, html) {
     const oldestKey = markdownCache.keys().next().value;
     if (oldestKey === undefined) break;
     const oldestVal = markdownCache.get(oldestKey);
-    markdownCacheBytes = Math.max(0, markdownCacheBytes - (typeof oldestVal === "string" ? oldestVal.length * 2 : 0));
+    const oldestHtml = typeof oldestVal === "string" ? oldestVal : (oldestVal && typeof oldestVal.html === "string" ? oldestVal.html : "");
+    markdownCacheBytes = Math.max(0, markdownCacheBytes - oldestHtml.length * 2);
     markdownCache.delete(oldestKey);
   }
-  markdownCache.set(key, html);
+  markdownCache.set(key, { src, html });
   markdownCacheBytes += bytes;
 }
 
@@ -336,7 +338,7 @@ function fnv1aHash(str) {
   let hash = 0x811c9dc5;
   for (let i = 0; i < str.length; i++) {
     hash ^= str.charCodeAt(i);
-    hash = (hash * 0x01000193) >>> 0;
+    hash = Math.imul(hash, 0x01000193) >>> 0;
   }
   return `${str.length}:${hash.toString(36)}:${str.slice(-16)}`;
 }
@@ -568,13 +570,15 @@ function getCachedMarkdown(md, options) {
 
   const key = fnv1aHash(md);
   if (markdownCache.has(key)) {
-    const val = markdownCache.get(key);
-    markdownCache.delete(key);
-    markdownCache.set(key, val);
-    return val;
+    const entry = markdownCache.get(key);
+    if (entry && entry.src === md) {
+      markdownCache.delete(key);
+      markdownCache.set(key, entry);
+      return entry.html;
+    }
   }
   const html = renderMarkdown(md);
-  setMarkdownCacheEntry(key, html);
+  setMarkdownCacheEntry(key, md, html);
   return html;
 }
 
@@ -588,18 +592,58 @@ const ImageViewerManager = {
   isDragging: false,
   dragStartX: 0,
   dragStartY: 0,
+  dragStartScrollTop: 0,
   translateX: 0,
   translateY: 0,
   initialPinchDist: null,
   initialPinchScale: 1.0,
+  pinchLastMidX: 0,
+  pinchLastMidY: 0,
   isLongScreenshot: false,
   naturalWidth: 0,
   naturalHeight: 0,
+  _transformRaf: 0,
+  _interactTimer: 0,
+  _isClosing: false,
+
+  isOpen() {
+    const modal = document.getElementById("image-viewer-modal");
+    return Boolean(modal && (!modal.classList.contains("hidden") || modal.open));
+  },
+
+  _setInteracting(active, autoClearMs = 0) {
+    const img = document.getElementById("image-viewer-img");
+    if (this._interactTimer) {
+      clearTimeout(this._interactTimer);
+      this._interactTimer = 0;
+    }
+    if (img && img.classList) {
+      if (active) img.classList.add?.("is-interacting");
+      else img.classList.remove?.("is-interacting");
+    }
+    if (active && autoClearMs > 0) {
+      this._interactTimer = setTimeout(() => {
+        this._interactTimer = 0;
+        const curImg = document.getElementById("image-viewer-img");
+        curImg?.classList?.remove("is-interacting");
+      }, autoClearMs);
+    }
+  },
 
   init() {
     const modal = document.getElementById("image-viewer-modal");
     if (!modal || modal.dataset.initialized) return;
     modal.dataset.initialized = "true";
+
+    // Sync state when native <dialog> closes via Esc or back gesture
+    modal.addEventListener?.("close", () => {
+      if (!this._isClosing) {
+        this.close();
+      }
+    });
+    modal.addEventListener?.("cancel", (e) => {
+      e.stopPropagation();
+    });
 
     // Close button & backdrop
     document.getElementById("btn-image-viewer-close")?.addEventListener("click", () => this.close());
@@ -612,37 +656,79 @@ const ImageViewerManager = {
     document.getElementById("btn-image-viewer-external")?.addEventListener("click", () => this.openExternal());
 
     // Zoom buttons
-    document.getElementById("btn-image-zoom-in")?.addEventListener("click", () => this.zoom(0.3));
-    document.getElementById("btn-image-zoom-out")?.addEventListener("click", () => this.zoom(-0.3));
+    document.getElementById("btn-image-zoom-in")?.addEventListener("click", () => this.zoomStep(1));
+    document.getElementById("btn-image-zoom-out")?.addEventListener("click", () => this.zoomStep(-1));
     document.getElementById("btn-image-zoom-fit")?.addEventListener("click", () => this.zoomFit());
     document.getElementById("btn-image-zoom-actual")?.addEventListener("click", () => this.zoomActual());
 
-    // Keyboard navigation (Esc to close)
+    // Fallback Escape handler for non-modal / legacy environments without native <dialog>.showModal()
+    // (Ctrl/Cmd + +/-/0 zoom shortcuts are handled by MgyPreviewZoom)
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !modal.classList.contains("hidden")) {
+      if (e.key === "Escape" && !modal.classList.contains("hidden") && !(typeof modal.showModal === "function" && modal.open)) {
+        e.preventDefault();
+        e.stopPropagation();
         this.close();
       }
-    });
+    }, true);
 
-    // Viewport mouse wheel zoom & drag
+    // Whole-modal wheel handler: blocks browser page zoom everywhere in modal;
+    // preserves native vertical scroll for long screenshots when Ctrl/Cmd is NOT held.
     const viewport = document.getElementById("image-viewer-viewport");
     const img = document.getElementById("image-viewer-img");
 
-    if (viewport && img) {
-      viewport.addEventListener("wheel", (e) => {
-        if (modal.classList.contains("hidden")) return;
-        e.preventDefault();
-        const delta = e.deltaY < 0 ? 0.2 : -0.2;
-        this.zoom(delta);
-      }, { passive: false });
+    modal.addEventListener?.("wheel", (e) => {
+      if (modal.classList.contains("hidden")) return;
+      const isZoomMod = Boolean(e.ctrlKey || e.metaKey);
+      const inViewport = Boolean(viewport && (e.target === viewport || viewport.contains?.(e.target)));
 
-      // Double-click to toggle fit / 2.5x
+      if (isZoomMod) {
+        e.preventDefault();
+        const helper = typeof window !== "undefined" ? window.MgyPreviewZoom : null;
+        const nextScale = helper
+          ? helper.computeWheelZoomScale(this.currentScale, e, { min: this.minScale, max: this.maxScale })
+          : Math.max(this.minScale, Math.min(this.maxScale, this.currentScale + (e.deltaY < 0 ? 0.2 : -0.2)));
+        this.zoomToAtPoint(nextScale, e.clientX, e.clientY, { immediate: true });
+        return;
+      }
+
+      if (!inViewport) {
+        e.preventDefault();
+        return;
+      }
+
+      // Long screenshots scroll naturally via viewport overflow when Ctrl/Cmd is not held
+      if (this.isLongScreenshot) {
+        return;
+      }
+
+      // Normal images: when zoomed in, let trackpad two-finger scroll pan smoothly;
+      // discrete mouse wheel continues to zoom anchored to cursor for desktop parity.
+      const isTrackpadPan =
+        this.currentScale > 1.05 &&
+        (Math.abs(e.deltaX || 0) > 0 || ((Number(e.deltaMode) || 0) === 0 && Math.abs(e.deltaY || 0) < 40));
+      e.preventDefault();
+      if (isTrackpadPan) {
+        this._setInteracting(true, 140);
+        this.translateX -= Number(e.deltaX) || 0;
+        this.translateY -= Number(e.deltaY) || 0;
+        this._scheduleTransform();
+      } else {
+        const helper = typeof window !== "undefined" ? window.MgyPreviewZoom : null;
+        const nextScale = helper
+          ? helper.computeWheelZoomScale(this.currentScale, e, { min: this.minScale, max: this.maxScale })
+          : Math.max(this.minScale, Math.min(this.maxScale, this.currentScale + (e.deltaY < 0 ? 0.2 : -0.2)));
+        this.zoomToAtPoint(nextScale, e.clientX, e.clientY, { immediate: true });
+      }
+    }, { passive: false });
+
+    if (viewport && img) {
+      // Double-click to toggle fit / 2.5x anchored to cursor
       img.addEventListener("dblclick", (e) => {
         e.preventDefault();
         if (this.currentScale > 1.1) {
           this.zoomFit();
         } else {
-          this.zoomTo(2.5);
+          this.zoomToAtPoint(2.5, e.clientX, e.clientY, { immediate: false });
         }
       });
 
@@ -653,49 +739,68 @@ const ImageViewerManager = {
         this.isDragging = true;
         this.dragStartX = e.clientX - this.translateX;
         this.dragStartY = e.clientY - this.translateY;
+        this.dragStartScrollTop = (viewport.scrollTop || 0) + e.clientY;
+        this._setInteracting(true);
         viewport.style.cursor = "grabbing";
       });
 
       window.addEventListener("mousemove", (e) => {
         if (!this.isDragging) return;
+        if (this.isLongScreenshot) {
+          if (viewport) viewport.scrollTop = Math.max(0, this.dragStartScrollTop - e.clientY);
+          if (this.currentScale > 1.05) {
+            this.translateX = e.clientX - this.dragStartX;
+            this.translateY = 0;
+            this._scheduleTransform();
+          }
+          return;
+        }
         this.translateX = e.clientX - this.dragStartX;
         this.translateY = e.clientY - this.dragStartY;
-        this.applyTransform();
+        this._scheduleTransform();
       });
 
       window.addEventListener("mouseup", () => {
         if (this.isDragging) {
           this.isDragging = false;
+          this._cancelTransformRaf();
+          this._setInteracting(false);
+          this.applyTransform();
           if (viewport) viewport.style.cursor = "";
         }
       });
 
-      // Touch gestures: Pinch-to-zoom & Double-tap
+      // Touch gestures: Midpoint-anchored Pinch-to-zoom & Double-tap
       let lastTapTime = 0;
       viewport.addEventListener("touchstart", (e) => {
         if (modal.classList.contains("hidden")) return;
         if (e.touches.length === 2) {
+          this.isDragging = false;
           this.initialPinchDist = Math.hypot(
             e.touches[0].clientX - e.touches[1].clientX,
             e.touches[0].clientY - e.touches[1].clientY
           );
           this.initialPinchScale = this.currentScale;
+          this.pinchLastMidX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          this.pinchLastMidY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+          this._setInteracting(true);
         } else if (e.touches.length === 1) {
           const now = Date.now();
           if (now - lastTapTime < 300) {
-            // Double-tap
+            // Double-tap anchored at touch point
             e.preventDefault();
             if (this.currentScale > 1.1) {
               this.zoomFit();
             } else {
-              this.zoomTo(2.5);
+              this.zoomToAtPoint(2.5, e.touches[0].clientX, e.touches[0].clientY, { immediate: false });
             }
           }
           lastTapTime = now;
-          if (this.currentScale > 1.05) {
+          if (this.currentScale > 1.05 && !this.isLongScreenshot) {
             this.isDragging = true;
             this.dragStartX = e.touches[0].clientX - this.translateX;
             this.dragStartY = e.touches[0].clientY - this.translateY;
+            this._setInteracting(true);
           }
         }
       }, { passive: false });
@@ -708,13 +813,24 @@ const ImageViewerManager = {
             e.touches[0].clientX - e.touches[1].clientX,
             e.touches[0].clientY - e.touches[1].clientY
           );
+          const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+          const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
           const ratio = dist / this.initialPinchDist;
-          this.zoomTo(this.initialPinchScale * ratio);
+          const targetScale = Math.max(this.minScale, Math.min(this.maxScale, this.initialPinchScale * ratio));
+          if (!this.isLongScreenshot) {
+            this.translateX += midX - this.pinchLastMidX;
+            this.translateY += midY - this.pinchLastMidY;
+          } else {
+            this.translateX += midX - this.pinchLastMidX;
+          }
+          this.pinchLastMidX = midX;
+          this.pinchLastMidY = midY;
+          this.zoomToAtPoint(targetScale, midX, midY, { immediate: true, schedule: true });
         } else if (e.touches.length === 1 && this.isDragging) {
           e.preventDefault();
           this.translateX = e.touches[0].clientX - this.dragStartX;
           this.translateY = e.touches[0].clientY - this.dragStartY;
-          this.applyTransform();
+          this._scheduleTransform();
         }
       }, { passive: false });
 
@@ -724,19 +840,31 @@ const ImageViewerManager = {
         }
         if (e.touches.length === 0) {
           this.isDragging = false;
+          this._setInteracting(false);
+          if (this._transformRaf) {
+            this._cancelTransformRaf();
+            this.applyTransform();
+          }
         }
       });
     }
   },
 
   open(originalUrl, title, thumbUrl, fallbackUrl) {
+    const safeOriginal = this.isSafeNavigableMediaUrl(originalUrl, { allowRasterData: true }) ? String(originalUrl).trim() : "";
+    const safeThumb = this.isSafeNavigableMediaUrl(thumbUrl, { allowRasterData: true }) ? String(thumbUrl).trim() : "";
+    const safeFallback = this.isSafeNavigableMediaUrl(fallbackUrl, { allowRasterData: true }) ? String(fallbackUrl).trim() : "";
+    const resolvedUrl = safeOriginal || safeFallback || safeThumb;
+    if (!resolvedUrl) return;
+
     this.init();
     const modal = document.getElementById("image-viewer-modal");
     if (!modal) return;
 
+    this._cancelTransformRaf();
     const openSeq = (this._openSeq = (this._openSeq || 0) + 1);
-    this.currentUrl = originalUrl;
-    this.currentTitle = title || "图片预览";
+    this.currentUrl = resolvedUrl;
+    this.currentTitle = title || _mdT("图片预览");
     this.currentScale = 1.0;
     this.translateX = 0;
     this.translateY = 0;
@@ -750,12 +878,14 @@ const ImageViewerManager = {
     const viewport = document.getElementById("image-viewer-viewport");
 
     if (titleEl) titleEl.textContent = this.currentTitle;
-    if (metaEl) metaEl.textContent = "正在载入清晰预览...";
+    if (metaEl) metaEl.textContent = _mdT("正在载入清晰预览...");
     if (loadingEl) loadingEl.classList.remove("hidden");
     if (viewport) viewport.scrollTop = 0;
 
     if (img) {
+      img.onerror = null;
       img.classList.remove("is-long-screenshot");
+      img.classList.remove("is-error");
       img.style.transform = "";
       img.src = "";
 
@@ -767,6 +897,8 @@ const ImageViewerManager = {
         this.naturalHeight = tempImg.naturalHeight || 0;
         this.isLongScreenshot = this.naturalWidth > 0 && (this.naturalHeight / this.naturalWidth) >= 1.8;
 
+        img.onerror = null;
+        img.classList.remove("is-error");
         img.src = expectedUrl;
         if (this.isLongScreenshot) {
           img.classList.add("is-long-screenshot");
@@ -774,7 +906,7 @@ const ImageViewerManager = {
         if (loadingEl) loadingEl.classList.add("hidden");
         if (metaEl) {
           metaEl.textContent = this.naturalWidth > 0 && this.naturalHeight > 0
-            ? `${this.naturalWidth} × ${this.naturalHeight} px${this.isLongScreenshot ? " · 高清长图" : ""}`
+            ? `${this.naturalWidth} × ${this.naturalHeight} px${this.isLongScreenshot ? _mdT(" · 高清长图") : ""}`
             : this.currentTitle;
         }
         this.zoomFit();
@@ -782,35 +914,96 @@ const ImageViewerManager = {
       tempImg.onerror = () => {
         if (this._openSeq !== openSeq || this.currentUrl !== expectedUrl) return;
         if (loadingEl) loadingEl.classList.add("hidden");
-        const backup = (fallbackUrl && fallbackUrl !== expectedUrl)
-          ? fallbackUrl
-          : ((thumbUrl && thumbUrl !== expectedUrl) ? thumbUrl : "");
+        const backup = (safeFallback && safeFallback !== expectedUrl)
+          ? safeFallback
+          : ((safeThumb && safeThumb !== expectedUrl) ? safeThumb : "");
         if (backup) {
+          img.classList.remove("is-error");
+          img.onerror = () => {
+            if (this._openSeq !== openSeq) return;
+            img.classList.add("is-error");
+            if (metaEl) metaEl.textContent = _mdT("图片加载失败");
+          };
           img.src = backup;
-          if (metaEl) metaEl.textContent = "已回退显示缩略图";
-        } else if (metaEl) {
-          metaEl.textContent = "图片加载失败";
+          if (metaEl) metaEl.textContent = _mdT("已回退显示缩略图");
+        } else {
+          img.classList.add("is-error");
+          if (metaEl) metaEl.textContent = _mdT("图片加载失败");
         }
       };
       tempImg.src = expectedUrl;
     }
 
     modal.classList.remove("hidden");
+    if (typeof modal.showModal === "function") {
+      if (!modal.open) {
+        try {
+          modal.showModal();
+        } catch (_) {}
+      }
+    } else {
+      modal.setAttribute?.("open", "");
+    }
     triggerHaptic("selection");
   },
 
   close() {
-    this._openSeq = (this._openSeq || 0) + 1;
-    this.currentUrl = "";
-    this.isDragging = false;
-    this.initialPinchDist = null;
-    const modal = document.getElementById("image-viewer-modal");
-    if (modal) modal.classList.add("hidden");
-    const img = document.getElementById("image-viewer-img");
-    if (img) {
-      img.src = "";
-      img.style.transform = "";
+    if (this._isClosing) return;
+    this._isClosing = true;
+    try {
+      this._cancelTransformRaf();
+      this._setInteracting(false);
+      this._openSeq = (this._openSeq || 0) + 1;
+      this.currentUrl = "";
+      this.isDragging = false;
+      this.initialPinchDist = null;
+      const modal = document.getElementById("image-viewer-modal");
+      if (modal) {
+        modal.classList.add("hidden");
+        if (modal.open && typeof modal.close === "function") {
+          try { modal.close(); } catch (_) {}
+        } else if (typeof modal.close !== "function") {
+          modal.removeAttribute?.("open");
+        }
+        if ("returnValue" in modal) {
+          try { modal.returnValue = ""; } catch (_) {}
+        }
+      }
+      const img = document.getElementById("image-viewer-img");
+      if (img) {
+        img.onerror = null;
+        img.classList.remove("is-error");
+        img.src = "";
+        img.style.transform = "";
+      }
+    } finally {
+      this._isClosing = false;
     }
+  },
+
+  _cancelTransformRaf() {
+    if (this._transformRaf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this._transformRaf);
+    }
+    this._transformRaf = 0;
+  },
+
+  _scheduleTransform() {
+    if (typeof requestAnimationFrame !== "function") {
+      this.applyTransform();
+      return;
+    }
+    if (this._transformRaf) return;
+    this._transformRaf = requestAnimationFrame(() => {
+      this._transformRaf = 0;
+      this.applyTransform();
+    });
+  },
+
+  zoomStep(dir) {
+    const factor = dir > 0 ? 1.25 : (1 / 1.25);
+    this._setInteracting(false);
+    this.zoomTo(this.currentScale * factor);
   },
 
   zoom(delta) {
@@ -818,11 +1011,96 @@ const ImageViewerManager = {
   },
 
   zoomTo(scale) {
-    this.currentScale = Math.max(this.minScale, Math.min(this.maxScale, scale));
+    const nextScale = Math.max(this.minScale, Math.min(this.maxScale, scale));
+    this.currentScale = Math.round(nextScale * 1000) / 1000;
+    if (this.currentScale <= 1.01) {
+      this.translateX = 0;
+      this.translateY = 0;
+    }
     this.applyTransform();
   },
 
+  zoomToAtPoint(scale, clientX, clientY, opts = {}) {
+    const prevScale = this.currentScale || 1.0;
+    const nextScale = Math.round(Math.max(this.minScale, Math.min(this.maxScale, scale)) * 1000) / 1000;
+    if (opts.immediate) {
+      this._setInteracting(true, 140);
+    } else {
+      this._setInteracting(false);
+    }
+
+    const img = document.getElementById("image-viewer-img");
+    const viewport = document.getElementById("image-viewer-viewport");
+    const helper = typeof window !== "undefined" ? window.MgyPreviewZoom : null;
+
+    if (
+      img &&
+      typeof img.getBoundingClientRect === "function" &&
+      Number.isFinite(clientX) &&
+      Number.isFinite(clientY) &&
+      prevScale > 0 &&
+      nextScale !== prevScale
+    ) {
+      const rect = img.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        if (this.isLongScreenshot) {
+          const baseCenterX = rect.left + rect.width / 2 - this.translateX;
+          if (nextScale <= 1.01) {
+            this.translateX = 0;
+          } else {
+            const dx = clientX - baseCenterX;
+            this.translateX = dx - (dx - this.translateX) * (nextScale / prevScale);
+          }
+          this.translateY = 0;
+          if (viewport && typeof viewport.getBoundingClientRect === "function") {
+            const vpRect = viewport.getBoundingClientRect();
+            const relY = (viewport.scrollTop || 0) + (clientY - vpRect.top);
+            const nextScrollTop = Math.max(0, relY * (nextScale / prevScale) - (clientY - vpRect.top));
+            viewport.scrollTop = nextScrollTop;
+          }
+        } else if (nextScale <= 1.01) {
+          this.translateX = 0;
+          this.translateY = 0;
+        } else {
+          const baseCenterX = rect.left + rect.width / 2 - this.translateX;
+          const baseCenterY = rect.top + rect.height / 2 - this.translateY;
+          if (helper && typeof helper.computePointerAnchoredTranslate === "function") {
+            const nextPos = helper.computePointerAnchoredTranslate({
+              scale: prevScale,
+              nextScale,
+              translateX: this.translateX,
+              translateY: this.translateY,
+              clientX,
+              clientY,
+              anchorX: baseCenterX,
+              anchorY: baseCenterY,
+            });
+            this.translateX = nextPos.translateX;
+            this.translateY = nextPos.translateY;
+          } else {
+            const ratio = nextScale / prevScale;
+            const dx = clientX - baseCenterX;
+            const dy = clientY - baseCenterY;
+            this.translateX = dx - (dx - this.translateX) * ratio;
+            this.translateY = dy - (dy - this.translateY) * ratio;
+          }
+        }
+      }
+    } else if (nextScale <= 1.01) {
+      this.translateX = 0;
+      this.translateY = 0;
+    }
+
+    this.currentScale = nextScale;
+    if (opts.schedule) {
+      this._scheduleTransform();
+    } else {
+      this.applyTransform();
+    }
+  },
+
   zoomFit() {
+    this._setInteracting(false);
     this.currentScale = 1.0;
     this.translateX = 0;
     this.translateY = 0;
@@ -832,14 +1110,28 @@ const ImageViewerManager = {
   },
 
   zoomActual() {
-    this.currentScale = 1.0;
+    this._setInteracting(false);
+    const prevScale = this.currentScale || 1.0;
     this.translateX = 0;
     this.translateY = 0;
     const img = document.getElementById("image-viewer-img");
+    let targetScale = 1.0;
     if (img && this.naturalWidth > 0) {
-      const containerWidth = img.parentElement?.clientWidth || window.innerWidth;
-      this.currentScale = Math.max(1.0, this.naturalWidth / containerWidth);
+      let baseWidth = 0;
+      if (typeof img.getBoundingClientRect === "function") {
+        const rect = img.getBoundingClientRect();
+        if (rect && rect.width > 0 && prevScale > 0) {
+          baseWidth = rect.width / prevScale;
+        }
+      }
+      if (!(baseWidth > 0)) {
+        baseWidth = img.clientWidth || img.parentElement?.clientWidth || (typeof window !== "undefined" ? window.innerWidth : 0) || 0;
+      }
+      if (baseWidth > 0) {
+        targetScale = Math.max(this.minScale, Math.min(this.maxScale, this.naturalWidth / baseWidth));
+      }
     }
+    this.currentScale = Math.round(targetScale * 1000) / 1000;
     this.applyTransform();
   },
 
@@ -855,15 +1147,17 @@ const ImageViewerManager = {
   },
 
   isSafeNavigableMediaUrl(rawUrl, { allowRasterData = false } = {}) {
-    const trimmed = String(rawUrl || "").replace(/^[\s\u00A0]+/, "");
-    if (!trimmed) return false;
+    const trimmed = String(rawUrl || "").replace(/^[\s\u00A0]+|[\s\u00A0]+$/g, "");
+    if (!trimmed || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
     if (allowRasterData && /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
       return true;
     }
     if (/^blob:/i.test(trimmed)) {
       try {
         const parsed = new URL(trimmed);
-        return parsed.protocol === "blob:";
+        if (parsed.protocol !== "blob:") return false;
+        const inner = trimmed.slice(5);
+        return /^https?:\/\//i.test(inner) || /^null\//i.test(inner);
       } catch (_) {
         return false;
       }
@@ -1422,11 +1716,15 @@ window.renderJupyterNotebook = function(jsonStr) {
             if (out.text) {
               const outText = Array.isArray(out.text) ? out.text.join("") : String(out.text);
               html += `<pre style="margin:0; font-family:ui-monospace, monospace; color:#a1a1aa;">${escapeHtml(outText)}</pre>`;
-            } else if (out.data && out.data["image/png"]) {
-              const rawPng = Array.isArray(out.data["image/png"]) ? out.data["image/png"].join("") : String(out.data["image/png"]);
-              const cleanPng = rawPng.replace(/\s+/g, "");
-              if (cleanPng && /^[A-Za-z0-9+/=]+$/.test(cleanPng)) {
-                html += `<img src="data:image/png;base64,${cleanPng}" alt="Cell Output Image" />`;
+            } else if (out.data) {
+              const rasterMime = ["image/png", "image/jpeg", "image/webp", "image/gif"].find((m) => out.data[m]);
+              if (rasterMime) {
+                const rawImg = Array.isArray(out.data[rasterMime]) ? out.data[rasterMime].join("") : String(out.data[rasterMime]);
+                const cleanImg = rawImg.replace(/\s+/g, "");
+                if (cleanImg && /^[A-Za-z0-9+/=]+$/.test(cleanImg)) {
+                  const dataUri = `data:${rasterMime};base64,${cleanImg}`;
+                  html += `<img src="${dataUri}" class="ipynb-output-img" data-action="open-image" data-title="${escapeHtml(_mdT("图片"))}" alt="Cell Output Image" />`;
+                }
               }
             }
           });

@@ -223,6 +223,12 @@ function matchStandaloneImageLine(trimmed) {
   if (/^(?:https?:\/\/[^\s]+\.(?:png|jpe?g|webp|gif|svg|bmp)|(?:\/|[a-zA-Z]:\\|file:\/\/)[^\s<"']+\.(?:png|jpe?g|webp|gif|svg|bmp))$/i.test(trimmed)) {
     return { origUrl: trimmed, thumbUrl: null, alt: "" };
   }
+  if (trimmed.startsWith("<") && /^<img\s/i.test(trimmed) && trimmed.endsWith(">") && typeof parseSafeMarkdownHtmlImgTag === "function") {
+    const parsedImg = parseSafeMarkdownHtmlImgTag(htmlUnescape(trimmed));
+    if (parsedImg) {
+      return { origUrl: parsedImg.src, thumbUrl: null, alt: parsedImg.alt };
+    }
+  }
   return null;
 }
 
@@ -965,7 +971,10 @@ window.toggleLatexCard = function(btn, mode) {
   } else if (mode === "preview") {
     if (formulaWrap) formulaWrap.style.display = "none";
     if (codeWrap) codeWrap.style.display = "none";
-    if (previewWrap) previewWrap.style.display = "block";
+    if (previewWrap) {
+      previewWrap.style.display = "block";
+      window.MgyTableScroll?.scheduleSync?.(previewWrap);
+    }
   } else {
     if (codeWrap) codeWrap.style.display = "none";
     if (previewWrap) previewWrap.style.display = "none";
@@ -1110,6 +1119,7 @@ function setCarouselIndex(card, targetIdx) {
   slides.forEach((s, idx) => {
     if (idx === targetIdx) {
       s.classList.add("active");
+      window.MgyTableScroll?.scheduleSync?.(s);
     } else {
       s.classList.remove("active");
     }
@@ -1185,14 +1195,21 @@ const SVG_URL_PRESENTATION_ATTRS = new Set([
 ]);
 
 function decodeCssEscapesForSanitizer(cssText) {
-  return String(cssText || "")
-    .replace(/\u0000/g, "")
-    .replace(/\\([0-9a-fA-F]{1,6})\s?/g, (_, hex) => {
-      const cp = parseInt(hex, 16);
-      if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return "";
-      try { return String.fromCodePoint(cp); } catch (_) { return ""; }
-    })
-    .replace(/\\([^\r\n\f0-9a-fA-F])/g, "$1");
+  let out = String(cssText || "");
+  for (let pass = 0; pass < 16; pass++) {
+    const next = out
+      .replace(/\u0000/g, "")
+      .replace(/\\(?:\r\n|[\r\n\f])/g, "")
+      .replace(/\\([0-9a-fA-F]{1,6})(?:\r\n|[ \t\r\n\f])?/g, (_, hex) => {
+        const cp = parseInt(hex, 16);
+        if (!Number.isFinite(cp) || cp <= 0 || cp > 0x10ffff) return "";
+        try { return String.fromCodePoint(cp); } catch (_) { return ""; }
+      })
+      .replace(/\\([^\r\n\f0-9a-fA-F])/g, "$1");
+    if (next === out) break;
+    out = next;
+  }
+  return out.replace(/\\/g, "");
 }
 
 function replaceCssFunctionCalls(cssText, fnNames, replacer) {
@@ -1327,13 +1344,117 @@ function scopeSvgCssBlock(cssText, scopeId, _depth = 0) {
     }
     return true;
   };
+  const splitTopLevelSelectors = (selText) => {
+    const parts = [];
+    let cur = "";
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    let quote = "";
+    for (let i = 0; i < selText.length; i++) {
+      const c = selText[i];
+      if (quote) {
+        cur += c;
+        if (c === "\\" && i + 1 < selText.length) {
+          cur += selText[++i];
+        } else if (c === quote || c === "\n" || c === "\r" || c === "\f") {
+          quote = "";
+        }
+        continue;
+      }
+      if (c === '"' || c === "'") {
+        quote = c;
+        cur += c;
+      } else if (c === "[") {
+        bracketDepth++;
+        cur += c;
+      } else if (c === "]") {
+        if (bracketDepth > 0) bracketDepth--;
+        cur += c;
+      } else if (c === "(") {
+        parenDepth++;
+        cur += c;
+      } else if (c === ")") {
+        if (parenDepth > 0) parenDepth--;
+        cur += c;
+      } else if (c === "," && parenDepth === 0 && bracketDepth === 0) {
+        const trimmed = cur.trim();
+        if (trimmed) parts.push(trimmed);
+        cur = "";
+      } else {
+        cur += c;
+      }
+    }
+    const last = cur.trim();
+    if (last) parts.push(last);
+    return parts;
+  };
   const scopeSelectorList = (selText) =>
-    selText
-      .split(",")
-      .map((raw) => raw.trim())
-      .filter(Boolean)
+    splitTopLevelSelectors(selText)
       .map((sel) => (isAlreadyScopedToPrefix(sel) ? sel : `${prefix} ${sel}`))
       .join(", ");
+
+  const stripNestedCssBlocks = (declBody) => {
+    const s = String(declBody || "");
+    if (!s.includes("{") && !s.includes("}")) return s;
+    let res = "";
+    let segStart = 0;
+    let idx = 0;
+    const len = s.length;
+    let q = "";
+    while (idx < len) {
+      const ch = s[idx];
+      if (q) {
+        if (ch === "\\" && idx + 1 < len) { idx += 2; continue; }
+        if (ch === q || ch === "\n" || ch === "\r" || ch === "\f") q = "";
+        idx++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        q = ch;
+        idx++;
+        continue;
+      }
+      if (ch === ";") {
+        res += s.slice(segStart, idx + 1);
+        idx++;
+        segStart = idx;
+        continue;
+      }
+      if (ch === "{") {
+        // Drop the entire nested selector/at-rule header (from segStart) and its balanced {...} block
+        // so CSS Nesting (e.g. `:root:has(&) body { ... }`) cannot break out of `#scopeId`.
+        let nestedDepth = 1;
+        let nq = "";
+        idx++;
+        while (idx < len && nestedDepth > 0) {
+          const nc = s[idx];
+          if (nq) {
+            if (nc === "\\" && idx + 1 < len) { idx += 2; continue; }
+            if (nc === nq || nc === "\n" || nc === "\r" || nc === "\f") nq = "";
+            idx++;
+            continue;
+          }
+          if (nc === '"' || nc === "'") { nq = nc; idx++; continue; }
+          if (nc === "{") nestedDepth++;
+          else if (nc === "}") nestedDepth--;
+          idx++;
+        }
+        segStart = idx;
+        continue;
+      }
+      if (ch === "}") {
+        res += s.slice(segStart, idx);
+        idx++;
+        segStart = idx;
+        continue;
+      }
+      idx++;
+    }
+    if (segStart < len) {
+      res += s.slice(segStart);
+    }
+    return res;
+  };
 
   let out = "";
   let i = 0;
@@ -1393,8 +1514,9 @@ function scopeSvgCssBlock(cssText, scopeId, _depth = 0) {
     } else if (lowerHeader.startsWith("@")) {
       continue;
     } else {
+      const flatBody = stripNestedCssBlocks(body);
       const scopedSel = scopeSelectorList(header);
-      if (scopedSel) out += `${scopedSel}{${body}}`;
+      if (scopedSel && flatBody.trim()) out += `${scopedSel}{${flatBody}}`;
     }
   }
   return out;
@@ -1437,7 +1559,7 @@ function sanitizeSVG(svgStr) {
       for (const attr of attrs) {
         const name = attr.name.toLowerCase();
         const val = (attr.value || "").trim();
-        if (name.startsWith("on") || name === "srcdoc" || name === "formaction") {
+        if (name.startsWith("on") || name === "srcdoc" || name === "formaction" || name === "ping") {
           el.removeAttribute(attr.name);
           continue;
         }
@@ -1464,7 +1586,8 @@ function sanitizeSVG(svgStr) {
           el.removeAttribute(attr.name);
           continue;
         }
-        if (SVG_URL_PRESENTATION_ATTRS.has(name) || /(?:url|image-set|src)\s*\(/i.test(val)) {
+        const decodedForCheck = val.includes("\\") ? decodeCssEscapesForSanitizer(val) : val;
+        if (SVG_URL_PRESENTATION_ATTRS.has(name) || /(?:url|image-set|src|expression)\s*\(/i.test(decodedForCheck)) {
           const safeVal = sanitizeSvgStyleDeclarations(val);
           if (safeVal !== val) {
             el.setAttribute(attr.name, safeVal);

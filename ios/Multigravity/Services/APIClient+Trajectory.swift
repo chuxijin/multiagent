@@ -101,6 +101,7 @@ extension APIClient {
             messages: chatMessages,
             totalSteps: decoded.totalSteps,
             totalTools: decoded.totalTools,
+            totalMessages: decoded.totalMessages,
             duration: decoded.duration,
             hasMore: decoded.hasMore,
             nextOffset: decoded.nextOffset,
@@ -119,6 +120,7 @@ extension APIClient {
             proceedArtifactUri: decoded.proceedArtifactUri,
             pendingInteraction: decoded.pendingInteraction,
             queuedMessages: sanitizedQueuedMessages,
+            scheduledMessages: decoded.scheduledMessages ?? [],
             queueMode: decoded.queueMode,
             managedQueueEnabled: decoded.managedQueueEnabled,
             deliveryStrategy: decoded.deliveryStrategy,
@@ -158,6 +160,7 @@ extension APIClient {
         fromOffset: Int? = nil,
         afterOffset: Int? = nil,
         knownEpoch: String? = nil,
+        lastMessageId: String? = nil,
         baseURL: URL
     ) async throws -> FetchMessagesResult {
         var comps = URLComponents(url: baseURL.appendingPathComponent("gateway/cascade/messages"), resolvingAgainstBaseURL: true)
@@ -176,6 +179,9 @@ extension APIClient {
         }
         if let ke = knownEpoch, !ke.isEmpty {
             queryItems.append(URLQueryItem(name: "knownEpoch", value: ke))
+        }
+        if let lmid = lastMessageId, !lmid.isEmpty {
+            queryItems.append(URLQueryItem(name: "lastMessageId", value: lmid))
         }
         comps?.queryItems = queryItems
         
@@ -234,6 +240,7 @@ extension APIClient {
             messages: msgs,
             totalSteps: steps,
             totalTools: tools,
+            totalMessages: msgs.count,
             duration: dur,
             hasMore: false,
             nextOffset: 0,

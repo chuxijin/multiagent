@@ -60,7 +60,7 @@ type AIAssistTranslateResponse struct {
 // stepDetailTranslatorState holds a dedicated on-demand translation cache isolated from
 // live_text_translations.json so long thinking paragraphs cannot bloat or evict Live Activity phrases.
 type stepDetailTranslatorState struct {
-	mu          sync.Mutex
+	mu          sync.RWMutex
 	flushMu     sync.Mutex
 	loaded      bool
 	cachePath   string
@@ -72,10 +72,71 @@ type stepDetailTranslatorState struct {
 	flushSeq    uint64
 	flushedSeq  uint64
 	flushTimer  *time.Timer
+	closed      bool
+	ctx         context.Context
+	cancel      context.CancelFunc
+	wg          sync.WaitGroup
+}
+
+func (sd *stepDetailTranslatorState) baseContextLocked() context.Context {
+	if sd.ctx == nil {
+		sd.ctx, sd.cancel = context.WithCancel(context.Background())
+	}
+	return sd.ctx
+}
+
+func (sd *stepDetailTranslatorState) isClosed() bool {
+	sd.mu.RLock()
+	closed := sd.closed
+	sd.mu.RUnlock()
+	return closed
 }
 
 func stepDetailCacheFilePath() string {
 	return filepath.Join(config.GetDataDir(), "step_detail_translations.json")
+}
+
+// ensureLoaded performs cold disk read + JSON unmarshal outside sd.mu so concurrent
+// callers never block behind up to 6 MiB of disk I/O on startup.
+func (sd *stepDetailTranslatorState) ensureLoaded(want string) {
+	sd.mu.RLock()
+	loaded := sd.loaded && sd.cachePath == want
+	sd.mu.RUnlock()
+	if loaded {
+		return
+	}
+
+	var parsed map[string]liveTextCacheEntry
+	if data, err := os.ReadFile(want); err == nil {
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			slog.Warn("[StepDetailTranslate] Failed to parse step_detail_translations.json, starting fresh", "err", err)
+			parsed = nil
+		}
+	}
+
+	sd.mu.Lock()
+	defer sd.mu.Unlock()
+	if sd.loaded && sd.cachePath == want {
+		return
+	}
+	sd.cachePath = want
+	sd.totalBytes = 0
+	if sd.inFlight == nil {
+		sd.inFlight = make(map[string]chan struct{})
+	}
+	if sd.failBackoff == nil {
+		sd.failBackoff = make(map[string]time.Time)
+	}
+	if parsed != nil {
+		sd.cache = parsed
+		for k, v := range parsed {
+			sd.totalBytes += len(k) + len(v.Translated) + 48
+		}
+		sd.evictIfNeededLocked()
+	} else {
+		sd.cache = make(map[string]liveTextCacheEntry)
+	}
+	sd.loaded = true
 }
 
 func (sd *stepDetailTranslatorState) ensureLoadedLocked() {
@@ -113,6 +174,9 @@ func (sd *stepDetailTranslatorState) ensureLoadedLocked() {
 }
 
 func (sd *stepDetailTranslatorState) scheduleDiskFlushLocked() {
+	if sd.closed {
+		return
+	}
 	sd.dirty = true
 	if sd.flushTimer != nil {
 		return
@@ -128,11 +192,19 @@ func (sd *stepDetailTranslatorState) scheduleDiskFlushLocked() {
 
 func (sd *stepDetailTranslatorState) stopTimers() {
 	sd.mu.Lock()
+	sd.closed = true
+	sd.dirty = false
 	if sd.flushTimer != nil {
 		sd.flushTimer.Stop()
 		sd.flushTimer = nil
 	}
+	cancel := sd.cancel
 	sd.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	sd.wg.Wait()
 
 	// Wait for any in-flight disk write to complete before shutdown returns.
 	sd.flushMu.Lock()
@@ -149,7 +221,8 @@ func (sd *stepDetailTranslatorState) flushToDiskIfPathMatches(expectedPath strin
 		sd.flushTimer.Stop()
 		sd.flushTimer = nil
 	}
-	if !sd.dirty || sd.cachePath == "" {
+	if sd.closed || !sd.dirty || sd.cachePath == "" {
+		sd.dirty = false
 		sd.mu.Unlock()
 		return
 	}
@@ -167,7 +240,9 @@ func (sd *stepDetailTranslatorState) flushToDiskIfPathMatches(expectedPath strin
 	for k, v := range sd.cache {
 		snap[k] = v
 	}
+	sd.wg.Add(1)
 	sd.mu.Unlock()
+	defer sd.wg.Done()
 
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -176,7 +251,7 @@ func (sd *stepDetailTranslatorState) flushToDiskIfPathMatches(expectedPath strin
 	payload := append(data, '\n')
 
 	sd.flushMu.Lock()
-	if seq <= sd.flushedSeq || stepDetailCacheFilePath() != path {
+	if sd.isClosed() || seq <= sd.flushedSeq || stepDetailCacheFilePath() != path {
 		sd.flushMu.Unlock()
 		return
 	}
@@ -188,7 +263,7 @@ func (sd *stepDetailTranslatorState) flushToDiskIfPathMatches(expectedPath strin
 
 	if writeErr != nil {
 		sd.mu.Lock()
-		if sd.cachePath == path && stepDetailCacheFilePath() == path {
+		if !sd.closed && sd.cachePath == path && stepDetailCacheFilePath() == path {
 			sd.scheduleDiskFlushLocked()
 		}
 		sd.mu.Unlock()
@@ -266,7 +341,7 @@ func (sd *stepDetailTranslatorState) setFailBackoffLocked(cacheKey string, until
 func normalizeStepDetailCacheKind(kind string) string {
 	cleanKind := strings.ToLower(strings.TrimSpace(kind))
 	switch cleanKind {
-	case "", "detail", "prose", "manual_reply", "tool_title", "thought", "artifact", "focus", "subagent", "task", "title":
+	case "", "detail", "prose", "manual_reply", "tool_title", "thought", "artifact", "focus", "subagent", "task", "title", "side_question_title":
 		return "text"
 	default:
 		return cleanKind
@@ -317,21 +392,55 @@ func looksLikeBareCodeToken(t string) bool {
 	return hasLower && hasInternalUpper
 }
 
+// looksLikeLowercaseIdentifierSlug matches bare single-token lowercase ASCII identifiers
+// such as Swarm worker roster slugs ("verifier-core", "http-sec-fixer", "web", "worker",
+// "integrator", "coordinator"). Capitalized single status words ("Working", "Thinking",
+// "Implementation") return false and continue translating normally.
+func looksLikeLowercaseIdentifierSlug(t string) bool {
+	if t == "" || strings.ContainsAny(t, " \t\r\n") {
+		return false
+	}
+	if t[0] < 'a' || t[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(t); i++ {
+		c := t[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
 var (
 	reNonProsePlaceholder     = regexp.MustCompile(`\[\[MGY_\d+\]\]`)
 	reNonProseMarkdownLinkURL = regexp.MustCompile(`\]\((?:https?:|file:|/)[^)\s]*\)`)
 	reNonProseBareURL         = regexp.MustCompile(`(?i)\b(?:https?|file)://[^\s<>)"']+`)
 	reNonProseInlineCode      = regexp.MustCompile("`[^`]*`")
 	reNonProseFilePath        = regexp.MustCompile(`(?:^|[\s(])(?:/[\w.+\-]+){2,}`)
-	reNonProseFileName        = regexp.MustCompile(`(?i)\b[\w.+\-]+\.(?:tsx?|jsx?|go|swift|py|rs|md|json|ya?ml|css|scss|html|sh|sql|proto|pb|xcstrings|toml|lock|mjs|cjs|vue|svelte|kt|java|c|cpp|h|hpp)\b`)
+	reNonProseWinPath         = regexp.MustCompile(`(?:^|[\s(])[A-Za-z]:\\[^\s<>)"']+`)
+	reNonProseFileName        = regexp.MustCompile(`(?i)\b[\w.+\-]+\.(?:tsx?|jsx?|go|swift|py|rs|md|json|ya?ml|css|scss|html|sh|ps1|psm1|bat|cmd|exe|sql|proto|pb|xcstrings|toml|lock|mjs|cjs|vue|svelte|kt|java|c|cpp|h|hpp)\b`)
 	reNonProseMention         = regexp.MustCompile(`@[a-zA-Z0-9_\-]+`)
 	reNonProseCodeIdent       = regexp.MustCompile(`\b(?:[a-z]+[A-Z]\w*|\w+_\w+)\b`)
 	reShellQuoted             = regexp.MustCompile(`"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'`)
 	reShellEnvAssign          = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*=\S*$`)
 	reShellFlag               = regexp.MustCompile(`(?:^|\s)--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S*)?`)
 	reShellPipeOrChain        = regexp.MustCompile(`(?:\s\|\s|\s&&\s|\s\|\|\s|;\s|\s2>&1|\s>>?\s|\$\(|\$\{)`)
-	reShellPathOrURL          = regexp.MustCompile(`(?:^|\s)(?:\.\.?/|~/|/[A-Za-z0-9_.\-/]+|https?://\S+|:[0-9]{2,5}\b)`)
+	reShellPathOrURL          = regexp.MustCompile(`(?:^|\s)(?:\.\.?/|~/|/[A-Za-z0-9_.\-/]+|[A-Za-z]:\\[^\s<>)"']+|https?://\S+|:[0-9]{2,5}\b)`)
+	rePowerShellPrompt        = regexp.MustCompile(`^(?:PS(?:\s+[A-Za-z]:\\[^>\s]*)?>|\$|%)\s+`)
+	rePowerShellCmdlet        = regexp.MustCompile(`^(?:Get|Set|New|Remove|Add|Clear|Copy|Move|Rename|Select|Where|Sort|Group|Measure|Format|Out|ConvertTo|ConvertFrom|Import|Export|Invoke|Start|Stop|Restart|Test|Resolve|Join|Split|Write|Read|ForEach|Compare|Tee|Update|Enable|Disable|Register|Unregister|Wait|Watch|Show|Hide|Push|Pop|Enter|Exit|Expand|Compress|Send|Receive|Resume|Suspend|Find|Install|Uninstall|Save|Publish|Trace|Debug|Use)-[A-Z][A-Za-z0-9]+$`)
+	rePowerShellCmdletInline  = regexp.MustCompile(`\b(?:Get|Set|New|Remove|Add|Clear|Copy|Move|Rename|Select|Where|Sort|Group|Measure|Format|Out|ConvertTo|ConvertFrom|Import|Export|Invoke|Start|Stop|Restart|Test|Resolve|Join|Split|Write|Read|ForEach|Compare|Tee|Update|Enable|Disable|Register|Unregister|Wait|Watch|Show|Hide|Push|Pop|Enter|Exit|Expand|Compress|Send|Receive|Resume|Suspend|Find|Install|Uninstall|Save|Publish|Trace|Debug|Use)-[A-Z][A-Za-z0-9]+\b`)
+	rePowerShellVar           = regexp.MustCompile(`\$(?:_|[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?)\b`)
 )
+
+var windowsShellCmds = map[string]bool{
+	"powershell": true, "powershell.exe": true, "pwsh": true, "pwsh.exe": true,
+	"cmd": true, "cmd.exe": true, "winget": true, "choco": true, "scoop": true,
+	"wmic": true, "netsh": true, "reg": true, "reg.exe": true, "sc.exe": true,
+	"tasklist": true, "taskkill": true, "findstr": true, "robocopy": true, "xcopy": true,
+	"icacls": true, "takeown": true, "schtasks": true, "certutil": true,
+	"wsl": true, "wsl.exe": true, "where.exe": true,
+}
 
 var unambiguousShellCmds = map[string]bool{
 	"git": true, "gh": true, "curl": true, "wget": true,
@@ -360,7 +469,7 @@ var unambiguousShellCmds = map[string]bool{
 }
 
 var ambiguousShellCmds = map[string]bool{
-	"go": true, "make": true, "find": true, "open": true, "cat": true, "head": true, "tail": true,
+	"go": true, "swarm": true, "make": true, "find": true, "open": true, "cat": true, "head": true, "tail": true,
 	"sort": true, "cut": true, "diff": true, "kill": true, "time": true, "watch": true, "test": true,
 	"set": true, "echo": true, "export": true, "source": true, "patch": true, "date": true, "touch": true,
 	"less": true, "more": true, "read": true, "wait": true, "sleep": true, "which": true, "ping": true, "env": true,
@@ -369,6 +478,10 @@ var ambiguousShellCmds = map[string]bool{
 var goSubcommands = map[string]bool{
 	"build": true, "test": true, "run": true, "mod": true, "get": true, "vet": true,
 	"fmt": true, "install": true, "tool": true, "env": true, "version": true, "generate": true, "work": true, "clean": true, "doc": true, "list": true,
+}
+
+var swarmSubcommands = map[string]bool{
+	"status": true, "models": true, "add": true, "model": true, "kill": true, "title": true,
 }
 
 func countUnquotedEnglishGlueWords(unquoted string) int {
@@ -396,21 +509,30 @@ func looksLikeShellCommand(t string) bool {
 	if strings.Contains(s, "\n\n") || reNonProsePlaceholder.MatchString(s) {
 		return false
 	}
-	// Strip optional leading shell prompt "$ " / "% "
-	if strings.HasPrefix(s, "$ ") || strings.HasPrefix(s, "% ") {
-		s = strings.TrimSpace(s[2:])
+	// Strip optional leading shell prompt "$ " / "% " / "PS C:\...>"
+	s = strings.TrimSpace(rePowerShellPrompt.ReplaceAllString(s, ""))
+	if s == "" {
+		return false
 	}
 	// Strip quoted arguments before analyzing prose glue words or flags/pipes.
 	unquoted := reShellQuoted.ReplaceAllString(s, " ")
-	if strings.Contains(unquoted, ". ") || strings.HasSuffix(strings.TrimSpace(unquoted), ".") && !reShellPipeOrChain.MatchString(unquoted) && !reShellFlag.MatchString(unquoted) {
+	fields := strings.Fields(unquoted)
+	if len(fields) < 2 {
+		return false
+	}
+	hasPSCmdlet := false
+	for _, f := range fields {
+		cleanTok := strings.Trim(f, ".,;:!?()[]{}|&")
+		if rePowerShellCmdlet.MatchString(cleanTok) {
+			hasPSCmdlet = true
+			break
+		}
+	}
+	if strings.Contains(unquoted, ". ") || strings.HasSuffix(strings.TrimSpace(unquoted), ".") && !reShellPipeOrChain.MatchString(unquoted) && !reShellFlag.MatchString(unquoted) && !hasPSCmdlet {
 		// Natural English sentences often end with a period and lack flags/pipes.
 		if countUnquotedEnglishGlueWords(unquoted) >= 2 {
 			return false
 		}
-	}
-	fields := strings.Fields(unquoted)
-	if len(fields) < 2 {
-		return false
 	}
 
 	// Skip leading environment variable assignments (e.g. CGO_ENABLED=0 GOOS=linux go build ...)
@@ -425,15 +547,30 @@ func looksLikeShellCommand(t string) bool {
 	}
 
 	cmd := fields[idx]
-	// Executable path invocation (e.g. ./scripts/deploy.sh --env=prod or /usr/local/bin/foo bar)
-	if strings.HasPrefix(cmd, "./") || strings.HasPrefix(cmd, "../") || strings.HasPrefix(cmd, "/") || strings.HasPrefix(cmd, "~/") {
+	cmdClean := strings.TrimRight(strings.TrimLeft(cmd, "(&|"), ";,)")
+	cmdLower := strings.ToLower(cmdClean)
+	// Executable path invocation (e.g. ./scripts/deploy.sh --env=prod, C:\Tools\run.exe, or .\script.ps1)
+	if strings.HasPrefix(cmdClean, "./") || strings.HasPrefix(cmdClean, "../") || strings.HasPrefix(cmdClean, "/") || strings.HasPrefix(cmdClean, "~/") ||
+		strings.HasPrefix(cmdClean, `.\`) || (len(cmdClean) >= 3 && cmdClean[1] == ':' && cmdClean[2] == '\\') {
 		return countUnquotedEnglishGlueWords(unquoted) <= 1
 	}
 
 	hasFlag := reShellFlag.MatchString(unquoted)
 	hasPipe := reShellPipeOrChain.MatchString(unquoted)
 	hasPath := reShellPathOrURL.MatchString(unquoted)
+	hasPSVar := rePowerShellVar.MatchString(unquoted)
 	glueCount := countUnquotedEnglishGlueWords(unquoted)
+
+	if rePowerShellCmdlet.MatchString(cmdClean) {
+		return glueCount <= 2 || hasFlag || hasPipe || hasPSVar
+	}
+
+	if windowsShellCmds[cmdLower] {
+		if glueCount >= 3 && !hasFlag && !hasPipe && !hasPath && !hasPSCmdlet {
+			return false
+		}
+		return true
+	}
 
 	if unambiguousShellCmds[cmd] {
 		// Reject accidental English sentences starting with lowercase tool name (unlikely, extra safety).
@@ -447,14 +584,23 @@ func looksLikeShellCommand(t string) bool {
 		if cmd == "go" && idx+1 < len(fields) && goSubcommands[fields[idx+1]] && glueCount <= 1 {
 			return true
 		}
-		if (hasFlag || hasPipe || hasPath || hadEnvAssign || (cmd == "export" && idx+1 < len(fields) && strings.Contains(fields[idx+1], "="))) && glueCount <= 1 {
+		if cmd == "swarm" && idx+1 < len(fields) && swarmSubcommands[fields[idx+1]] && glueCount <= 1 {
+			return true
+		}
+		if (hasFlag || hasPipe || hasPath || hadEnvAssign || hasPSCmdlet || (cmd == "export" && idx+1 < len(fields) && strings.Contains(fields[idx+1], "="))) && glueCount <= 1 {
 			return true
 		}
 		return false
 	}
 
+	// Pipeline containing PowerShell cmdlets (e.g. `foo | Select-Object Name, Length`).
+	// Require a shell pipe/chain so natural-language prose mentioning `Select-Object -First 10`
+	// still translates its prose while protectMachineText shields the cmdlet span.
+	if hasPSCmdlet && hasPipe && glueCount <= 1 {
+		return true
+	}
 	// Generic unlisted binary in a shell pipeline/chain with flags or paths (e.g. `mytool --flag | jq .`)
-	if hasPipe && (hasFlag || hasPath || hadEnvAssign) && glueCount <= 1 {
+	if hasPipe && (hasFlag || hasPath || hadEnvAssign || hasPSVar) && glueCount <= 1 {
 		return true
 	}
 	return false
@@ -466,6 +612,9 @@ func stripNonProseTokensForScriptCheck(s string) string {
 	cleaned = reNonProseMarkdownLinkURL.ReplaceAllString(cleaned, "]")
 	cleaned = reNonProseBareURL.ReplaceAllString(cleaned, " ")
 	cleaned = reNonProseFilePath.ReplaceAllString(cleaned, " ")
+	cleaned = reNonProseWinPath.ReplaceAllString(cleaned, " ")
+	cleaned = rePowerShellCmdletInline.ReplaceAllString(cleaned, " ")
+	cleaned = rePowerShellVar.ReplaceAllString(cleaned, " ")
 	cleaned = reNonProseFileName.ReplaceAllString(cleaned, " ")
 	cleaned = reNonProseMention.ReplaceAllString(cleaned, " ")
 	cleaned = reNonProseCodeIdent.ReplaceAllString(cleaned, " ")
@@ -482,7 +631,7 @@ func stepDetailNeedsTranslation(raw, targetLang string) bool {
 		(strings.HasPrefix(t, "[") && strings.HasSuffix(t, "]")) {
 		return false
 	}
-	if looksLikeBareCodeToken(t) || looksLikeShellCommand(t) {
+	if looksLikeBareCodeToken(t) || looksLikeShellCommand(t) || looksLikeLowercaseIdentifierSlug(t) {
 		return false
 	}
 
@@ -881,6 +1030,10 @@ func evaluateStepDetailTranslateGate(prefs AIAssistPrefs, kinds []string, source
 			cat = "focus"
 			ok = liveStatusOn
 			reason = "liveStatusTranslateEnabled=false"
+		case "side_question_title":
+			cat = "title"
+			ok = prefs.TitleTranslateEnabled || liveStatusOn
+			reason = "titleOrLiveStatusTranslateEnabled=false"
 		case "subagent":
 			cat = "step_detail"
 			ok = prefs.StepDetailTranslateEnabled || liveStatusOn
@@ -1047,6 +1200,10 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 		limit = stepDetailMaxBatchItems
 	}
 
+	// Cold-load translation caches from disk outside locks to avoid stalling concurrent callers.
+	sd.ensureLoaded(stepDetailCacheFilePath())
+	lt.ensureLoaded(liveTextCacheFilePath())
+
 	sd.mu.Lock()
 	sd.ensureLoadedLocked()
 	lt.mu.Lock()
@@ -1076,8 +1233,8 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 			k := makeLiveTextCacheKey(liveTextKindFocus, targetLang, trimmed)
 			liveCacheKeys = []string{k}
 			writeLiveKey = k
-		case "title", "task", "subagent":
-			// Reuse gateway-warmed step/title/subagent/running-task translations read-only (0 LLM cost).
+		case "title", "task", "subagent", "side_question_title":
+			// Reuse gateway-warmed step/title/subagent/running-task/side-question translations read-only (0 LLM cost).
 			if shortSingleLine {
 				liveCacheKeys = []string{
 					makeLiveTextCacheKey(liveTextKindStep, targetLang, trimmed),
@@ -1266,6 +1423,22 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 	reqCtx := r.Context()
 	snap := p.translationSnapshot()
 
+	sd.mu.Lock()
+	if sd.closed {
+		for _, slot := range pending {
+			if ch, ok := sd.inFlight[slot.cacheKey]; ok {
+				delete(sd.inFlight, slot.cacheKey)
+				close(ch)
+			}
+		}
+		sd.mu.Unlock()
+		writeJSONOK(w, result)
+		return
+	}
+	baseCtx := sd.baseContextLocked()
+	sd.wg.Add(1)
+	sd.mu.Unlock()
+
 	safeGo("stepDetail.translateBatch", func() {
 		sentOutcome := false
 		defer func() {
@@ -1280,6 +1453,7 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 			if !sentOutcome {
 				doneCh <- batchOutcome{}
 			}
+			sd.wg.Done()
 		}()
 
 		const (
@@ -1301,7 +1475,7 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 
 		// Pack up to 12 items (<= 4500 runes) per LLM call instead of 4 items, slashing prompt-header overhead 3x.
 		for start := 0; start < len(texts); {
-			if !snap.current(p) {
+			if baseCtx.Err() != nil || !snap.current(p) {
 				return
 			}
 			if start > 0 && reqCtx.Err() != nil {
@@ -1326,9 +1500,11 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 			chunkTexts := texts[start:end]
 			if useMachine {
 				machineCtx, cancel := context.WithTimeout(reqCtx, stepDetailTranslateTimeout)
+				stopShutdown := context.AfterFunc(baseCtx, cancel)
 				rows, err := p.translateMachine(machineCtx, snap.machineRouteSnapshot(targetLang), targetLang, chunkTexts)
+				stopShutdown()
 				cancel()
-				if !snap.current(p) {
+				if baseCtx.Err() != nil || !snap.current(p) {
 					return
 				}
 				if reqCtx.Err() != nil {
@@ -1353,9 +1529,12 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 			}
 			chunkPrompt := buildStepDetailBatchPrompt(chunkTexts, targetLang, targetLangName)
 
-			primaryCtx, primaryCancel := context.WithTimeout(context.Background(), stepDetailTranslateTimeout)
+			primaryCtx, primaryCancel := context.WithTimeout(baseCtx, stepDetailTranslateTimeout)
 			rawResp, chunkModel, primaryErr := p.CallTranslationModelResponse(primaryCtx, chunkPrompt, nil)
 			primaryCancel()
+			if baseCtx.Err() != nil {
+				return
+			}
 			usedModel = chunkModel
 			llmCalls++
 			totalUsage.Add(chunkModel.Usage)
@@ -1380,7 +1559,7 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 				if len(parsedMap) == 0 && len(chunkTexts) > 1 {
 					recovered := 0
 					for relIdx, singleText := range chunkTexts {
-						if !snap.current(p) {
+						if baseCtx.Err() != nil || !snap.current(p) {
 							return
 						}
 						if recovered >= maxSingleRecoveryItems {
@@ -1395,9 +1574,12 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 							break
 						}
 						recovered++
-						singleCtx, singleCancel := context.WithTimeout(context.Background(), stepDetailTranslateTimeout)
+						singleCtx, singleCancel := context.WithTimeout(baseCtx, stepDetailTranslateTimeout)
 						sResp, sModel, sErr := p.CallTranslationModelResponse(singleCtx, buildSingleItemDirectPrompt(singleText, targetLang, targetLangName), nil)
 						singleCancel()
+						if baseCtx.Err() != nil {
+							return
+						}
 						llmCalls++
 						totalUsage.Add(sModel.Usage)
 						if sErr != nil {
@@ -1440,7 +1622,7 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 		}
 
 		// Partial or full fallback retry ONLY for genuine missing/rejected non-proper-noun items.
-		if !useMachine && snap.current(p) && !rateLimited && !canceledNoBackoff && len(accepted) < len(pending) {
+		if !useMachine && baseCtx.Err() == nil && snap.current(p) && !rateLimited && !canceledNoBackoff && len(accepted) < len(pending) {
 			missingIdx := make([]int, 0, len(pending)-len(accepted))
 			missingTexts := make([]string, 0, len(pending)-len(accepted))
 			for i, slot := range pending {
@@ -1450,11 +1632,14 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 				}
 			}
 			if len(missingTexts) > 0 {
-				if fb := p.ResolveTranslationFallbackModel(context.Background(), usedModel.Enum); fb != nil {
-					fbCtx, fbCancel := context.WithTimeout(context.Background(), stepDetailFallbackTimeout)
+				if fb := p.ResolveTranslationFallbackModel(baseCtx, usedModel.Enum); fb != nil {
+					fbCtx, fbCancel := context.WithTimeout(baseCtx, stepDetailFallbackTimeout)
 					fbPrompt := buildStepDetailBatchPrompt(missingTexts, targetLang, targetLangName)
 					fbResp, fbUsed, fbErr := p.CallTranslationModelResponse(fbCtx, fbPrompt, fb)
 					fbCancel()
+					if baseCtx.Err() != nil {
+						return
+					}
 					llmCalls++
 					totalUsage.Add(fbUsed.Usage)
 					if fbErr == nil {
@@ -1482,12 +1667,15 @@ func (p *Proxy) HandleAIAssistTranslate(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 
+		if baseCtx.Err() != nil {
+			return
+		}
 		batchTranslations := make(map[string]string, len(pending))
 		translatedNow := 0
 		var samples []TranslationLogSample
 		sd.mu.Lock()
 		lt.mu.Lock()
-		if !snap.current(p) {
+		if sd.closed || !snap.current(p) {
 			lt.mu.Unlock()
 			sd.mu.Unlock()
 			return

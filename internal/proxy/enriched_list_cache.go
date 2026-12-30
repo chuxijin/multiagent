@@ -18,10 +18,15 @@ const (
 	enrichedListCacheTTL          = 2 * time.Second
 	maxSummariesDeltaItems        = 25
 	maxSummariesDeltaBytes        = 256 * 1024
+	maxEnrichedListVariants       = 24
 	maxPerIDEnrichedCacheEntries  = 8192
 	perIDEnrichedActiveTTL        = 15 * time.Second
 	perIDEnrichedArchivedTTL      = 60 * time.Second
 )
+
+// summariesDeltaMinSpacing coalesces rapid back-to-back reactive summary bursts inside the
+// single delta worker while preserving 0ms latency for the first update after idle.
+var summariesDeltaMinSpacing = 120 * time.Millisecond
 
 type perIDEnrichedSummaryKey struct {
 	id         string
@@ -32,26 +37,28 @@ type perIDEnrichedSummaryKey struct {
 }
 
 type perIDEnrichedSummaryEntry struct {
-	key            perIDEnrichedSummaryKey
-	marshaled      json.RawMessage
-	isArchived     bool
-	filteredOut    bool
-	inspectedFresh bool
-	hasError       bool
-	needsInput     bool
-	isLikelyUnread bool
-	wasUntitled    bool
-	isCloud        bool
-	cachedAt       time.Time
+	key               perIDEnrichedSummaryKey
+	marshaled         json.RawMessage
+	isArchived        bool
+	isProjectArchived bool
+	filteredOut       bool
+	inspectedFresh    bool
+	hasError          bool
+	needsInput        bool
+	isLikelyUnread    bool
+	wasUntitled       bool
+	isCloud           bool
+	cachedAt          time.Time
 }
 
 type enrichedListCacheKey struct {
-	variant         string
-	port            int
-	token           string
-	rawListSig      uint64
-	enrichmentVer   uint64
-	invalidationGen uint64
+	variant             string
+	port                int
+	token               string
+	rawListSig          uint64
+	archivedProjectsSig uint64
+	enrichmentVer       uint64
+	invalidationGen     uint64
 }
 
 type enrichedListCacheEntry struct {
@@ -120,7 +127,7 @@ func (c *enrichedListCache) getPerID(
 		return nil, false
 	}
 	ttl := perIDEnrichedActiveTTL
-	if ent.isArchived {
+	if ent.isArchived || ent.isProjectArchived {
 		ttl = perIDEnrichedArchivedTTL
 	}
 	if now.Sub(ent.cachedAt) >= ttl {
@@ -142,7 +149,7 @@ func (c *enrichedListCache) putPerIDBatch(items []*perIDEnrichedSummaryEntry) {
 		now := time.Now()
 		for k, v := range c.perIDEntries {
 			ttl := perIDEnrichedActiveTTL
-			if v.isArchived {
+			if v.isArchived || v.isProjectArchived {
 				ttl = perIDEnrichedArchivedTTL
 			}
 			if now.Sub(v.cachedAt) >= ttl {
@@ -187,7 +194,7 @@ func (c *enrichedListCache) sweepExpired(now time.Time) int {
 			continue
 		}
 		ttl := perIDEnrichedActiveTTL
-		if v.isArchived {
+		if v.isArchived || v.isProjectArchived {
 			ttl = perIDEnrichedArchivedTTL
 		}
 		if now.Sub(v.cachedAt) >= ttl {
@@ -248,12 +255,37 @@ func (c *enrichedListCache) put(key enrichedListCacheKey, respBytes []byte, etag
 	if c.variants == nil {
 		c.variants = make(map[string]*enrichedListCacheEntry, 4)
 	}
+	now := time.Now()
+	if _, exists := c.variants[key.variant]; !exists && len(c.variants) >= maxEnrichedListVariants {
+		for k, v := range c.variants {
+			if v == nil || now.Sub(v.cachedAt) >= enrichedListCacheTTL {
+				delete(c.variants, k)
+			}
+		}
+		if len(c.variants) >= maxEnrichedListVariants {
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range c.variants {
+				if oldestKey == "" || v == nil || v.cachedAt.Before(oldestAt) {
+					oldestKey = k
+					if v != nil {
+						oldestAt = v.cachedAt
+					} else {
+						oldestAt = time.Time{}
+					}
+				}
+			}
+			if oldestKey != "" {
+				delete(c.variants, oldestKey)
+			}
+		}
+	}
 	c.variants[key.variant] = &enrichedListCacheEntry{
 		key:           key,
 		respBytes:     respBytes,
 		etag:          etag,
 		archivedCount: archivedCount,
-		cachedAt:      time.Now(),
+		cachedAt:      now,
 	}
 }
 
@@ -525,17 +557,29 @@ func (p *Proxy) runSummariesDeltaWorker() {
 		c.deltaWorkerRunning = false
 		c.mu.Unlock()
 	}()
+	var lastRunAt time.Time
 	for {
 		c.mu.Lock()
 		work := c.pendingDelta
-		c.pendingDelta = nil
 		if work == nil {
 			c.deltaWorkerRunning = false
 			c.mu.Unlock()
 			return
 		}
+		spacing := summariesDeltaMinSpacing
+		if spacing > 0 && !lastRunAt.IsZero() {
+			if wait := spacing - time.Since(lastRunAt); wait > 0 {
+				// Leave work queued so any additional reactive frames arriving during the brief
+				// coalescing window merge into the same pendingDelta batch.
+				c.mu.Unlock()
+				time.Sleep(wait)
+				continue
+			}
+		}
+		c.pendingDelta = nil
 		c.mu.Unlock()
 
+		lastRunAt = time.Now()
 		p.computeAndPublishSummariesDelta(context.Background(), work.prevRev, work.newRev, work.needFullDelta, work.needActiveDelta)
 	}
 }

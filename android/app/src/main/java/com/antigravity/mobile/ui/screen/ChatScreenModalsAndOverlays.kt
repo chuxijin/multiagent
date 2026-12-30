@@ -109,6 +109,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -242,6 +243,9 @@ import com.antigravity.mobile.ui.viewmodel.confirmGuestShareElevatedRisk
 import com.antigravity.mobile.ui.viewmodel.createGuestShareFromPrompt
 import com.antigravity.mobile.ui.viewmodel.dismissGuestShareCreatePrompt
 import com.antigravity.mobile.ui.viewmodel.dismissGuestShareElevatedRiskOnly
+import com.antigravity.mobile.ui.viewmodel.resolveNextQuotaReset5h
+import com.antigravity.mobile.ui.viewmodel.schedulePrompt
+import com.antigravity.mobile.ui.viewmodel.updateScheduledPrompt
 
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -396,7 +400,12 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
         )
     }
 
-    // "+" attachment panel (camera, recent photos & videos, add file) — classic sheet when Glass Popover is OFF
+    val canScheduleInCurrentChat = uiState.cascadeId.isNotBlank() &&
+        !uiState.cascadeId.startsWith("local_draft_") &&
+        !uiState.cascadeId.startsWith("draft_") &&
+        uiState.parentConversationId.isNullOrBlank()
+
+    // "+" attachment panel (camera, recent photos & videos, add file, scheduled prompt) — classic sheet when Glass Popover is OFF
     if (showAttachmentSheet && !useGlassAttachmentPopover) {
         AttachmentPickerSheet(
             remainingImageSlots = (ChatViewModel.MAX_DRAFT_IMAGES - uiState.selectedImages.size).coerceAtLeast(0),
@@ -423,7 +432,15 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                     cameraPermissionLauncher.launch(android.Manifest.permission.CAMERA)
                 }
             },
-            onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) }
+            onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+            canSchedulePrompt = canScheduleInCurrentChat,
+            scheduledPromptCount = uiState.scheduledMessages.size,
+            onOpenSchedulePrompt = {
+                dismissKeyboard()
+                isInputExpanded = false
+                editingScheduledPrompt = null
+                showSchedulePromptDialog = true
+            }
         )
     }
 
@@ -1364,7 +1381,7 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                         BasicTextField(
                             value = inputFieldValue,
                             onValueChange = { newValue ->
-                                composerState.fieldValue = newValue
+                                composerState.updateFieldValue(newValue)
                                 if (newValue.text != inputText) {
                                     viewModel.onInputTextChanged(newValue.text)
                                 }
@@ -1376,6 +1393,12 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                                     if (focusState.isFocused != isExpandedInputFocused) {
                                         isExpandedInputFocused = focusState.isFocused
                                     }
+                                }
+                                .onPreviewKeyEvent { keyEvent ->
+                                    handleComposerPreviewKeyEvent(
+                                        keyEvent = keyEvent,
+                                        fromExpandedOverlay = true
+                                    )
                                 }
                                 .verticalScroll(editorScrollState)
                                 .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -1401,25 +1424,30 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                         )
 
                         if (overlaySlashQuery != null && !uiState.showMentionPicker) {
+                            val overlayFilteredSlash = com.antigravity.mobile.data.model.SlashCommandFilter.filter(uiState.slashCommands, overlaySlashQuery)
+                            LaunchedEffect(overlayFilteredSlash.size, overlaySlashQuery) {
+                                composerState.slashHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.clampAfterListChange(
+                                    composerState.slashHighlightedIndex,
+                                    overlayFilteredSlash.size
+                                )
+                            }
                             SlashCommandPicker(
-                                commands = com.antigravity.mobile.data.model.SlashCommandFilter.filter(uiState.slashCommands, overlaySlashQuery),
+                                commands = overlayFilteredSlash,
                                 selectedNames = uiState.selectedSlashCommands.map { it.name }.toSet(),
                                 isLoading = uiState.isLoadingSlashCommands,
+                                highlightedIndex = composerState.slashHighlightedIndex,
                                 onSelect = {
-                                    composerState.isSlashPickerDismissed = false
                                     val cursorForStrip = activeSlashMatch?.endIndex ?: inputFieldValue.selection.start
-                                    if (it.name.equals("workflow", ignoreCase = true)) {
-                                        val nextCursor = viewModel.stripTrailingSlashQuery(cursorForStrip)
-                                        composerState.pendingSlashCursor = nextCursor
-                                        isInputExpanded = false
-                                        showWorkflowTemplateSheet = true
-                                    } else {
-                                        com.antigravity.mobile.ui.components.SlashUsageLocalStore.record(context, it.name)
-                                        val nextCursor = viewModel.selectSlashCommand(it, cursorForStrip)
-                                        composerState.pendingSlashCursor = nextCursor
-                                    }
+                                    selectSlashOptionFromComposer(
+                                        option = it,
+                                        cursorForStrip = cursorForStrip,
+                                        fromExpandedOverlay = true
+                                    )
                                 },
-                                onDismiss = { composerState.isSlashPickerDismissed = true },
+                                onDismiss = {
+                                    composerState.slashHighlightedIndex = null
+                                    composerState.isSlashPickerDismissed = true
+                                },
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .padding(horizontal = 8.dp, vertical = 6.dp)
@@ -1427,23 +1455,52 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                         }
 
                         if (uiState.showMentionPicker) {
+                            LaunchedEffect(uiState.mentionCandidates.size, uiState.mentionQuery) {
+                                composerState.mentionHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.clampAfterListChange(
+                                    composerState.mentionHighlightedIndex,
+                                    uiState.mentionCandidates.size
+                                )
+                            }
                             ContextMentionPicker(
                                 candidates = uiState.mentionCandidates,
                                 selectedItems = uiState.selectedContextItems,
                                 query = uiState.mentionQuery,
                                 isLoading = uiState.isLoadingMentions,
                                 maxHeight = 260.dp,
+                                highlightedIndex = composerState.mentionHighlightedIndex,
+                                onMoveHighlightPrev = {
+                                    composerState.mentionHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.movePrevious(
+                                        composerState.mentionHighlightedIndex,
+                                        uiState.mentionCandidates.size
+                                    )
+                                },
+                                onMoveHighlightNext = {
+                                    composerState.mentionHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.moveNext(
+                                        composerState.mentionHighlightedIndex,
+                                        uiState.mentionCandidates.size
+                                    )
+                                },
+                                onConfirmHighlighted = {
+                                    val idx = com.antigravity.mobile.data.service.PickerKeyboardNavigator.resolvedConfirmIndex(
+                                        composerState.mentionHighlightedIndex,
+                                        uiState.mentionCandidates.size
+                                    )
+                                    if (idx != null) {
+                                        haptic.light()
+                                        selectMentionItemFromComposer(uiState.mentionCandidates[idx])
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                },
                                 onQueryChange = { viewModel.searchContextMentions(it) },
                                 onSelect = { item ->
-                                    val cursor = if (inputFieldValue.selection.collapsed) inputFieldValue.selection.start else inputText.length
-                                    val (stripped, nextCursor) = com.antigravity.mobile.data.model.SlashCommandFilter.stripActiveAtMention(inputText, cursor)
-                                    if (stripped != inputText) {
-                                        composerState.pendingSlashCursor = nextCursor
-                                        viewModel.onInputTextChanged(stripped)
-                                    }
-                                    viewModel.addContextMention(item)
+                                    selectMentionItemFromComposer(item)
                                 },
-                                onDismiss = { viewModel.closeMentionPicker(userDismissed = true) },
+                                onDismiss = {
+                                    composerState.mentionHighlightedIndex = null
+                                    viewModel.closeMentionPicker(userDismissed = true)
+                                },
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .padding(horizontal = 8.dp, vertical = 6.dp)
@@ -1556,68 +1613,8 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
 
                         when {
                             overlayHasSendable || !overlayActivelyRunning -> {
-                                val overlayIsBtw = run {
-                                    val slashCmds = uiState.selectedSlashCommands
-                                    (slashCmds.size == 1 && slashCmds[0].name.equals("btw", ignoreCase = true)) ||
-                                        (slashCmds.isEmpty() && com.antigravity.mobile.data.model.SlashCommandFilter.parseTypedBtw(inputText.trim()) != null)
-                                }
-                                val overlayIsDraftCid = uiState.cascadeId.isBlank() || uiState.cascadeId.startsWith("local_draft_") || uiState.cascadeId.startsWith("draft_")
-                                val overlayBusyOrQueued = overlayActivelyRunning || uiState.queuedMessages.isNotEmpty()
-                                val overlayCanAlternate = overlaySendEnabled && overlayBusyOrQueued && !overlayIsDraftCid && !overlayIsBtw
+                                val overlayCanAlternate = canAlternateSendDraft(inputText, overlayActivelyRunning)
                                 val overlayAltTargetsImmediate = !isImmediateDeliveryStrategy
-                                val triggerExpandedSend: (SendDeliveryOverride) -> Unit = { deliveryOverride ->
-                                    val trimmedSend = inputText.trim()
-                                    val slashCmds = uiState.selectedSlashCommands
-                                    val isSlashBtw = slashCmds.size == 1 && slashCmds[0].name.equals("btw", ignoreCase = true)
-                                    val parsedTypedBtw = if (slashCmds.isEmpty()) com.antigravity.mobile.data.model.SlashCommandFilter.parseTypedBtw(trimmedSend) else null
-                                    if (isSlashBtw || parsedTypedBtw != null) {
-                                        haptic.light()
-                                        dismissKeyboard()
-                                        isInputExpanded = false
-                                        val q = if (isSlashBtw) trimmedSend else (parsedTypedBtw ?: "")
-                                        val hasExtras = uiState.selectedImages.isNotEmpty() || uiState.selectedFiles.isNotEmpty() || uiState.selectedContextItems.isNotEmpty()
-                                        val cid = uiState.cascadeId
-                                        val isDraftCid = cid.isBlank() || cid.startsWith("local_draft_") || cid.startsWith("draft_")
-                                        if (!viewModel.checkFilesReadyForBtw()) {
-                                            // attachmentNotice already updated; keep draft intact
-                                        } else if ((q.isNotEmpty() || hasExtras) && !isDraftCid) {
-                                            val snap = viewModel.consumeDraftForBtw(inputText)
-                                            coroutineScope.launch {
-                                                val ok = viewModel.startBtwAndOpen(
-                                                    question = q,
-                                                    images = snap.images,
-                                                    files = snap.files,
-                                                    contextItems = snap.contextItems
-                                                ) { newId, newTitle ->
-                                                    openChildConversation(newId, newTitle)
-                                                }
-                                                if (!ok) viewModel.restoreDraftForBtw(snap)
-                                            }
-                                        } else {
-                                            if (!hasExtras) {
-                                                viewModel.onInputTextChanged("")
-                                                viewModel.clearSlashCommands()
-                                            }
-                                            btwAnchorStepIndex = null
-                                            btwAnchorPreview = null
-                                            btwSelectedQuote = null
-                                            showBtwSheet = true
-                                        }
-                                    } else {
-                                        val hasActiveBgWork = uiState.runningTasks.hasBlockingTasks || uiState.subagents.any { it.isRunning }
-                                        if (deliveryOverride == SendDeliveryOverride.IMMEDIATE && hasActiveBgWork && !overlayIsDraftCid) {
-                                            queuedItemToSendNow = null
-                                            pendingSendAllMergedConfirm = false
-                                            pendingForceImmediateDraftConfirm = true
-                                            showSendQueuedNowConfirmDialog = true
-                                        } else {
-                                            haptic.light()
-                                            dismissKeyboard()
-                                            isInputExpanded = false
-                                            viewModel.sendCurrentMessage(deliveryOverride = deliveryOverride)
-                                        }
-                                    }
-                                }
                                 SendHoldCircleButton(
                                     diameter = 36.dp,
                                     iconSize = 17.dp,
@@ -1626,13 +1623,18 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
                                     alternateTargetsImmediate = overlayAltTargetsImmediate,
                                     colors = colors,
                                     onTapSend = {
-                                        triggerExpandedSend(SendDeliveryOverride.AUTO)
+                                        haptic.light()
+                                        dispatchComposerSend(
+                                            deliveryOverride = SendDeliveryOverride.AUTO,
+                                            collapseExpandedOnSend = true
+                                        )
                                     },
                                     onLongPressAlternateSend = {
                                         haptic.medium()
-                                        triggerExpandedSend(
-                                            if (overlayAltTargetsImmediate) SendDeliveryOverride.IMMEDIATE
-                                            else SendDeliveryOverride.QUEUE
+                                        dispatchComposerSend(
+                                            deliveryOverride = if (overlayAltTargetsImmediate) SendDeliveryOverride.IMMEDIATE
+                                            else SendDeliveryOverride.QUEUE,
+                                            collapseExpandedOnSend = true
                                         )
                                     },
                                     showShadow = false
@@ -1711,7 +1713,63 @@ internal fun BoxScope.ChatScreenModalsAndOverlays(host: ChatScreenUiHost) {
         onOpenContextMention = {
             dismissKeyboard()
             viewModel.openMentionPicker("", manual = true)
+        },
+        canSchedulePrompt = canScheduleInCurrentChat,
+        scheduledPromptCount = uiState.scheduledMessages.size,
+        onOpenSchedulePrompt = {
+            dismissKeyboard()
+            isInputExpanded = false
+            editingScheduledPrompt = null
+            showSchedulePromptDialog = true
         }
     )
+
+    // Full-screen Scheduled Prompt creation / edit modal
+    if (showSchedulePromptDialog) {
+        val editing = editingScheduledPrompt
+        val draftAttachmentCount = uiState.selectedImages.size +
+            uiState.selectedFiles.size +
+            uiState.selectedContextItems.size +
+            uiState.selectedSlashCommands.size
+        SchedulePromptDialog(
+            initialText = viewModel.inputText.value,
+            initialModelId = uiState.activeModel,
+            availableModels = modelCatalog?.models.orEmpty(),
+            editingItem = editing,
+            lockedAttachmentCount = if (editing != null) editing.effectiveAttachmentCount else draftAttachmentCount,
+            existingSchedules = uiState.scheduledMessages,
+            graceWindowSec = uiState.scheduledGraceWindowSec,
+            resolveQuotaReset5h = { mid -> viewModel.resolveNextQuotaReset5h(mid) },
+            onDismiss = {
+                showSchedulePromptDialog = false
+                editingScheduledPrompt = null
+            },
+            onSubmit = { text, deliverAtMs, triggerKind, modelId, modelName ->
+                if (editing != null) {
+                    viewModel.updateScheduledPrompt(
+                        item = editing,
+                        text = text,
+                        deliverAtMs = deliverAtMs,
+                        triggerKind = triggerKind,
+                        model = modelId,
+                        targetModelName = modelName
+                    ).onSuccess {
+                        phase3Notice = "已更新定时发送".loc
+                    }
+                } else {
+                    viewModel.schedulePrompt(
+                        text = text,
+                        deliverAtMs = deliverAtMs,
+                        triggerKind = triggerKind,
+                        model = modelId,
+                        targetModelName = modelName,
+                        consumeComposerDraft = true
+                    ).onSuccess {
+                        phase3Notice = "已预约定时发送".loc
+                    }
+                }
+            }
+        )
+    }
     }
 }

@@ -146,21 +146,75 @@ internal fun shouldRestoreReturnToBottom(
 }
 
 /**
- * Maps every LazyColumn render key (raw `id`, `stableRenderKey` such as `user-cid-*`, and
- * `shared_*` branch-prefix keys) back to the message's canonical identifier.
+ * Builds a collision-free key list for Compose `LazyColumn` items.
+ *
+ * The first occurrence of a key preserves its exact canonical value (such as `"user-cid-<cid>"`
+ * for flicker-free optimistic -> confirmed transitions). Any duplicate key (e.g., poisoned local
+ * cache or upstream trajectory emitting two user steps with the same `clientMessageId`) is
+ * deterministically disambiguated so `SubcomposeLayout` can never throw `IllegalArgumentException`.
+ */
+internal fun buildUniqueLazyMessageKeys(
+    messages: List<GatewayMessageItem>,
+    keyPrefix: String = "",
+    keySelector: (GatewayMessageItem) -> String = { it.stableRenderKey }
+): List<String> {
+    if (messages.isEmpty()) return emptyList()
+    val keys = ArrayList<String>(messages.size)
+    val seen = HashSet<String>(messages.size * 2)
+    for (index in messages.indices) {
+        val msg = messages[index]
+        val raw = keySelector(msg).ifBlank {
+            msg.id.ifBlank { "${msg.timestamp}_${msg.role}_${msg.stepIndex ?: 0}_$index" }
+        }
+        val base = if (keyPrefix.isEmpty()) raw else "$keyPrefix$raw"
+        val unique = if (seen.add(base)) {
+            base
+        } else {
+            val idTag = msg.id.trim().takeIf { it.isNotEmpty() && it != raw }
+            val withId = idTag?.let { "$base#$it" }
+            if (withId != null && seen.add(withId)) {
+                withId
+            } else {
+                var suffix = 2
+                var candidate = "$base#dup$suffix"
+                while (!seen.add(candidate)) {
+                    suffix++
+                    candidate = "$base#dup$suffix"
+                }
+                candidate
+            }
+        }
+        keys.add(unique)
+    }
+    return keys
+}
+
+/**
+ * Maps every LazyColumn render key (raw `id`, `stableRenderKey` such as `user-cid-*`,
+ * disambiguated duplicate keys, and `shared_*` branch-prefix keys) back to the message's
+ * canonical identifier.
  */
 internal fun buildMessageRenderKeyLookup(
     messages: List<GatewayMessageItem>
 ): Map<String, String> {
-    val lookup = HashMap<String, String>(messages.size * 3)
-    for (msg in messages) {
+    val lookup = HashMap<String, String>(messages.size * 4)
+    val uniqueBranchKeys = buildUniqueLazyMessageKeys(messages)
+    val uniqueSharedKeys = buildUniqueLazyMessageKeys(
+        messages,
+        keyPrefix = "shared_",
+        keySelector = { if (it.id.isNotBlank()) it.id else "${it.timestamp}_${it.role}_${it.stepIndex ?: 0}" }
+    )
+    for (idx in messages.indices) {
+        val msg = messages[idx]
         val canonical = msg.id.ifBlank { msg.stableRenderKey }
         if (canonical.isBlank()) continue
         if (msg.id.isNotBlank()) lookup[msg.id] = canonical
         val renderKey = msg.stableRenderKey
-        if (renderKey.isNotBlank()) lookup[renderKey] = canonical
-        val sharedKey = "shared_${if (msg.id.isNotBlank()) msg.id else "${msg.timestamp}_${msg.role}_${msg.stepIndex ?: 0}"}"
-        lookup[sharedKey] = canonical
+        if (renderKey.isNotBlank()) lookup.putIfAbsent(renderKey, canonical)
+        val uniqueBranchKey = uniqueBranchKeys[idx]
+        if (uniqueBranchKey.isNotBlank()) lookup[uniqueBranchKey] = canonical
+        val uniqueSharedKey = uniqueSharedKeys[idx]
+        if (uniqueSharedKey.isNotBlank()) lookup[uniqueSharedKey] = canonical
     }
     return lookup
 }
@@ -198,7 +252,13 @@ internal data class ChatRenderedLayout(
     val renderedMessages: List<GatewayMessageItem>,
     val showOlderButton: Boolean,
     val showThinkingBubble: Boolean,
-    val totalLazyItemCount: Int
+    val totalLazyItemCount: Int,
+    val sharedPrefixRenderKeys: List<String> = buildUniqueLazyMessageKeys(
+        sharedPrefixMessages,
+        keyPrefix = "shared_",
+        keySelector = { if (it.id.isNotBlank()) it.id else "${it.timestamp}_${it.role}_${it.stepIndex ?: 0}" }
+    ),
+    val displayBranchRenderKeys: List<String> = buildUniqueLazyMessageKeys(displayBranchMessages)
 ) {
     fun resolveItemIndex(
         targetMessageId: String?,
@@ -212,15 +272,21 @@ internal data class ChatRenderedLayout(
         if (branchOrigin != null) prefixCount += 1 // branch_origin_banner
         if (showOlderButton) prefixCount += 1 // load_older_messages
         if (collapsesSharedPrefix && showSharedBranchContext && sharedPrefixMessages.isNotEmpty()) {
-            val sharedIdx = sharedPrefixMessages.indexOfFirst {
-                it.id == effectiveTarget || it.stableRenderKey == effectiveTarget
-            }
+            val sharedIdx = sharedPrefixMessages.indices.firstOrNull { idx ->
+                val msg = sharedPrefixMessages[idx]
+                sharedPrefixRenderKeys.getOrNull(idx) == effectiveTarget ||
+                    msg.id == effectiveTarget ||
+                    msg.stableRenderKey == effectiveTarget
+            } ?: -1
             if (sharedIdx >= 0) return prefixCount + sharedIdx
             prefixCount += sharedPrefixMessages.size + 1 // sharedPrefix + branch_fork_divider
         }
-        val branchIdx = displayBranchMessages.indexOfFirst {
-            it.id == effectiveTarget || it.stableRenderKey == effectiveTarget
-        }
+        val branchIdx = displayBranchMessages.indices.firstOrNull { idx ->
+            val msg = displayBranchMessages[idx]
+            displayBranchRenderKeys.getOrNull(idx) == effectiveTarget ||
+                msg.id == effectiveTarget ||
+                msg.stableRenderKey == effectiveTarget
+        } ?: -1
         return if (branchIdx >= 0) prefixCount + branchIdx else -1
     }
 }
@@ -420,4 +486,49 @@ internal fun shouldReconcileEntryAfterLiveSync(
     if (hasSyncFailure || !hasMessages) return false
     if (hasUserManuallyScrolledThisVisit || preserveScrollOnReturn) return false
     return true
+}
+
+/** Max wait (ms) to keep a known-stale cached session invisible on entry while awaiting the first live snapshot. */
+internal const val STALE_ENTRY_REVEAL_GRACE_MS = 420L
+
+/** Short safety cap (ms) while waiting for Frame-0 unread/bookmark scroll alignment on a fresh cache. */
+internal const val ANCHOR_ENTRY_REVEAL_GRACE_MS = 120L
+
+/** Grace delay (ms) before dimming cached messages to 0.62 alpha while live sync is in flight. */
+internal const val CACHED_SYNC_DIM_DELAY_MS = 280L
+
+/** Anti-storm floor (ms) for active-task auto-prefetch when local cache is proven behind the server. */
+internal const val URGENT_PREFETCH_COOLDOWN_MS = 600L
+
+/**
+ * Returns true when conversation list metadata proves the locally cached session snapshot is behind
+ * the server (higher stepCount or just transitioned from running to idle).
+ */
+internal fun isCachedSnapshotKnownStale(
+    expectedStepCount: Int,
+    cachedStepCount: Int,
+    expectedIsRunning: Boolean,
+    cachedIsRunning: Boolean
+): Boolean {
+    if (expectedStepCount > 0 && cachedStepCount > 0 && expectedStepCount > cachedStepCount) {
+        return true
+    }
+    if (!expectedIsRunning && cachedIsRunning) {
+        return true
+    }
+    return false
+}
+
+/**
+ * Computes effective background prefetch cooldown: bypasses the multi-second idle/running cooldown
+ * down to [URGENT_PREFETCH_COOLDOWN_MS] whenever local cache is known stale.
+ */
+internal fun effectiveActivePrefetchCooldownMs(
+    isHot: Boolean,
+    isCacheKnownStale: Boolean,
+    baseHotCooldownMs: Long = 3_500L,
+    baseIdleCooldownMs: Long = 5_000L
+): Long {
+    if (isCacheKnownStale) return URGENT_PREFETCH_COOLDOWN_MS
+    return if (isHot) baseHotCooldownMs else baseIdleCooldownMs
 }

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 )
@@ -66,11 +67,71 @@ func subagentsOfStep(s TrajectoryStep, idx int) []SubagentItem {
 	return out
 }
 
+const maxStepRenderInfoAgentDepth = 8
+
+// collectStepRenderInfoAgents recursively extracts subagent references embedded in upstream
+// StepRenderInfo (used by run_workflow and other generic multi-agent tools).
+func collectStepRenderInfoAgents(ri *TrajectoryStepRenderInfo, stepIdx int, seen map[string]struct{}, out *[]SubagentItem, depth int) {
+	if ri == nil || depth > maxStepRenderInfoAgentDepth {
+		return
+	}
+	addAgentRef := func(ref *TrajectoryStepRenderAgentRef) {
+		if ref == nil {
+			return
+		}
+		id := strings.TrimSpace(ref.ConversationID)
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		title := strings.TrimSpace(ref.Title)
+		subtitle := strings.TrimSpace(ref.Subtitle)
+		*out = append(*out, SubagentItem{
+			ConversationID: id,
+			Role:           title,
+			Title:          title,
+			Prompt:         truncateRunes(subtitle, subagentPromptMaxRunes),
+			StepIndex:      stepIdx,
+		})
+	}
+	for _, tp := range ri.TitleParts {
+		addAgentRef(tp.Agent)
+	}
+	for _, cb := range ri.ContentBlocks {
+		addAgentRef(cb.Agent)
+		if cb.Step != nil && cb.Step.RenderInfo != nil {
+			collectStepRenderInfoAgents(cb.Step.RenderInfo, stepIdx, seen, out, depth+1)
+		}
+	}
+}
+
 // buildSubagents lists the subagents a conversation dispatched, in dispatch order.
+// It prioritizes explicit INVOKE_SUBAGENT steps and supplements them with subagents embedded
+// in generic StepRenderInfo (such as run_workflow dynamic agent orchestration).
 func (p *Proxy) buildSubagents(steps []TrajectoryStep) []SubagentItem {
 	var out []SubagentItem
+	seen := make(map[string]struct{})
 	for idx, s := range steps {
-		out = append(out, subagentsOfStep(s, idx)...)
+		for _, item := range subagentsOfStep(s, idx) {
+			if _, dup := seen[item.ConversationID]; dup {
+				continue
+			}
+			seen[item.ConversationID] = struct{}{}
+			out = append(out, item)
+		}
+	}
+	for idx, s := range steps {
+		if s.Generic == nil || s.Generic.Result == nil || s.Generic.Result.StepRenderInfo == nil {
+			continue
+		}
+		stepIdx := idx
+		if s.Metadata.SourceTrajectoryStepInfo != nil && s.Metadata.SourceTrajectoryStepInfo.StepIndex > 0 {
+			stepIdx = s.Metadata.SourceTrajectoryStepInfo.StepIndex
+		}
+		collectStepRenderInfoAgents(s.Generic.Result.StepRenderInfo, stepIdx, seen, &out, 0)
 	}
 	return out
 }
@@ -203,8 +264,87 @@ type subagentLive struct {
 	Title              string
 	Parent             string
 	Root               string
+	TypeName           string
+	Role               string
+	CreatedTime        string
+	LastModified       time.Time
+	IsSideQuestion     bool
+	IsBattleFork       bool
+	IsStandaloneFork   bool
 	RunningDescendants int
 	DescendantSteps    int
+}
+
+// directChildSubagentIDsForParent returns direct child subagent conversation IDs linked to parentID
+// via the live summaries index (e.g. run_workflow spawned agents that do not emit INVOKE_SUBAGENT
+// steps). Side questions (/btw), battle-mode forks, standalone forks, deleted cascades, and native
+// Swarm members (rendered in their dedicated Swarm panel) are strictly excluded.
+func directChildSubagentIDsForParent(parentID string, idx *allTrajectoriesParsed) []string {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" || idx == nil || idx.childrenByParent == nil {
+		return nil
+	}
+	rawKids := idx.childrenByParent[parentID]
+	if len(rawKids) == 0 {
+		return nil
+	}
+	var swarmSet map[string]struct{}
+	if swMembers := directSwarmMemberConversationIDs(parentID); len(swMembers) > 0 {
+		swarmSet = make(map[string]struct{}, len(swMembers))
+		for _, mid := range swMembers {
+			swarmSet[mid] = struct{}{}
+		}
+	}
+	seen := make(map[string]struct{}, len(rawKids))
+	out := make([]string, 0, len(rawKids))
+	for _, cid := range rawKids {
+		cid = strings.TrimSpace(cid)
+		if cid == "" || cid == parentID {
+			continue
+		}
+		if _, dup := seen[cid]; dup {
+			continue
+		}
+		seen[cid] = struct{}{}
+		if IsDeletedCascade(cid) || IsCascadeDeletedOrEvicted(cid) {
+			continue
+		}
+		if defaultBtwTracker.isSideQuestion(cid) || isKnownStandaloneCascade(cid) {
+			continue
+		}
+		if swarmSet != nil {
+			if _, isSwarm := swarmSet[cid]; isSwarm {
+				continue
+			}
+		}
+		l, ok := idx.liveByID[cid]
+		if !ok || l.IsSideQuestion || l.IsBattleFork || l.IsStandaloneFork {
+			continue
+		}
+		// Keep direct children only (avoid flattening grandchildren when Parent points elsewhere).
+		if l.Parent != "" && l.Parent != parentID {
+			continue
+		}
+		out = append(out, cid)
+	}
+	if len(out) <= 1 {
+		return out
+	}
+	sort.Slice(out, func(i, j int) bool {
+		ci := idx.liveByID[out[i]].CreatedTime
+		cj := idx.liveByID[out[j]].CreatedTime
+		if ci != cj {
+			if ci == "" {
+				return false
+			}
+			if cj == "" {
+				return true
+			}
+			return ci < cj
+		}
+		return out[i] < out[j]
+	})
+	return out
 }
 
 // inspectSubagentDescendants walks the descendant tree of rootID using precomputed
@@ -221,6 +361,7 @@ func inspectSubagentDescendants(rootID string, idx *allTrajectoriesParsed) (runn
 	visited := map[string]bool{rootID: true}
 	queue := []node{{id: rootID, depth: 0}}
 	inspected := 0
+	now := time.Now()
 	for len(queue) > 0 && inspected < 128 {
 		cur := queue[0]
 		queue = queue[1:]
@@ -234,10 +375,16 @@ func inspectSubagentDescendants(rootID string, idx *allTrajectoriesParsed) (runn
 		if regKids := registeredDirectSubagentChildren(cur.id); len(regKids) > 0 {
 			children = append(children, regKids...)
 		}
-		if dbChildren := lookupDirectSubagentChildren(cur.id); len(dbChildren) > 0 {
-			for _, dc := range dbChildren {
-				registerSubagentLink(cur.id, dc)
-				children = append(children, dc)
+		if lookupDirectSubagentChildren != nil {
+			if dbChildren := lookupDirectSubagentChildren(cur.id); len(dbChildren) > 0 {
+				for _, dc := range dbChildren {
+					dc = strings.TrimSpace(dc)
+					if dc == "" || IsDeletedCascade(dc) || IsCascadeDeletedOrEvicted(dc) || isNonSubagentBranchCascade(dc, idx) {
+						continue
+					}
+					registerSubagentLink(cur.id, dc)
+					children = append(children, dc)
+				}
 			}
 		}
 		if swMembers := directSwarmMemberConversationIDs(cur.id); len(swMembers) > 0 {
@@ -245,13 +392,13 @@ func inspectSubagentDescendants(rootID string, idx *allTrajectoriesParsed) (runn
 		}
 		for _, cid := range children {
 			cid = strings.TrimSpace(cid)
-			if cid == "" || visited[cid] || IsDeletedCascade(cid) {
+			if cid == "" || visited[cid] || IsDeletedCascade(cid) || IsCascadeDeletedOrEvicted(cid) || isNonSubagentBranchCascade(cid, idx) {
 				continue
 			}
 			visited[cid] = true
 			inspected++
 			if l, ok := idx.liveByID[cid]; ok {
-				if l.Status == "CASCADE_RUN_STATUS_RUNNING" || l.Status == "CASCADE_RUN_STATUS_BUSY" || l.WaitingSteps > 0 {
+				if (l.Status == "CASCADE_RUN_STATUS_RUNNING" || l.Status == "CASCADE_RUN_STATUS_BUSY" || l.WaitingSteps > 0) && isSubagentBusyFresh(l.Status, l.LastModified, now) {
 					runningCount++
 					totalSteps += l.StepCount
 				}
@@ -419,6 +566,54 @@ func (p *Proxy) liveSummaries(ids []string) map[string]subagentLive {
 	return out
 }
 
+// enrichSubagentsForCascadeWithView merges direct parent-linked child subagents from the live
+// summaries snapshot (e.g. run_workflow spawned agents) with trajectory-extracted subagents and
+// fills live status / step count / title / runtime model for all of them.
+func (p *Proxy) enrichSubagentsForCascadeWithView(cascadeID string, items []SubagentItem, view *subagentFrameView) []SubagentItem {
+	merged := items
+	cascadeID = strings.TrimSpace(cascadeID)
+	if cascadeID != "" {
+		var idx *allTrajectoriesParsed
+		if view != nil {
+			idx = view.ensureIndex()
+		} else if p != nil {
+			port, token := p.ActiveUpstream()
+			if port > 0 {
+				idx, _ = p.fetchAllTrajectoriesIndex(context.Background(), port, token)
+			}
+		}
+		if extraIDs := directChildSubagentIDsForParent(cascadeID, idx); len(extraIDs) > 0 {
+			seen := make(map[string]struct{}, len(items)+len(extraIDs))
+			for _, it := range items {
+				if it.ConversationID != "" {
+					seen[it.ConversationID] = struct{}{}
+				}
+			}
+			var extras []SubagentItem
+			for _, cid := range extraIDs {
+				if _, exists := seen[cid]; exists {
+					continue
+				}
+				seen[cid] = struct{}{}
+				l := idx.liveByID[cid]
+				extras = append(extras, SubagentItem{
+					ConversationID: cid,
+					TypeName:       l.TypeName,
+					Role:           l.Role,
+					Title:          l.Title,
+				})
+			}
+			if len(extras) > 0 {
+				combined := make([]SubagentItem, 0, len(items)+len(extras))
+				combined = append(combined, items...)
+				combined = append(combined, extras...)
+				merged = combined
+			}
+		}
+	}
+	return p.enrichSubagentsWithView(merged, view)
+}
+
 // enrichSubagents returns a copy of items with live status / step count / title filled in.
 func (p *Proxy) enrichSubagents(items []SubagentItem) []SubagentItem {
 	return p.enrichSubagentsWithView(items, nil)
@@ -462,13 +657,22 @@ func (p *Proxy) enrichSubagentsWithView(items []SubagentItem, view *subagentFram
 func applyLive(it *SubagentItem, live map[string]subagentLive) {
 	if l, ok := live[it.ConversationID]; ok {
 		it.StepCount = l.StepCount
-		it.Title = l.Title
-		if l.WaitingSteps > 0 {
+		if l.Title != "" {
+			it.Title = l.Title
+		}
+		if it.Role == "" && l.Role != "" {
+			it.Role = l.Role
+		}
+		if it.TypeName == "" && l.TypeName != "" {
+			it.TypeName = l.TypeName
+		}
+		now := time.Now()
+		if l.WaitingSteps > 0 && isSubagentBusyFresh(l.Status, l.LastModified, now) {
 			// Keep Status="running" for cross-client compatibility (Web/iOS/Android treat unknown statuses as done)
 			// while exposing Waiting=true for waiting-aware clients and diagnostics.
 			it.Status = subagentStatusRunning
 			it.Waiting = true
-		} else if l.Status == "CASCADE_RUN_STATUS_RUNNING" || l.Status == "CASCADE_RUN_STATUS_BUSY" {
+		} else if (l.Status == "CASCADE_RUN_STATUS_RUNNING" || l.Status == "CASCADE_RUN_STATUS_BUSY") && isSubagentBusyFresh(l.Status, l.LastModified, now) {
 			it.Status = subagentStatusRunning
 			it.Waiting = false
 		} else {
@@ -504,26 +708,55 @@ func (p *Proxy) subagentLiveSignatureWithView(raw *upstreamTrajectoryResp, view 
 	if raw == nil {
 		return ""
 	}
+	seen := make(map[string]struct{})
 	var ids []string
-	for _, s := range raw.Trajectory.Steps {
-		if s.Type != stepTypeInvokeSubagent || s.InvokeSubagent == nil {
-			continue
+	addID := func(id string) {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return
 		}
-		for _, r := range s.InvokeSubagent.Results {
-			if id := strings.TrimSpace(r.ConversationID); id != "" {
-				ids = append(ids, id)
+		if _, dup := seen[id]; dup {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, s := range raw.Trajectory.Steps {
+		if s.Type == stepTypeInvokeSubagent && s.InvokeSubagent != nil {
+			for _, r := range s.InvokeSubagent.Results {
+				addID(r.ConversationID)
+			}
+		}
+		if s.Generic != nil && s.Generic.Result != nil && s.Generic.Result.StepRenderInfo != nil {
+			var renderItems []SubagentItem
+			renderSeen := make(map[string]struct{})
+			collectStepRenderInfoAgents(s.Generic.Result.StepRenderInfo, 0, renderSeen, &renderItems, 0)
+			for _, item := range renderItems {
+				addID(item.ConversationID)
 			}
 		}
 	}
+	// Also include direct parent-linked child subagents (e.g. run_workflow spawned agents) from
+	// the warm trajectories index so stream change detection tracks their creation & progress
+	// without issuing blocking RPCs on cold-start or isolated unit tests.
+	var warmIdx *allTrajectoriesParsed
+	if view != nil && view.loaded && view.idx != nil {
+		warmIdx = view.idx
+	} else if p != nil {
+		port, token := p.ActiveUpstream()
+		if port > 0 {
+			warmIdx = p.peekAllTrajectoriesIndex(port, token, 30*time.Second)
+		}
+	}
+	for _, cid := range directChildSubagentIDsForParent(raw.Trajectory.CascadeID, warmIdx) {
+		addID(cid)
+	}
 	if len(ids) == 0 {
-		// Even without explicit INVOKE_SUBAGENT result IDs (e.g. Swarm workers or parent-linked
-		// subagents), surface waiting-descendant transitions from the warm trajectories index.
-		if p != nil {
-			port, token := p.ActiveUpstream()
-			if idx := p.peekAllTrajectoriesIndex(port, token, 30*time.Second); idx != nil {
-				warm := &subagentFrameView{p: p, loaded: true, idx: idx}
-				return warm.waitingDescendantSignature(raw.Trajectory.CascadeID)
-			}
+		// Even without direct subagent IDs (e.g. Swarm workers or deeper descendants),
+		// surface waiting-descendant transitions from the warm trajectories index.
+		if warmIdx != nil {
+			warm := &subagentFrameView{p: p, loaded: true, idx: warmIdx}
+			return warm.waitingDescendantSignature(raw.Trajectory.CascadeID)
 		}
 		return ""
 	}

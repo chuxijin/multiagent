@@ -893,6 +893,33 @@ func (r *modelRegistry) idForEnum(enum string) string {
 	return r.byEnum[enum].ID
 }
 
+// selectableIDForEnum returns the live selectable model ID matching enum when present in
+// r.options / r.rawOptions (and not marked unavailable). This lets live catalog IDs take
+// precedence over static enumToCanonicalMap aliases without colliding with disabled/internal byEnum rows.
+func (r *modelRegistry) selectableIDForEnum(enum string) string {
+	norm := normalizeLegacyEnum(strings.TrimSpace(enum))
+	if norm == "" {
+		return ""
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, list := range [][]ModelOption{r.options, r.rawOptions} {
+		for _, opt := range list {
+			if opt.ID == "" || opt.Enum == "" {
+				continue
+			}
+			if normalizeLegacyEnum(strings.TrimSpace(opt.Enum)) != norm {
+				continue
+			}
+			if r.unavailableIDs[strings.ToLower(strings.TrimSpace(opt.ID))] || isUnavailableModelTag(opt.Tag) {
+				continue
+			}
+			return opt.ID
+		}
+	}
+	return ""
+}
+
 // displayName resolves an id or enum to its human-readable name ("" when unknown).
 func (r *modelRegistry) displayName(idOrEnum string) string {
 	r.mu.RLock()
@@ -1370,28 +1397,10 @@ func (p *Proxy) fetchOrchestratorRoles(ctx context.Context, port int, token stri
 }
 
 // readDesktopOrchestratorExecutorModel reads Antigravity Desktop's configured
-// userSettings.orchestratorExecutorModel from ~/.gemini/config/config.json (if set).
+// userSettings.orchestratorExecutorModel from ~/.gemini/config/config.json (if set),
+// sharing the stat-validated cache with readDesktopQueuedMessageDeliveryStrategyCached.
 func readDesktopOrchestratorExecutorModel() string {
-	cfgPath := resolveLocalGeminiConfigPath()
-	if cfgPath == "" {
-		return ""
-	}
-	data, err := os.ReadFile(cfgPath)
-	if err != nil || len(data) == 0 {
-		return ""
-	}
-	var parsed struct {
-		UserSettings struct {
-			OrchestratorExecutorModel string `json:"orchestratorExecutorModel"`
-		} `json:"userSettings"`
-	}
-	if err := json.Unmarshal(data, &parsed); err != nil {
-		return ""
-	}
-	val := strings.TrimSpace(parsed.UserSettings.OrchestratorExecutorModel)
-	if val == "" || strings.EqualFold(val, "MODEL_UNSPECIFIED") {
-		return ""
-	}
+	_, _, val := readDesktopUserSettingsCached()
 	return val
 }
 
@@ -1401,7 +1410,7 @@ func readDesktopOrchestratorExecutorModel() string {
 // or "" to clear back to automatic/default routing.
 func writeDesktopOrchestratorExecutorModel(enumVal string) error {
 	trimmed := strings.TrimSpace(enumVal)
-	return mutateLocalGeminiConfig(true, func(doc map[string]interface{}) (bool, error) {
+	err := mutateLocalGeminiConfig(true, func(doc map[string]interface{}) (bool, error) {
 		us, _ := doc["userSettings"].(map[string]interface{})
 		if trimmed == "" {
 			if us == nil {
@@ -1424,6 +1433,10 @@ func writeDesktopOrchestratorExecutorModel(enumVal string) error {
 		doc["userSettings"] = us
 		return true, nil
 	})
+	if err == nil {
+		invalidateDesktopDeliveryStrategyCache()
+	}
+	return err
 }
 
 func splitModelBaseAndEffort(id string) (base, effortSuffix string) {

@@ -7,6 +7,7 @@ public nonisolated struct FriendlyErrorGuide: Identifiable, Sendable, Equatable 
         case upstreamNotConnected = "upstream_not_connected"
         case tunnelOffline = "tunnel_offline"
         case contextOverflow = "context_overflow"
+        case gatewayValidation = "gateway_validation"
         case requestRejected = "request_rejected"
         case attachmentInvalid = "attachment_invalid"
         case protocolMismatch = "protocol_mismatch"
@@ -210,6 +211,35 @@ public nonisolated enum ErrorDiagnostics {
         "unknown_host"
     ]
 
+    private static let gatewayValidationErrorCodes: Set<String> = [
+        "invalid_sidecar_id",
+        "sidecar_id_required",
+        "invalid_log_filename",
+        "invalid_json",
+        "invalid_request",
+        "missing_body",
+        "read_body_failed",
+        "unsupported_action",
+        "cron_empty",
+        "cron_malformed",
+        "prompt_empty",
+        "plugin_id_required",
+        "grant_empty",
+        "ids_empty",
+        "cascade_id_required",
+        "invalid_scope_key",
+        "invalid_coordinator_id",
+        "worker_name_required",
+        "invalid_worker_name",
+        "invalid_target_conv",
+        "feedback_empty",
+        "uri_or_cascade_required",
+        "invalid_attachment_id",
+        "invalid_artifact_path",
+        "invalid_voice_path",
+        "templates_required"
+    ]
+
     public static func isCockpitSwitchErrorCode(_ rawCode: String?) -> Bool {
         guard let rawCode else { return false }
         let normalized = rawCode.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -335,6 +365,13 @@ public nonisolated enum ErrorDiagnostics {
         let result: String
         if guide.category == .policyBlocked || guide.category == .accountSwitchFailed {
             result = guide.summary.isEmpty ? "\(guide.title)（HTTP \(statusCode)）" : guide.summary
+        } else if guide.category == .gatewayValidation {
+            let detail = extractGatewayValidationDetail(from: cleanRaw, code: resolvedCode ?? "", title: guide.title)
+            if let detail, !detail.isEmpty {
+                result = "\(guide.title)（HTTP \(statusCode)）：\(detail)"
+            } else {
+                result = "\(guide.title)（HTTP \(statusCode)）"
+            }
         } else if guide.category == .generic {
             let clean = stripLeadingErrorCodeTag(cleanRaw)
             if clean.isEmpty || clean.lowercased() == "http \(statusCode)" {
@@ -345,7 +382,9 @@ public nonisolated enum ErrorDiagnostics {
         } else {
             result = "\(guide.title)（HTTP \(statusCode)）"
         }
-        let recordedCode = resolvedCode ?? (guide.category == .fileAccessRestricted ? "file_access_restricted" : nil)
+        let recordedCode = resolvedCode
+            ?? (guide.category == .fileAccessRestricted ? "file_access_restricted" : nil)
+            ?? (guide.category == .gatewayValidation ? "gateway_validation" : nil)
         recordStructuredContext(
             StructuredErrorContext(
                 statusCode: statusCode,
@@ -650,6 +689,20 @@ public nonisolated enum ErrorDiagnostics {
             lower.contains("圖片") && (lower.contains("損壞") || lower.contains("截斷")) ||
             lower.contains("invalid_attachments") {
             let strippedReason = stripLeadingErrorCodeTag(cleanRaw)
+            if ImageAttachmentRecoveryPolicy.isMissingInboxAttachmentMessage(cleanRaw) {
+                let copy = Self.localizedExpiredAttachmentCopy()
+                return FriendlyErrorGuide(
+                    category: .attachmentInvalid,
+                    severity: .warning,
+                    title: copy.title,
+                    summary: !strippedReason.isEmpty ? "\(copy.summary)\n\(strippedReason)" : copy.summary,
+                    checks: copy.checks,
+                    primaryAction: .retry,
+                    secondaryAction: .dismiss,
+                    technicalDetail: techDetail,
+                    showsLinkDiagnostics: false
+                )
+            }
             let reasonLine = !strippedReason.isEmpty && !strippedReason.lowercased().hasPrefix("http ") && strippedReason.lowercased() != code
                 ? strippedReason
                 : String(localized: "本条消息附带的图片、文件或斜杠命令未通过网关校验。")
@@ -690,6 +743,29 @@ public nonisolated enum ErrorDiagnostics {
                 secondaryAction: .openSettings,
                 technicalDetail: techDetail,
                 showsLinkDiagnostics: true
+            )
+        }
+
+        // 6.5. Gateway local parameter validation errors (HTTP 400) — must classify BEFORE upstream requestRejected
+        if gatewayValidationErrorCodes.contains(code) ||
+            code == "gateway_validation" ||
+            ((statusCode == 400 || statusCode == nil) && isLegacyGatewayValidationMessage(lower, code: code)) {
+            let gwTitle = String(localized: "请求参数未通过网关校验")
+            let detail = extractGatewayValidationDetail(from: cleanRaw, code: code, title: gwTitle)
+            return FriendlyErrorGuide(
+                category: .gatewayValidation,
+                severity: .warning,
+                title: gwTitle,
+                summary: detail ?? String(localized: "已连上电脑端 mgy 网关，但本次请求参数未通过网关本地校验（非 Antigravity 上游拒绝）。"),
+                checks: [
+                    String(localized: "该错误由电脑端 mgy 网关本地参数校验拦截，并非 Antigravity 服务端拒绝"),
+                    String(localized: "请检查当前操作的参数、名称或表单内容是否合法，或在电脑端运行 mgy update 升级网关后重试"),
+                    String(localized: "可展开下方技术详情查看网关返回的具体错误码与说明")
+                ],
+                primaryAction: .dismiss,
+                secondaryAction: .retry,
+                technicalDetail: techDetail,
+                showsLinkDiagnostics: false
             )
         }
 
@@ -1457,6 +1533,68 @@ public nonisolated enum ErrorDiagnostics {
         return nil
     }
 
+    private static func hasWordToken(_ lower: String, token: String) -> Bool {
+        var searchStart = lower.startIndex
+        while let range = lower.range(of: token, range: searchStart..<lower.endIndex) {
+            let beforeOk: Bool
+            if range.lowerBound == lower.startIndex {
+                beforeOk = true
+            } else {
+                let ch = lower[lower.index(before: range.lowerBound)]
+                beforeOk = !(ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_"))
+            }
+            let afterOk: Bool
+            if range.upperBound == lower.endIndex {
+                afterOk = true
+            } else {
+                let ch = lower[range.upperBound]
+                afterOk = !(ch.isASCII && (ch.isLetter || ch.isNumber || ch == "_"))
+            }
+            if beforeOk && afterOk {
+                return true
+            }
+            searchStart = lower.index(after: range.lowerBound)
+        }
+        return false
+    }
+
+    private static func isLegacyGatewayValidationMessage(_ lower: String, code: String) -> Bool {
+        if code.hasPrefix("upstream_") || code == "invalid_argument" || code == "failed_precondition" || lower.contains("upstream error") {
+            return false
+        }
+        return lower.contains("invalid sidecarid") ||
+            lower.contains("无效的 sidecarid") ||
+            lower.contains("無效的 sidecarid") ||
+            lower.contains("sidecarid が無効") ||
+            lower.contains("sidecarid cannot be empty") ||
+            lower.contains("sidecarid 不能为空") ||
+            lower.contains("sidecarid 不能為空") ||
+            lower.contains("invalid log filename") ||
+            lower.contains("无效的日志文件名") ||
+            lower.contains("無效的日誌檔案名稱") ||
+            lower.contains("unsupported action:") ||
+            lower.contains("cron expression cannot be empty") ||
+            lower.contains("prompt cannot be empty")
+    }
+
+    private static func extractGatewayValidationDetail(from cleanRaw: String, code: String, title: String) -> String? {
+        var s = stripLeadingErrorCodeTag(cleanRaw)
+        if !title.isEmpty && s.hasPrefix(title) {
+            if let colonRange = s.range(of: "：") ?? s.range(of: ":") {
+                s = String(s[colonRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        if let braceIdx = s.firstIndex(of: "{"), s.hasSuffix("}"),
+           let extracted = extractJSONErrorDetail(from: String(s[braceIdx...])) {
+            s = extracted
+        }
+        let lower = s.lowercased()
+        if s.isEmpty || lower.hasPrefix("http ") || (!code.isEmpty && lower == code.lowercased()) {
+            return nil
+        }
+        return s
+    }
+
     private static func extractKnownCode(from text: String) -> String? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("["), let closeIdx = trimmed.firstIndex(of: "]") {
@@ -1464,6 +1602,9 @@ public nonisolated enum ErrorDiagnostics {
                 .trimmingCharacters(in: .whitespacesAndNewlines)
                 .lowercased()
             if tag.hasPrefix("cockpit_switch:"), tag.count > "cockpit_switch:".count {
+                return tag
+            }
+            if gatewayValidationErrorCodes.contains(tag) || tag == "gateway_validation" {
                 return tag
             }
         }
@@ -1526,6 +1667,9 @@ public nonisolated enum ErrorDiagnostics {
         for k in known where lower.contains(k) {
             return k
         }
+        for k in gatewayValidationErrorCodes.sorted() where hasWordToken(lower, token: k) {
+            return k
+        }
         return nil
     }
 
@@ -1541,6 +1685,131 @@ public nonisolated enum ErrorDiagnostics {
             s = String(s.prefix(260)) + "…"
         }
         return s
+    }
+
+    private static func localizedExpiredAttachmentCopy() -> (title: String, summary: String, checks: [String]) {
+        switch AppUILanguage.current {
+        case .zhHans:
+            return (
+                "附件缓存已过期或电脑端文件已清理",
+                "本条消息引用的已上传图片或文件已不在电脑端收件箱中（并非文件格式错误）。",
+                ["点击重试或移除该图片/文件后重新添加再发送", "若刚切换过电脑主机或清理过 ~/Multigravity/Inbox，重新选择附件即可恢复"]
+            )
+        case .zhHant:
+            return (
+                "附件快取已過期或電腦端檔案已清理",
+                "本則訊息引用的已上傳圖片或檔案已不在電腦端收件匣中（並非檔案格式錯誤）。",
+                ["點擊重試或移除該圖片／檔案後重新加入再傳送", "若剛切換過電腦主機或清理過 ~/Multigravity/Inbox，重新選擇附件即可恢復"]
+            )
+        case .ja:
+            return (
+                "添付キャッシュが期限切れか PC 側で削除されました",
+                "このメッセージが参照するアップロード済み画像・ファイルは PC 側の受信トレイに存在しません（ファイル形式エラーではありません）。",
+                ["再試行するか、添付を一度外して選び直してから送信してください", "接続先 PC の切替や ~/Multigravity/Inbox の削除後は添付を選び直してください"]
+            )
+        case .ru:
+            return (
+                "Кэш вложения устарел или файл удалён на ПК",
+                "Файл или скриншот, на который ссылается это сообщение, больше не найден во входящих на компьютере (это не ошибка формата файла).",
+                ["Нажмите «Повторить» или удалите вложение и прикрепите его заново", "Если вы очищали ~/Multigravity/Inbox или меняли хост, просто выберите вложения повторно"]
+            )
+        case .ko:
+            return (
+                "첨부 파일 캐시가 만료되었거나 PC에서 삭제되었습니다",
+                "이 메시지가 참조하는 업로드된 이미지나 파일이 PC 받은 파일함에 더 이상 없습니다(파일 형식 오류가 아닙니다).",
+                ["다시 시도하거나 첨부 파일을 제거한 뒤 다시 선택해 전송해 주세요", "~/Multigravity/Inbox를 비웠거나 호스트를 전환했다면 첨부 파일을 다시 선택해 주세요"]
+            )
+        case .de:
+            return (
+                "Anhang-Cache abgelaufen oder auf dem PC gelöscht",
+                "Das hochgeladene Bild bzw. die Datei befindet sich nicht mehr im Posteingang des Computers (kein Dateiformatfehler).",
+                ["Tippe auf „Erneut versuchen“ oder entferne den Anhang und wähle ihn neu aus", "Nach dem Leeren von ~/Multigravity/Inbox oder Hostwechsel bitte neu anhängen"]
+            )
+        case .fr:
+            return (
+                "Cache de pièce jointe expiré sur l'ordinateur",
+                "L'image ou le fichier référencé n'est plus dans la boîte de réception du PC (il ne s'agit pas d'une erreur de format).",
+                ["Réessayez ou retirez puis rajoutez la pièce jointe avant d'envoyer", "Si ~/Multigravity/Inbox a été nettoyé ou l'hôte changé, sélectionnez à nouveau le fichier"]
+            )
+        case .es:
+            return (
+                "Caché del adjunto caducada en el equipo",
+                "La imagen o archivo referenciado ya no está en la bandeja de entrada del ordenador (no es un error de formato).",
+                ["Pulsa Reintentar o quita el adjunto y vuelve a seleccionarlo", "Si vaciaste ~/Multigravity/Inbox o cambiaste de equipo, adjúntalo de nuevo"]
+            )
+        case .ptBR:
+            return (
+                "Cache do anexo expirado no computador",
+                "A imagem ou arquivo referenciado não está mais na caixa de entrada do computador (não é erro de formato).",
+                ["Toque em Tentar novamente ou remova e selecione o anexo de novo", "Se ~/Multigravity/Inbox foi limpo ou o host trocado, anexe novamente"]
+            )
+        case .tr:
+            return (
+                "Ek önbelleği bilgisayarda süresi dolmuş veya silinmiş",
+                "Bu mesajın başvurduğu yüklenmiş görsel veya dosya artık bilgisayar gelen kutusunda yok (dosya biçimi hatası değildir).",
+                ["Yeniden deneyin veya eki kaldırıp tekrar seçerek gönderin", "~/Multigravity/Inbox temizlendiyse veya ana bilgisayar değiştiyse eki yeniden seçin"]
+            )
+        case .vi:
+            return (
+                "Bộ nhớ đệm tệp đính kèm đã hết hạn trên máy tính",
+                "Ảnh hoặc tệp được tham chiếu không còn trong hộp thư đến trên máy tính (không phải lỗi định dạng tệp).",
+                ["Nhấn Thử lại hoặc gỡ tệp đính kèm rồi chọn lại để gửi", "Nếu bạn vừa dọn ~/Multigravity/Inbox hoặc đổi máy chủ, hãy chọn lại tệp"]
+            )
+        case .id:
+            return (
+                "Cache lampiran kedaluwarsa di komputer",
+                "Gambar atau file yang direferensikan sudah tidak ada di kotak masuk komputer (bukan kesalahan format file).",
+                ["Ketuk Coba lagi atau hapus lalu pilih ulang lampiran sebelum mengirim", "Jika ~/Multigravity/Inbox baru dibersihkan atau host diganti, pilih ulang lampiran"]
+            )
+        case .th:
+            return (
+                "แคชไฟล์แนบหมดอายุหรือถูกลบบนคอมพิวเตอร์แล้ว",
+                "รูปภาพหรือไฟล์ที่อ้างอิงไม่อยู่ในกล่องขาเข้าบนคอมพิวเตอร์แล้ว (ไม่ใช่ข้อผิดพลาดของรูปแบบไฟล์)",
+                ["แตะลองอีกครั้ง หรือลบไฟล์แนบแล้วเลือกใหม่ก่อนส่ง", "หากเพิ่งล้าง ~/Multigravity/Inbox หรือเปลี่ยนโฮสต์ ให้เลือกไฟล์แนบใหม่อีกครั้ง"]
+            )
+        case .it:
+            return (
+                "Cache dell'allegato scaduta sul computer",
+                "L'immagine o il file indicato non è più nella casella in arrivo del computer (non è un errore di formato).",
+                ["Tocca Riprova oppure rimuovi e riseleziona l'allegato prima di inviare", "Se ~/Multigravity/Inbox è stata svuotata o hai cambiato host, allega di nuovo il file"]
+            )
+        case .pl:
+            return (
+                "Pamięć podręczna załącznika wygasła na komputerze",
+                "Obraz lub plik wskazywany przez wiadomość nie znajduje się już w skrzynce odbiorczej komputera (to nie błąd formatu).",
+                ["Dotknij Ponów lub usuń załącznik i dodaj go ponownie przed wysłaniem", "Jeśli wyczyszczono ~/Multigravity/Inbox lub zmieniono hosta, wybierz plik ponownie"]
+            )
+        case .ar:
+            return (
+                "انتهت صلاحية ذاكرة المرفق أو تم حذفه على الكمبيوتر",
+                "الصورة أو الملف المشار إليه لم يعد موجوداً في صندوق الوارد على الكمبيوتر (ليس خطأ في تنسيق الملف).",
+                ["اضغط إعادة المحاولة أو أزل المرفق وأعد إضافته قبل الإرسال", "إذا تم تنظيف ~/Multigravity/Inbox أو تغيير المضيف، أعد اختيار المرفق"]
+            )
+        case .uk:
+            return (
+                "Кеш вкладення застарів або файл видалено на ПК",
+                "Зображення чи файл, на який посилається повідомлення, більше немає у вхідних на комп'ютері (це не помилка формату).",
+                ["Натисніть «Повторити» або видаліть вкладення й додайте його знову", "Якщо очищали ~/Multigravity/Inbox або змінювали хост, виберіть файли повторно"]
+            )
+        case .he:
+            return (
+                "מטמון הקובץ המצורף פג תוקף או נמחק במחשב",
+                "התמונה או הקובץ שההודעה מפנה אליהם כבר אינם בתיבת הדואר הנכנס במחשב (זו אינה שגיאת פורמט).",
+                ["הקש נסה שוב או הסר את הקובץ המצורף ובחר אותו מחדש לפני השליחה", "אם ניקית את ~/Multigravity/Inbox או החלפת מארח, פשוט צרף שוב"]
+            )
+        case .ms:
+            return (
+                "Cache lampiran telah tamat tempoh pada komputer",
+                "Imej atau fail yang dirujuk tiada lagi dalam peti masuk komputer (bukan ralat format fail).",
+                ["Ketik Cuba semula atau buang dan pilih semula lampiran sebelum menghantar", "Jika ~/Multigravity/Inbox dibersihkan atau hos ditukar, pilih semula lampiran"]
+            )
+        case .en:
+            return (
+                "Cached attachment expired on desktop",
+                "An uploaded screenshot or file referenced by this message is no longer in the desktop inbox (this is not a file format error).",
+                ["Tap Retry, or remove and re-attach the screenshot/file before sending", "If ~/Multigravity/Inbox was cleaned or you switched hosts, simply re-select the attachment"]
+            )
+        }
     }
 
     private static func localizedDictationRateLimitedTitle() -> String {
@@ -1842,6 +2111,11 @@ public enum LinkDiagnosticRunner {
                 "Check `mgy service status`, `curl -s http://127.0.0.1:58900/healthz`, and `mgy lan status` to confirm local reachability and firewall rules for port 58900.",
                 "Inspect `mgy service logs` for relay disconnects, proxy/VPN interference, or computer sleep interruptions."
             ]
+        case .gatewayValidation:
+            return [
+                "This HTTP 400 was rejected by the local `mgy` gateway's parameter validation (NOT upstream Antigravity). Do NOT run `mgy clear` or re-pair.",
+                "Inspect the exact error code and message in Detail (and check `mgy version` / `mgy service logs`), then fix the rejected parameter or update the gateway via `mgy update` if the validation rule is outdated."
+            ]
         case .contextOverflow, .requestRejected, .attachmentInvalid, .payloadTooLarge, .notFound:
             return [
                 "Check `mgy version` and `mgy service logs` to confirm whether this error came from upstream Antigravity or a local payload/size limit.",
@@ -1884,15 +2158,17 @@ public enum LinkDiagnosticRunner {
 
     private static let reportSanitizeRules: [(regex: NSRegularExpression, replacement: String)] = [
         ("(?i)(Bearer\\s+)[A-Za-z0-9._~+/=-]+", "$1[REDACTED]"),
-        ("(?i)((?:Authorization|X-Mgy-Token|X-Mgy-E2EE-Device|CF-Access-Client-Id|CF-Access-Client-Secret)\\s*:\\s*)[^\\r\\n]+", "$1[REDACTED]"),
-        ("(?i)([?&]|\\b)(token|t|pk|secret|key|auth|csrf|password|authorization)=([^&\\s,;]+)", "$1$2=[REDACTED]"),
+        ("(?i)((?:Authorization|X-Mgy-Token|X-Mgy-E2EE-Device|X-Antigravity-Token|X-Device-Token|X-Auth-Token|CF-Access-Client-Id|CF-Access-Client-Secret|Cookie|Set-Cookie)\\s*:\\s*)[^\\r\\n]+", "$1[REDACTED]"),
+        ("(?i)(/__mgy_app_boot\\?[^\\s\"']*\\bs=)([^&\\s\"']+)", "$1[REDACTED]"),
+        ("(?i)([?&]|\\b)(token|ticket|t|pk|secret|key|auth|csrf|password|authorization|__mgy_loopback_sid)=([^&\\s,;\"']+)", "$1$2=[REDACTED]"),
+        ("(?<![A-Za-z0-9_])(?:mgyr1\\.[A-Za-z0-9._\\-+/=]{8,}|tok_[A-Za-z0-9._\\-]{8,}|eyJ[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,}\\.[A-Za-z0-9_\\-]{6,})", "[REDACTED]"),
         ("(?i)\\br-[a-f0-9]{6,}\\.", "r-[REDACTED].")
     ].compactMap { pattern, replacement in
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         return (regex, replacement)
     }
 
-    private static func sanitizeForReport(_ input: String) -> String {
+    static func sanitizeForReport(_ input: String) -> String {
         guard !input.isEmpty else { return input }
         var out = input
         for (regex, replacement) in reportSanitizeRules {
@@ -1906,7 +2182,7 @@ public enum LinkDiagnosticRunner {
         var lines: [String] = []
         lines.append("[Multigravity Network Diagnostic]")
         if !routeSummary.isEmpty {
-            lines.append("Route: \(routeSummary)")
+            lines.append("Route: \(sanitizeForReport(routeSummary))")
         }
         if !hops.isEmpty {
             lines.append("Link Probe:")
@@ -1919,7 +2195,7 @@ public enum LinkDiagnosticRunner {
                 case .running, .pending: mark = "SKIP"
                 }
                 let lat = hop.latencyMs.map { " (\($0)ms)" } ?? ""
-                lines.append("- [\(mark)] \(hop.title)\(lat): \(hop.detail)")
+                lines.append("- [\(mark)] \(hop.title)\(lat): \(sanitizeForReport(hop.detail))")
             }
         }
         return lines.joined(separator: "\n")

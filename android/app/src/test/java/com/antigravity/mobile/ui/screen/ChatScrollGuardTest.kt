@@ -746,4 +746,127 @@ class ChatScrollGuardTest {
             )
         )
     }
+
+    @Test
+    fun staleCacheDetectionAndUrgentPrefetchCooldownBypassMultiSecondThrottle() {
+        // Higher server stepCount marks cache stale
+        assertTrue(
+            isCachedSnapshotKnownStale(
+                expectedStepCount = 44,
+                cachedStepCount = 34,
+                expectedIsRunning = false,
+                cachedIsRunning = false
+            )
+        )
+        // Running -> idle transition marks cache stale even when stepCount is unknown
+        assertTrue(
+            isCachedSnapshotKnownStale(
+                expectedStepCount = 0,
+                cachedStepCount = 0,
+                expectedIsRunning = false,
+                cachedIsRunning = true
+            )
+        )
+        // Equal stepCount and idle status is fresh
+        assertFalse(
+            isCachedSnapshotKnownStale(
+                expectedStepCount = 44,
+                cachedStepCount = 44,
+                expectedIsRunning = false,
+                cachedIsRunning = false
+            )
+        )
+        // Unknown expectedStepCount (0) on idle cache never false-positives stale
+        assertFalse(
+            isCachedSnapshotKnownStale(
+                expectedStepCount = 0,
+                cachedStepCount = 34,
+                expectedIsRunning = false,
+                cachedIsRunning = false
+            )
+        )
+
+        // Known-stale cache bypasses 3.5s/5.0s cooldown down to 600ms floor
+        assertEquals(
+            URGENT_PREFETCH_COOLDOWN_MS,
+            effectiveActivePrefetchCooldownMs(isHot = false, isCacheKnownStale = true)
+        )
+        assertEquals(
+            URGENT_PREFETCH_COOLDOWN_MS,
+            effectiveActivePrefetchCooldownMs(isHot = true, isCacheKnownStale = true)
+        )
+        assertEquals(
+            3_500L,
+            effectiveActivePrefetchCooldownMs(isHot = true, isCacheKnownStale = false)
+        )
+        assertEquals(
+            5_000L,
+            effectiveActivePrefetchCooldownMs(isHot = false, isCacheKnownStale = false)
+        )
+    }
+
+    @Test
+    fun duplicateClientMessageIdAndIdNeverProduceCollidingLazyColumnKeys() {
+        val dupMessages = listOf(
+            GatewayMessageItem(
+                id = "step-50",
+                type = "user",
+                role = "user",
+                text = "first turn",
+                stepIndex = 50,
+                clientMessageId = "opt_1798439618500"
+            ),
+            GatewayMessageItem(
+                id = "step-51",
+                type = "user",
+                role = "user",
+                text = "duplicate cid step",
+                stepIndex = 51,
+                clientMessageId = "opt_1798439618500"
+            ),
+            GatewayMessageItem(
+                id = "step-51",
+                type = "user",
+                role = "user",
+                text = "triple collision same id and cid",
+                stepIndex = 51,
+                clientMessageId = "opt_1798439618500"
+            ),
+            GatewayMessageItem(
+                id = "step-52",
+                type = "agent",
+                role = "assistant",
+                text = "reply",
+                stepIndex = 52
+            )
+        )
+
+        val layout = buildChatRenderedLayout(
+            messages = dupMessages,
+            branchOrigin = null,
+            showSharedBranchContext = false,
+            hasMore = false,
+            isRunning = false,
+            isAwaitingResponse = false
+        )
+
+        assertEquals(4, layout.displayBranchRenderKeys.size)
+        // Every LazyColumn key must be strictly unique so SubcomposeLayout never throws IllegalArgumentException.
+        assertEquals(4, layout.displayBranchRenderKeys.toSet().size)
+        // First occurrence keeps exact stableRenderKey so optimistic -> confirmed transitions stay flicker-free.
+        assertEquals("user-cid-opt_1798439618500", layout.displayBranchRenderKeys[0])
+        assertEquals("user-cid-opt_1798439618500#step-51", layout.displayBranchRenderKeys[1])
+        assertEquals("user-cid-opt_1798439618500#dup2", layout.displayBranchRenderKeys[2])
+        assertEquals("step-52", layout.displayBranchRenderKeys[3])
+
+        // Disambiguated render keys resolve back to their list positions and canonical IDs.
+        assertEquals(0, layout.resolveItemIndex("user-cid-opt_1798439618500", null, false))
+        assertEquals(1, layout.resolveItemIndex("user-cid-opt_1798439618500#step-51", null, false))
+        assertEquals(2, layout.resolveItemIndex("user-cid-opt_1798439618500#dup2", null, false))
+
+        val lookup = buildMessageRenderKeyLookup(dupMessages)
+        assertEquals("step-50", lookup["user-cid-opt_1798439618500"])
+        assertEquals("step-51", lookup["user-cid-opt_1798439618500#step-51"])
+        assertEquals("step-51", lookup["user-cid-opt_1798439618500#dup2"])
+    }
 }

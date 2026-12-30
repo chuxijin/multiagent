@@ -335,6 +335,10 @@ func (c *APNsRelayClient) Send(ctx context.Context, payload PushPayload) error {
 					}
 				}
 			}
+			apnsURL := strings.TrimSpace(payload.URL)
+			if !isAppDeepLinkURL(apnsURL) {
+				apnsURL = ""
+			}
 			req := APNsRelayAlertRequest{
 				DeviceToken:       t.Token,
 				Env:               t.Env,
@@ -349,7 +353,7 @@ func (c *APNsRelayClient) Send(ctx context.Context, payload PushPayload) error {
 				Category:          payload.Category,
 				CascadeID:         cascadeID,
 				GatewayID:         strings.TrimSpace(payload.GatewayID),
-				URL:               payload.URL,
+				URL:               apnsURL,
 			}
 			resp, err := c.postRelay(ctx, "/v1/push/alert", req, true)
 			if err != nil {
@@ -580,7 +584,7 @@ func (c *APNsRelayClient) SendLiveActivity(ctx context.Context, target APNsLiveA
 			c.store.ClearLiveActivityStartToken(target.DeviceID, target.Token)
 		} else {
 			slog.Info("[APNs] 🧹 Clearing stale Live Activity token", "device_id", target.DeviceID, "cascade_id", shortID(target.CascadeID), "reason", resp.Reason)
-			c.store.RemoveLiveActivityToken(target.DeviceID, target.CascadeID)
+			c.store.RemoveLiveActivityTokenIfMatch(target.DeviceID, target.CascadeID, target.Token)
 		}
 		return errAPNsTokenUnregistered
 	}
@@ -730,8 +734,14 @@ func (c *APNsRelayClient) doRelayOnce(ctx context.Context, endpoint string, body
 	if parsed.Status == 0 {
 		parsed.Status = resp.StatusCode
 	}
+	if parsed.Error != "" {
+		parsed.Error = truncateString(SanitizePushText(strings.TrimSpace(parsed.Error)), 240)
+	}
+	if parsed.Reason != "" {
+		parsed.Reason = truncateString(SanitizePushText(strings.TrimSpace(parsed.Reason)), 240)
+	}
 	if parsed.Error == "" && resp.StatusCode >= 500 {
-		parsed.Error = strings.TrimSpace(string(respBody))
+		parsed.Error = truncateString(SanitizePushText(strings.TrimSpace(string(respBody))), 240)
 	}
 	return &parsed, resp, nil
 }

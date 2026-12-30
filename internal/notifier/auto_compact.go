@@ -9,7 +9,19 @@ import (
 	"antigravity-mobile/internal/proxy"
 )
 
-const defaultAutoCompactEvalInterval = 15 * time.Second
+const (
+	defaultAutoCompactEvalInterval = 15 * time.Second
+	autoCompactMeterCacheTTL       = 5 * time.Minute
+	maxAutoCompactMeterRPCsPerPass = 8
+)
+
+type autoCompactMeterCacheEntry struct {
+	steps             int
+	lastModNano       int64
+	meter             *proxy.ContextMeterItem
+	latestTurnCompact bool
+	fetchedAt         time.Time
+}
 
 func (w *Watcher) effectiveAutoCompactEvalInterval() time.Duration {
 	if w != nil && w.autoCompactEvalInterval > 0 {
@@ -46,8 +58,16 @@ func (w *Watcher) evaluateAutoCompact(
 		return
 	}
 	w.lastAutoCompactEvalAt = now
+	if len(w.autoCompactMeterCache) > 0 {
+		for cid := range w.autoCompactMeterCache {
+			if _, stillPresent := summaries[cid]; !stillPresent {
+				delete(w.autoCompactMeterCache, cid)
+			}
+		}
+	}
 	w.mu.Unlock()
 
+	meterRPCsThisPass := 0
 	for id, s := range summaries {
 		status, _ := s["status"].(string)
 		if status != "CASCADE_RUN_STATUS_IDLE" && status != "CASCADE_RUN_STATUS_COMPLETED" {
@@ -86,6 +106,24 @@ func (w *Watcher) evaluateAutoCompact(
 		if !cfg.EnabledAt.IsZero() && (lastModAt.IsZero() || !lastModAt.After(cfg.EnabledAt)) {
 			continue
 		}
+		if cfg.Mode == proxy.AutoCompactModeNotify && !lastModAt.IsZero() {
+			if now.Sub(lastModAt) > proxy.AutoCompactNotifyMaxIdleAge {
+				continue
+			}
+			w.mu.RLock()
+			initSyncAt := w.initialSyncAt
+			w.mu.RUnlock()
+			if !initSyncAt.IsZero() && !cfg.EnabledAt.IsZero() {
+				preRestartGrace := cfg.SettleDuration
+				if cfg.IdleEnabled && cfg.IdleDuration > preRestartGrace {
+					preRestartGrace = cfg.IdleDuration
+				}
+				preRestartGrace += 15 * time.Minute
+				if initSyncAt.Sub(cfg.EnabledAt) > preRestartGrace && lastModAt.Before(initSyncAt.Add(-preRestartGrace)) {
+					continue
+				}
+			}
+		}
 
 		var idleSince time.Time
 		w.mu.RLock()
@@ -116,33 +154,97 @@ func (w *Watcher) evaluateAutoCompact(
 		}
 
 		// Lightweight context meter check before doing full trajectory verification.
-		meter := w.proxy.FetchContextMeter(id)
+		// Memoize meter readings per (cascadeID, steps, lastModifiedTime) so static idle
+		// sessions do not fire redundant sequential FetchContextMeter RPCs every 15s while
+		// still re-running pure-Go EvaluateAutoCompactCandidate against current time & config.
+		lastModNano := int64(0)
+		if !lastModAt.IsZero() {
+			lastModNano = lastModAt.UnixNano()
+		}
+		var meter *proxy.ContextMeterItem
+		var cachedLatestTurnCompact bool
+		cacheHit := false
+		w.mu.RLock()
+		if cached, ok := w.autoCompactMeterCache[id]; ok &&
+			cached.steps == steps &&
+			cached.lastModNano == lastModNano &&
+			now.Sub(cached.fetchedAt) < autoCompactMeterCacheTTL {
+			meter = cached.meter
+			cachedLatestTurnCompact = cached.latestTurnCompact
+			cacheHit = true
+		}
+		w.mu.RUnlock()
+
+		if !cacheHit {
+			if meterRPCsThisPass >= maxAutoCompactMeterRPCsPerPass {
+				continue
+			}
+			meterRPCsThisPass++
+			meter = w.proxy.FetchContextMeter(id)
+			if meter != nil && meter.UsedTokens > 0 {
+				meterCopy := *meter
+				w.mu.Lock()
+				if w.autoCompactMeterCache == nil {
+					w.autoCompactMeterCache = make(map[string]autoCompactMeterCacheEntry)
+				}
+				w.autoCompactMeterCache[id] = autoCompactMeterCacheEntry{
+					steps:       steps,
+					lastModNano: lastModNano,
+					meter:       &meterCopy,
+					fetchedAt:   now,
+				}
+				w.mu.Unlock()
+			}
+		}
 		if meter == nil || meter.UsedTokens <= 0 {
 			continue
 		}
 		preDecision := proxy.EvaluateAutoCompactCandidate(cfg, proxy.AutoCompactEvalInput{
-			Now:            now,
-			Status:         status,
-			TotalSteps:     steps,
-			LastModifiedAt: lastModAt,
-			IdleSince:      idleSince,
-			ContextMeter:   meter,
-			ScopeMatched:   true,
-			SessionState:   sessState,
+			Now:                 now,
+			Status:              status,
+			TotalSteps:          steps,
+			LastModifiedAt:      lastModAt,
+			IdleSince:           idleSince,
+			ContextMeter:        meter,
+			IsLatestTurnCompact: cachedLatestTurnCompact,
+			ScopeMatched:        true,
+			SessionState:        sessState,
 		})
 		if !preDecision.ShouldTrigger {
 			continue
 		}
 
 		// Full live detail check right before acting (guards pending approvals, Proceed, queued messages,
-		// active non-daemon commands, child subagents, and checkpoint step distance).
+		// active non-daemon commands, child subagents, checkpoint step distance, and post-compact drop).
 		details, err := w.proxy.FetchTrajectoryDetails(id, 250*time.Millisecond)
 		if err != nil || details == nil {
 			continue
 		}
-		effectiveMeter := meter
-		if details.ContextMeter != nil && details.ContextMeter.UsedTokens > 0 {
-			effectiveMeter = details.ContextMeter
+		effectiveMeter := details.ContextMeter
+		if effectiveMeter == nil || effectiveMeter.UsedTokens <= 0 {
+			effectiveMeter = proxy.EnrichContextMeterWithTrajectory(meter, details)
+		}
+		if effectiveMeter == nil || effectiveMeter.UsedTokens <= 0 {
+			effectiveMeter = meter
+		}
+		latestTurnCompact, _ := proxy.IsCompactOnlyTurn(details, 0)
+		// Write back trajectory-enriched metrics (Compacted / LastCheckpointStep / post-compact UsedTokens
+		// and latestTurnCompact) so already-compacted idle sessions short-circuit in preDecision without
+		// re-fetching full trajectory details every 15s.
+		if effectiveMeter != nil && effectiveMeter.UsedTokens > 0 {
+			meterCopy := *effectiveMeter
+			w.mu.Lock()
+			if w.autoCompactMeterCache == nil {
+				w.autoCompactMeterCache = make(map[string]autoCompactMeterCacheEntry)
+			}
+			w.autoCompactMeterCache[id] = autoCompactMeterCacheEntry{
+				steps:             steps,
+				lastModNano:       lastModNano,
+				meter:             &meterCopy,
+				latestTurnCompact: latestTurnCompact,
+				fetchedAt:         now,
+			}
+			w.mu.Unlock()
 		}
 		totalSteps := details.TotalSteps
 		if totalSteps <= 0 {
@@ -166,6 +268,7 @@ func (w *Watcher) evaluateAutoCompact(
 			HasQueuedMessages:   len(details.QueuedMessages) > 0,
 			HasActiveBgWork:     inProg || proxy.HasActiveNonDaemonTasks(details.RunningTasks) || details.HasRunningSubagents,
 			HasActiveError:      hasActiveError(details),
+			IsLatestTurnCompact: latestTurnCompact,
 			IsArchived:          false,
 			IsChildSubagent:     isChildSubagentDetails(details),
 			IsSideQuestion:      false,

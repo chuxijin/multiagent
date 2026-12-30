@@ -7,6 +7,7 @@ public final class CommitSlidePickerState {
     public var isPresented: Bool = false
     public var isInteractiveTapMode: Bool = false
     public var anchorRect: CGRect = .zero
+    @ObservationIgnored public weak var rootCoordinateView: UIView?
     public var containerSize: CGSize = .zero
     public var hoveredIndex: Int? = nil
     public var hasEnteredMenu: Bool = false
@@ -193,7 +194,9 @@ public struct CommitSlidePickerOverlay: View {
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .stroke(isHovered ? Color.primary.opacity(0.25) : Color.clear, lineWidth: 1)
                             )
+                            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
+                        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .buttonStyle(.plain)
                     }
                 }
@@ -202,6 +205,9 @@ public struct CommitSlidePickerOverlay: View {
                 .background(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
                         .fill(Color(uiColor: .secondarySystemGroupedBackground).opacity(0.96))
+                        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .onTapGesture {}
+                        .accessibilityHidden(true)
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -263,22 +269,16 @@ public struct CommitChipButton: View {
             .scaleEffect(isPressing ? 0.96 : 1.0)
             .animation(.easeOut(duration: 0.12), value: isPressing)
             .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .onGeometryChange(for: CGRect.self) { proxy in
-                let r = proxy.frame(in: .named("chatRoot"))
-                return CGRect(x: r.origin.x.rounded(), y: r.origin.y.rounded(), width: r.size.width.rounded(), height: r.size.height.rounded())
-            } action: { newRect in
-                guard pickerState.anchorRect != newRect else { return }
-                DispatchQueue.main.async {
-                    if pickerState.anchorRect != newRect {
-                        pickerState.anchorRect = newRect
-                    }
-                }
-            }
             .overlay {
                 ChipLongPressSlideGestureOverlay(
                     isLongPressEnabled: canCommit,
+                    deferPressFeedbackInScrollView: true,
                     minimumPressDuration: 0.22,
                     anchorRectProvider: { pickerState.anchorRect },
+                    coordinateSpaceViewProvider: { pickerState.rootCoordinateView },
+                    onLongPressAnchorResolved: { rect in
+                        pickerState.anchorRect = rect
+                    },
                     onPressingChanged: { pressing in
                         isPressing = pressing
                     },

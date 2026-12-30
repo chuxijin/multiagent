@@ -179,6 +179,9 @@
   display: inline-flex;
   color: var(--ios-blue);
 }
+.conv-ws-folder.is-pinned-convs-section > .conv-ws-folder-head .conv-ws-folder-icon {
+  color: var(--ios-orange, #f59e0b);
+}
 .conv-ws-folder-name {
   font-size: 12.5px;
   font-weight: 600;
@@ -194,6 +197,65 @@
   border-radius: 999px;
   background: var(--ios-fill);
   color: var(--ios-secondary-label);
+  flex-shrink: 0;
+}
+.conv-ws-folder-agg-badge {
+  font-size: 10px;
+  line-height: 1.2;
+  padding: 2px 6px;
+  border-radius: 999px;
+  text-transform: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 3.5px;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.conv-ws-folder-working-dot {
+  width: 5.5px;
+  height: 5.5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.conv-ws-folder-unread-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+.conv-ws-folder-unread-badge.is-dot {
+  padding: 2px 3px;
+  background: transparent;
+}
+.conv-ws-folder-unread-badge.is-pill {
+  padding: 2.5px 6px;
+  background: rgba(10, 132, 255, 0.14);
+}
+:root[data-theme="light"] .conv-ws-folder-unread-badge.is-pill {
+  background: rgba(0, 122, 255, 0.12);
+}
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme="dark"]) .conv-ws-folder-unread-badge.is-pill {
+    background: rgba(0, 122, 255, 0.12);
+  }
+}
+.conv-ws-folder-unread-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--ios-blue, #0a84ff);
+  flex-shrink: 0;
+}
+.conv-ws-folder-unread-count {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ios-blue-text, var(--ios-blue, #0a84ff));
+  line-height: 1.1;
 }
 .conv-ws-folder-pin {
   border: none;
@@ -273,13 +335,17 @@
 }
 
 .conv-filter-pill {
-  border: 0.5px solid var(--ios-separator-subtle);
+  display: inline-flex;
+  align-items: center;
+  gap: 4.5px;
+  border: 0.7px solid color-mix(in srgb, var(--ios-label) 7%, transparent);
   background: var(--ios-secondary-bg);
-  color: var(--ios-secondary-label);
+  color: color-mix(in srgb, var(--ios-label) 78%, transparent);
   border-radius: 999px;
-  padding: 4px 11px;
+  padding: 5.5px 10px;
   font-size: 12px;
   font-weight: 500;
+  line-height: 1.2;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
@@ -287,8 +353,18 @@
 }
 .conv-filter-pill.active {
   background: var(--ios-indigo);
-  border-color: transparent;
+  border-color: rgba(255, 255, 255, 0.16);
   color: #ffffff;
+  font-weight: 600;
+}
+.conv-filter-count {
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.58;
+}
+.conv-filter-pill.active .conv-filter-count {
+  opacity: 0.92;
 }
 .proceed-chip-group {
   display: inline-flex;

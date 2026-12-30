@@ -268,7 +268,15 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                         haptic.light()
                         viewModel.revokeGuestShare { msg -> phase3Notice = msg }
                     },
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp),
+                    effectiveGlobalPermissionMode = uiState.permissionState.effectiveGlobalMode,
+                    isPermissionOverridden = uiState.isConversationPermissionOverridden,
+                    showPermissionSandboxLabels = uiState.permissionState.showSandboxLabels,
+                    isTurnRunning = uiState.isRunning,
+                    onSelectPermissionMode = { mode ->
+                        haptic.light()
+                        viewModel.setConversationPermissionMode(mode) { msg -> phase3Notice = msg }
+                    }
                 )
             }
 
@@ -814,9 +822,12 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                                     val prefixCount = (if (branchOrigin != null) 1 else 0) +
                                         (if (renderedLayout.showOlderButton) 1 else 0) +
                                         (if (collapsesPrefix && showSharedBranchContext && sharedPrefixMessages.isNotEmpty()) sharedPrefixMessages.size + 1 else 0)
-                                    val msgIdx = branchOnlyMessages.indexOfFirst {
-                                        it.stableRenderKey == anchorKey || it.id == anchorKey
-                                    }
+                                    val msgIdx = renderedLayout.displayBranchMessages.indices.firstOrNull { idx ->
+                                        val msg = renderedLayout.displayBranchMessages[idx]
+                                        renderedLayout.displayBranchRenderKeys.getOrNull(idx) == anchorKey ||
+                                            msg.stableRenderKey == anchorKey ||
+                                            msg.id == anchorKey
+                                    } ?: -1
                                     if (msgIdx >= 0) {
                                         programmaticScrollGuard.run(settleDelayMs = 40L) {
                                             listState.scrollToItem(prefixCount + msgIdx, pendingPrependAnchorOffset.coerceAtLeast(0))
@@ -1015,17 +1026,17 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                                 }
 
                                 if (branchOrigin != null && branchOrigin.isSideQuestion && showSharedBranchContext && sharedPrefixMessages.isNotEmpty()) {
-                                    items(
+                                    itemsIndexed(
                                         sharedPrefixMessages,
-                                        key = { "shared_${if (it.id.isNotBlank()) it.id else "${it.timestamp}_${it.role}_${it.stepIndex ?: 0}"}" },
-                                        contentType = { msg ->
+                                        key = { idx, _ -> renderedLayout.sharedPrefixRenderKeys[idx] },
+                                        contentType = { _, msg ->
                                             when {
                                                 msg.isUser -> "msg_user"
                                                 msg.isAgent -> "msg_agent"
                                                 else -> "msg_${msg.type}"
                                             }
                                         }
-                                    ) { sharedMsg ->
+                                    ) { _, sharedMsg ->
                                         val sharedTS = sharedTSMap[sharedMsg.id]
                                         val sharedLeadingCIs = if (sharedMsg.id == leadingCIAnchorMessageId) leadingCIRuns else emptyList()
                                         val sharedAttachedCIs = ciRunsByMessageId[sharedMsg.id].orEmpty()
@@ -1122,11 +1133,12 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
 
                                 val subagentGroupByHeadId = renderedLayout.subagentGroupByHeadId
                                 val displayBranchMessages = renderedLayout.displayBranchMessages
+                                val displayBranchRenderKeys = renderedLayout.displayBranchRenderKeys
 
-                                items(
+                                itemsIndexed(
                                     displayBranchMessages,
-                                    key = { it.stableRenderKey },
-                                    contentType = { rawMsg ->
+                                    key = { idx, _ -> displayBranchRenderKeys[idx] },
+                                    contentType = { _, rawMsg ->
                                         when {
                                             subagentGroupByHeadId.containsKey(rawMsg.id) -> "subagent_group"
                                             rawMsg.isUser -> "msg_user"
@@ -1134,7 +1146,7 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                                             else -> "msg_${rawMsg.type}"
                                         }
                                     }
-                                ) { rawMsg ->
+                                ) { _, rawMsg ->
                                     val groupedSubagents = subagentGroupByHeadId[rawMsg.id]
                                     val leadingCIsForRow = if (rawMsg.id == leadingCIAnchorMessageId) leadingCIRuns else emptyList()
                                     val attachedCIsForRow = ciRunsByMessageId[rawMsg.id].orEmpty()
@@ -1202,7 +1214,7 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                                                 }
                                             }
                                         }
-                                        return@items
+                                        return@itemsIndexed
                                     }
                                     val isLastAgentStreaming = uiState.isRunning && rawMsg.isAgent && rawMsg.id == uiState.messages.lastOrNull()?.id
                                     val msg = com.antigravity.mobile.ui.util.rememberPacedMessage(
@@ -1451,8 +1463,9 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
 
                 // Subtle dynamic live-sync / cached / green synced status pill directly above input bar
                 val hideGenericSyncForSend = uiState.hasActiveSendDelivery && uiState.syncFailureWhileCached == null
+                val hideSyncDuringEntryReveal = listJumpAlphaState.value <= 0.01f
                 androidx.compose.animation.AnimatedVisibility(
-                    visible = uiState.messages.isNotEmpty() && !hideGenericSyncForSend && (uiState.isSyncingLive || uiState.syncFailureWhileCached != null || uiState.showJustSyncedPill),
+                    visible = uiState.messages.isNotEmpty() && !hideGenericSyncForSend && !hideSyncDuringEntryReveal && (uiState.isSyncingLive || uiState.syncFailureWhileCached != null || uiState.showJustSyncedPill),
                     enter = slideInVertically { it } + fadeIn(),
                     exit = slideOutVertically { it } + fadeOut(),
                     modifier = Modifier
@@ -1541,27 +1554,34 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                         val activeSlashMatch = composerState.activeSlashMatch
                         val slashQuery = activeSlashMatch?.query?.takeIf { !composerState.isSlashPickerDismissed }
                         LaunchedEffect(slashQuery != null) {
-                            if (slashQuery != null) viewModel.ensureSlashCommands()
+                            if (slashQuery != null) {
+                                viewModel.ensureSlashCommands()
+                            } else {
+                                composerState.slashHighlightedIndex = null
+                            }
                         }
                         if (slashQuery != null && !uiState.showMentionPicker && !isInputExpanded) {
+                            val filteredSlash = com.antigravity.mobile.data.model.SlashCommandFilter.filter(uiState.slashCommands, slashQuery)
+                            LaunchedEffect(filteredSlash.size, slashQuery) {
+                                composerState.slashHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.clampAfterListChange(
+                                    composerState.slashHighlightedIndex,
+                                    filteredSlash.size
+                                )
+                            }
                             SlashCommandPicker(
-                                commands = com.antigravity.mobile.data.model.SlashCommandFilter.filter(uiState.slashCommands, slashQuery),
+                                commands = filteredSlash,
                                 selectedNames = uiState.selectedSlashCommands.map { it.name }.toSet(),
                                 isLoading = uiState.isLoadingSlashCommands,
+                                highlightedIndex = composerState.slashHighlightedIndex,
                                 onSelect = {
-                                    composerState.isSlashPickerDismissed = false
-                                    val cursorForStrip = activeSlashMatch.endIndex
-                                    if (it.name.equals("workflow", ignoreCase = true)) {
-                                        val nextCursor = viewModel.stripTrailingSlashQuery(cursorForStrip)
-                                        composerState.pendingSlashCursor = nextCursor
-                                        showWorkflowTemplateSheet = true
-                                    } else {
-                                        com.antigravity.mobile.ui.components.SlashUsageLocalStore.record(context, it.name)
-                                        val nextCursor = viewModel.selectSlashCommand(it, cursorForStrip)
-                                        composerState.pendingSlashCursor = nextCursor
-                                    }
+                                    selectSlashOptionFromComposer(
+                                        option = it,
+                                        cursorForStrip = activeSlashMatch.endIndex,
+                                        fromExpandedOverlay = false
+                                    )
                                 },
                                 onDismiss = {
+                                    composerState.slashHighlightedIndex = null
                                     composerState.isSlashPickerDismissed = true
                                 },
                                 modifier = Modifier.padding(top = 8.dp, bottom = 8.dp)
@@ -1600,10 +1620,14 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                 }
 
                 // 浮动快速定位导航条 (Prompt Jump Stepper)
+                val latestStepperNearBottomState = rememberUpdatedState(latestStepperNearBottom)
+                val latestInputFocusedState = rememberUpdatedState(latestInputFocused)
+                val latestMessagesEmptyState = rememberUpdatedState(latestMessagesEmpty)
+                val currentTurnIndexState = rememberUpdatedState(currentTurnIndex)
                 val isStepperVisible by remember {
                     derivedStateOf {
-                        !latestStepperNearBottom && (
-                            (latestInputFocused && !latestMessagesEmpty) ||
+                        !latestStepperNearBottomState.value && (
+                            (latestInputFocusedState.value && !latestMessagesEmptyState.value) ||
                                 animatedStepperAlphaState.value > 0.01f
                             )
                     }
@@ -1611,7 +1635,7 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                 if (isStepperVisible) {
                     val canJumpTop by remember {
                         derivedStateOf {
-                            currentTurnIndex > 1 ||
+                            currentTurnIndexState.value > 1 ||
                                 listState.firstVisibleItemIndex > 0 ||
                                 listState.firstVisibleItemScrollOffset > 480
                         }
@@ -1705,26 +1729,58 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                 }
 
                 // @ 上下文引用悬浮弹窗：悬浮在会话区域底部，避免挤占输入栏高度
+                LaunchedEffect(uiState.showMentionPicker) {
+                    if (!uiState.showMentionPicker) {
+                        composerState.mentionHighlightedIndex = null
+                    }
+                }
                 if (uiState.showMentionPicker && !isInputExpanded) {
+                    LaunchedEffect(uiState.mentionCandidates.size, uiState.mentionQuery) {
+                        composerState.mentionHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.clampAfterListChange(
+                            composerState.mentionHighlightedIndex,
+                            uiState.mentionCandidates.size
+                        )
+                    }
                     ContextMentionPicker(
                         candidates = uiState.mentionCandidates,
                         selectedItems = uiState.selectedContextItems,
                         query = uiState.mentionQuery,
                         isLoading = uiState.isLoadingMentions,
                         maxHeight = floatingPopupMaxHeight,
+                        highlightedIndex = composerState.mentionHighlightedIndex,
+                        onMoveHighlightPrev = {
+                            composerState.mentionHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.movePrevious(
+                                composerState.mentionHighlightedIndex,
+                                uiState.mentionCandidates.size
+                            )
+                        },
+                        onMoveHighlightNext = {
+                            composerState.mentionHighlightedIndex = com.antigravity.mobile.data.service.PickerKeyboardNavigator.moveNext(
+                                composerState.mentionHighlightedIndex,
+                                uiState.mentionCandidates.size
+                            )
+                        },
+                        onConfirmHighlighted = {
+                            val idx = com.antigravity.mobile.data.service.PickerKeyboardNavigator.resolvedConfirmIndex(
+                                composerState.mentionHighlightedIndex,
+                                uiState.mentionCandidates.size
+                            )
+                            if (idx != null) {
+                                haptic.light()
+                                selectMentionItemFromComposer(uiState.mentionCandidates[idx])
+                                true
+                            } else {
+                                false
+                            }
+                        },
                         onQueryChange = { viewModel.searchContextMentions(it) },
                         onSelect = { item ->
-                            val curInput = viewModel.inputText.value
-                            val fv = composerState.fieldValue
-                            val cursor = if (fv.selection.collapsed) fv.selection.start else curInput.length
-                            val (stripped, nextCursor) = com.antigravity.mobile.data.model.SlashCommandFilter.stripActiveAtMention(curInput, cursor)
-                            if (stripped != curInput) {
-                                composerState.pendingSlashCursor = nextCursor
-                                viewModel.onInputTextChanged(stripped)
-                            }
-                            viewModel.addContextMention(item)
+                            selectMentionItemFromComposer(item)
                         },
-                        onDismiss = { viewModel.closeMentionPicker(userDismissed = true) },
+                        onDismiss = {
+                            composerState.mentionHighlightedIndex = null
+                            viewModel.closeMentionPicker(userDismissed = true)
+                        },
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(top = 8.dp, bottom = 8.dp)
@@ -1776,6 +1832,7 @@ internal fun ColumnScope.ChatScreenMessageArea(host: ChatScreenUiHost) {
                         effectivePermissionMode = uiState.effectiveConversationPermissionMode,
                         isPermissionOverridden = uiState.isConversationPermissionOverridden,
                         globalPermissionMode = uiState.permissionState.effectiveGlobalMode,
+                        showPermissionSandboxLabels = uiState.permissionState.showSandboxLabels,
                         cachedChangesData = uiState.changesSheet?.data,
                         messageCount = uiState.messages.size,
                         canStopSubagents = compat.isAvailable(com.antigravity.mobile.data.model.GatewayFeature.SUBAGENTS),

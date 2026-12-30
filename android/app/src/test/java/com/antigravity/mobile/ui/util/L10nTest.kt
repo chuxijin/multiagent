@@ -1741,7 +1741,24 @@ class L10nTest {
             assertEquals("Agente", com.antigravity.mobile.ui.components.localizedSwarmRole("worker", L10n.AppLang.ES))
             assertEquals("Worker", com.antigravity.mobile.ui.components.localizedSwarmRole("worker", L10n.AppLang.DE))
 
-            // 130% large font scale option and localized labels
+            // 9-tier font scale options (90%..130% in 5% steps) and localized labels
+            assertEquals(9, com.antigravity.mobile.data.service.PreferencesManager.FONT_SIZE_SCALE_STEPS.size)
+            assertEquals(0.90f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("compact"), 0.0001f)
+            assertEquals(0.88f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("compact"), 0.0001f)
+            assertEquals(0.95f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("scale95"), 0.0001f)
+            assertEquals(0.94f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("scale95"), 0.0001f)
+            assertEquals(1.00f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("standard"), 0.0001f)
+            assertEquals(1.00f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("default"), 0.0001f)
+            assertEquals(1.05f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("scale105"), 0.0001f)
+            assertEquals(1.04f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("scale105"), 0.0001f)
+            assertEquals(1.10f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("scale110"), 0.0001f)
+            assertEquals(1.08f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("scale110"), 0.0001f)
+            assertEquals(1.15f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("comfortable"), 0.0001f)
+            assertEquals(1.12f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("comfortable"), 0.0001f)
+            assertEquals(1.20f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("scale120"), 0.0001f)
+            assertEquals(1.16f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("scale120"), 0.0001f)
+            assertEquals(1.25f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("scale125"), 0.0001f)
+            assertEquals(1.20f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("scale125"), 0.0001f)
             assertEquals(1.30f, com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor("large"), 0.0001f)
             assertEquals(1.24f, com.antigravity.mobile.data.service.PreferencesManager.codeScaleFactor("large"), 0.0001f)
             L10n.setLanguagePreference("en")
@@ -2041,7 +2058,8 @@ class L10nTest {
             assertEquals("Wyślij test push", "发送测试推送".loc)
             assertEquals("Szukaj czatów i projektów...", "搜索会话或工作区...".loc)
             assertEquals("Wymagaj akceptacji (sandbox)", "请求审批 (沙箱)".loc)
-            assertEquals("Pełny auto (bez sandboxa)", "全自动 (无沙箱)".loc)
+            assertEquals("Turbo (bez sandboxa)", "全自动 (无沙箱)".loc)
+            assertEquals("Turbo (bez sandboxa)", "Turbo 全自动 (无沙箱)".loc)
             assertEquals("3 min temu", "3 分钟前".loc)
             assertEquals("1 plik", "1 个文件".loc)
             assertEquals("2 pliki", "2 个文件".loc)
@@ -2595,7 +2613,13 @@ class L10nTest {
                 "列表分组",
                 "状态筛选",
                 "分支标签",
-                "在首页长按配额条，也可快速开关「列表分组」「状态筛选」与「分支标签」。"
+                "项目聚合",
+                "开启后轻点卡片左下角项目图标可一键聚合筛选该项目的所有会话；关闭可避免打开对话时误触",
+                "已归档",
+                "首页大标题显示当前主机名",
+                "开启后，首页顶部大标题将直接显示当前主机名称；关闭则显示 Multigravity。",
+                "配额条匀速刻度针",
+                "在首页点击搜索框左侧按钮，也可快速开关「列表分组」「状态筛选」「分支标签」「项目聚合」或查看「已归档」。"
             )
             for (pref in allPrefs) {
                 L10n.setLanguagePreference(pref)
@@ -2848,10 +2872,11 @@ class L10nTest {
             "30 分钟",
             "1 小时",
             "2 小时 · 默认",
+            "6 小时",
             "AI 仍会记得本会话前文",
             "访客界面不会展示此消息之前的记录，但对话模型上下文仍包含更早轮次；如前文含敏感密钥或私密信息，请勿直接分享。",
             "默认进入「请求审批」模式",
-            "外链采用端到端加密，Agent 执行本地命令或改文件必须由你的手机审批；到期自动暂停，可一键延续 +2 小时或随时撤销。",
+            "外链采用端到端加密，Agent 执行本地命令或改文件必须由你的手机审批；分享期间可点顶部「审批协作」调整权限，到期自动暂停或随时撤销。",
             "创建并复制链接",
             "已到期暂停",
             "一键延续 +2h",
@@ -2929,12 +2954,17 @@ class L10nTest {
             val countdown = state.formattedCountdown(state.receivedAtMs)
             assertEquals("1:01", countdown)
 
-            // RTL directional phrasing checks
+            // RTL directional phrasing checks & brand-neutral voice toggle copy
+            val holdToTalkSubtitle = "在输入框左侧显示语音切换键，切换后按住长条零延迟说话，并记住上次的语音/键盘状态；键盘态自动隐藏框内重叠语音入口。"
             L10n.setLanguagePreference("ar")
-            assertFalse("ar hold-to-talk hint must not say 'left' (يسار)", "在输入框左侧显示微信式语音切换键，切换后按住长条零延迟说话；键盘态自动隐藏框内重叠语音入口。".loc.contains("يسار"))
+            assertFalse("ar hold-to-talk hint must not say 'left' (يسار)", holdToTalkSubtitle.loc.contains("يسار"))
             assertFalse("ar floating hub hint must not say 'top-right'", "在聊天正文右上角悬浮显示运行状态胶囊，点击展开概览浮层，释放底部阅读空间。".loc.contains("العلوية اليمنى"))
             L10n.setLanguagePreference("he")
-            assertFalse("he hold-to-talk hint must not say 'left' (משמאל)", "在输入框左侧显示微信式语音切换键，切换后按住长条零延迟说话；键盘态自动隐藏框内重叠语音入口。".loc.contains("משמאל"))
+            assertFalse("he hold-to-talk hint must not say 'left' (משמאל)", holdToTalkSubtitle.loc.contains("משמאל"))
+            L10n.setLanguagePreference("en")
+            assertFalse("en hold-to-talk hint must not mention WeChat", holdToTalkSubtitle.loc.contains("WeChat", ignoreCase = true))
+            L10n.setLanguagePreference("zh-Hant")
+            assertFalse("zh-Hant hold-to-talk hint must not mention 微信", holdToTalkSubtitle.loc.contains("微信"))
 
             // Malay terminology check (no Pengemaskinian / Runtuhkan)
             L10n.setLanguagePreference("ms")
@@ -3012,5 +3042,143 @@ class L10nTest {
         val urls = L10n.AppLang.values().map { L10n.githubReadmeUrl(it) }
         assertEquals(2, urls.toSet().size)
         assertEquals("https://github.com/chuxijin/multiagent#readme", L10n.githubReadmeUrl(L10n.AppLang.JA))
+    }
+
+    @Test
+    fun testPostV139AuditRegressionsAndPluralsAcross20Locales() {
+        val prevLocale = Locale.getDefault()
+        try {
+            // 1. "冷却中" (AccountQuotaWarmup cooldown badge) must be translated in all 19 non-ZH packs
+            for (lang in L10n.AppLang.values()) {
+                if (lang == L10n.AppLang.ZH) continue
+                L10n.setLanguagePreference(L10n.assetCodeFor(lang)!!)
+                val translated = "冷却中".loc
+                assertNotEquals("冷却中 must not leak raw Simplified Chinese in $lang", "冷却中", translated)
+                assertTrue("冷却中 must be non-blank in $lang", translated.isNotBlank())
+            }
+
+            // 2. "%d 次" (5h warmup daily cap 1/2/3) grammar in RU, UK, AR
+            L10n.setLanguagePreference("ru")
+            assertEquals("1 раз", "%d 次".loc(1))
+            assertEquals("2 раза", "%d 次".loc(2))
+            assertEquals("3 раза", "%d 次".loc(3))
+            assertEquals("5 раз", "%d 次".loc(5))
+            assertEquals("1 группа", "%d 个分组".loc(1))
+            assertEquals("2 группы", "%d 个分组".loc(2))
+            assertEquals("5 групп", "%d 个分组".loc(5))
+
+            L10n.setLanguagePreference("uk")
+            assertEquals("1 раз", "%d 次".loc(1))
+            assertEquals("2 рази", "%d 次".loc(2))
+            assertEquals("3 рази", "%d 次".loc(3))
+            assertEquals("Мало на тиждень", "周额度偏低".loc)
+            assertEquals("1 група", "%d 个分组".loc(1))
+            assertEquals("2 групи", "%d 个分组".loc(2))
+            assertEquals("5 груп", "%d 个分组".loc(5))
+
+            L10n.setLanguagePreference("ar")
+            assertEquals("مرة", "%d 次".loc(1))
+            assertEquals("مرتان", "%d 次".loc(2))
+            assertEquals("3 مرات", "%d 次".loc(3))
+            assertEquals("مجموعة واحدة", "%d 个分组".loc(1))
+            assertEquals("مجموعتان", "%d 个分组".loc(2))
+            assertEquals("3 مجموعات", "%d 个分组".loc(3))
+            assertEquals("الوكيل: ", "智能体: ".loc)
+            assertEquals("إصابة التخزين المؤقت", "缓存命中".loc)
+            assertTrue("ar warmup ≤5% must be LRI/PDI isolated", "安全护栏：周额度 ≤5% 或任务运行中自动跳过".loc.contains("\u2066≤5%\u2069"))
+            assertTrue("ar warmup model must be LRI/PDI isolated", "轻量模型：Gemini 4 Hydrogen (Low) · 精准命中 5h 池".loc.contains("\u2066Gemini 4 Hydrogen (Low)\u2069"))
+            assertTrue("ar context ≥ 70% must be LRI/PDI isolated", "占用 < 70% 时隐藏顶栏胶囊，≥ 70% 自动恢复预警".loc.contains("\u2066≥ 70%\u2069"))
+            assertTrue("ar /compact must be LRI/PDI isolated", "一键压缩 /compact".loc.contains("\u2066(/compact)\u2069"))
+
+            L10n.setLanguagePreference("he")
+            assertEquals("קבוצה אחת", "%d 个分组".loc(1))
+            assertEquals("שתי קבוצות", "%d 个分组".loc(2))
+            assertEquals("סוכן: ", "智能体: ".loc)
+            assertTrue("he warmup ≤5% must be LRI/PDI isolated", "安全护栏：周额度 ≤5% 或任务运行中自动跳过".loc.contains("\u2066≤5%\u2069"))
+            assertTrue("he warmup model must be LRI/PDI isolated", "轻量模型：Gemini 4 Hydrogen (Low) · 精准命中 5h 池".loc.contains("\u2066Gemini 4 Hydrogen (Low)\u2069"))
+            assertTrue("he /compact must be LRI/PDI isolated", "一键压缩 /compact".loc.contains("\u2066(/compact)\u2069"))
+            assertEquals("\u20663×\u2069", "%d 次".loc(3))
+
+            L10n.setLanguagePreference("en")
+            assertEquals("1 group", "%d 个分组".loc(1))
+            assertEquals("3 groups", "%d 个分组".loc(3))
+            assertEquals("WeChat Chat Archive · 1 item · 2 MB", "微信聊天记录 · %1\$d 项 · %2\$s".loc(1, "2 MB"))
+            assertEquals("WeChat Chat Archive · 4 items · 2 MB", "微信聊天记录 · %1\$d 项 · %2\$s".loc(4, "2 MB"))
+
+            // 3. Cross-locale terminology & leakage fixes
+            L10n.setLanguagePreference("zh-Hant")
+            assertEquals("快捷新建對話", "快捷新建会话".loc)
+            assertEquals("臨時對話已清理", "临时会话已清理".loc)
+            assertEquals("視窗執行中", "窗口运行中".loc)
+
+            L10n.setLanguagePreference("pt-BR")
+            assertEquals("Arquivadas", "已归档".loc)
+            assertEquals("Prosseguir", "确认执行 (Proceed)".loc)
+            assertEquals("1 grupo", "%d 个分组".loc(1))
+
+            L10n.setLanguagePreference("pl")
+            assertEquals("Gałąź Git", "Git 分支".loc)
+            assertEquals("Sterowanie z telefonu", "手机远程操控".loc)
+            assertEquals("Zainstaluj przez AI na PC", "发给电脑 AI 一键安装网关".loc)
+            assertEquals("1 grupa", "%d 个分组".loc(1))
+            assertEquals("2 grupy", "%d 个分组".loc(2))
+
+            L10n.setLanguagePreference("ko")
+            assertEquals("mgy 게이트웨이", "mgy 网关".loc)
+            assertEquals("진행", "确认执行 (Proceed)".loc)
+
+            L10n.setLanguagePreference("vi")
+            assertEquals("Tiếp tục", "确认执行 (Proceed)".loc)
+            assertEquals("Bàn làm việc Web & PWA", "网页工作台与 PWA".loc)
+
+            L10n.setLanguagePreference("de")
+            assertEquals("Auto (Intelligent)", "Auto（智能自动）".loc)
+            assertEquals("1 Gruppe", "%d 个分组".loc(1))
+            assertEquals("An PC senden", "发送到电脑".loc)
+
+            L10n.setLanguagePreference("it")
+            assertEquals("Senza finestra 5h", "无 5h 窗口".loc)
+
+            // 4. Issue #270: 20-locale permission labels (Follow Global cue, Turbo anchor, CLI unsandboxed helper)
+            val bareGlobal = Regex("^(Global|Globale|Globalny|Глобально)\\s*\\(Turbo\\)$", RegexOption.IGNORE_CASE)
+            for (pref in listOf("en", "zh-Hant", "ja", "tr", "vi", "ko", "pt-BR", "ru", "es", "de", "fr", "id", "th", "it", "pl", "ar", "uk", "he", "ms")) {
+                L10n.setLanguagePreference(pref)
+                val follow = "跟随全局默认 (%s)".loc("Turbo")
+                assertFalse("$pref must include Follow cue, got $follow", bareGlobal.matches(follow.trim()))
+                val turbo = "Turbo 全自动 (无沙箱)".loc
+                assertTrue("$pref Turbo label must contain Turbo, got $turbo", turbo.contains("Turbo"))
+                assertTrue("$pref strict plain subtitle must be translated", "命令与文件修改前均需确认".loc.isNotBlank())
+            }
+            L10n.setLanguagePreference("de")
+            assertEquals("Global folgen (Turbo)", "跟随全局默认 (%s)".loc("Turbo"))
+            assertEquals("Smart Auto (Sandbox)", "智能自动 (沙箱)".loc)
+            assertEquals("Turbo (ohne Sandbox)", "Turbo 全自动 (无沙箱)".loc)
+            val cliUnsandboxed = com.antigravity.mobile.data.model.PermissionStateResponse(
+                mode = "auto",
+                source = "cli-settings",
+                enableTerminalSandbox = false
+            )
+            assertFalse(cliUnsandboxed.showSandboxLabels)
+            assertEquals("Smart Auto", cliUnsandboxed.localizedEffectiveLabel)
+            assertEquals("Prüfung anfordern", com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("strict", showSandbox = false))
+            val desktopTurbo = com.antigravity.mobile.data.model.PermissionStateResponse(
+                mode = "turbo",
+                source = "local",
+                enableTerminalSandbox = false
+            )
+            assertTrue(desktopTurbo.showSandboxLabels)
+
+            // 5. Android direct update channel switcher & opt-in confirmation copy across 19 non-ZH packs
+            for (pref in listOf("en", "zh-Hant", "ja", "tr", "vi", "ko", "pt-BR", "ru", "es", "de", "fr", "id", "th", "it", "pl", "ar", "uk", "he", "ms")) {
+                L10n.setLanguagePreference(pref)
+                assertNotEquals("$pref must translate 应用更新", "应用更新", "应用更新".loc)
+                assertNotEquals("$pref must translate 切换至测试版通道", "切换至测试版通道", "切换至测试版通道".loc)
+                assertNotEquals("$pref must translate 确认切换", "确认切换", "确认切换".loc)
+                assertNotEquals("$pref must translate 检查更新", "检查更新", "检查更新".loc)
+            }
+        } finally {
+            Locale.setDefault(prevLocale)
+            L10n.setLanguagePreference("system")
+        }
     }
 }

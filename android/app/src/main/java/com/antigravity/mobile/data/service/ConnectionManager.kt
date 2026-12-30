@@ -132,10 +132,8 @@ class ConnectionManager(private val context: Context) {
     private val httpConnectionPool: ConnectionPool
         get() = SharedOkHttpClient.connectionPool
 
-    private val probeDispatcher = okhttp3.Dispatcher().apply {
-        maxRequests = 32
-        maxRequestsPerHost = 8
-    }
+    private val probeDispatcher: okhttp3.Dispatcher
+        get() = SharedOkHttpClient.probeDispatcher
 
     // Short timeout for LAN probes so off-network Wi-Fi failover stays snappy;
     // longer timeout for public HTTPS / cellular relay-pool discovery & cold TLS handshakes.
@@ -338,6 +336,8 @@ class ConnectionManager(private val context: Context) {
                 evictAllConnectionPools()
                 try {
                     probeEndpoints(prefs, forceLanProbe = isDirectWifi, ignoreRememberedPreference = true)
+                } catch (ce: CancellationException) {
+                    throw ce
                 } catch (_: Exception) {}
             }
         }
@@ -1217,7 +1217,8 @@ class ConnectionManager(private val context: Context) {
      */
     fun probeLanFastBlocking(
         prefs: PreferencesManager,
-        reqEpoch: Long = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
+        reqEpoch: Long = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch,
+        force: Boolean = true
     ): String? {
         if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != reqEpoch) return null
         if (!prefs.isPaired() || !isDirectWifi) return null
@@ -1225,7 +1226,7 @@ class ConnectionManager(private val context: Context) {
         if (!isLanHost(extractHost(lan))) return null
         return try {
             val switched = runBlocking(Dispatchers.IO) {
-                probeLanFastIfNeeded(prefs, force = true)
+                probeLanFastIfNeeded(prefs, force = force)
             }
             if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != reqEpoch) {
                 null

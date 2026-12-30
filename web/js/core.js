@@ -147,11 +147,11 @@ const sessionStepsLRU = [];
 // Keeps secondary modal/feature JS (~400 KB raw) off the critical boot path while
 // preserving strict script-src 'self' CSP and exact sw.js ?v=N Cache-First parity.
 const LAZY_SCRIPT_URLS = {
-  cockpit: "/js/cockpit.js?v=68",
-  phase4: "/js/phase4.js?v=16",
-  workflows: "/js/workflows.js?v=8",
+  cockpit: "/js/cockpit.js?v=71",
+  phase4: "/js/phase4.js?v=20",
+  workflows: "/js/workflows.js?v=9",
   hub_devices: "/js/shared/hub_devices.js?v=8",
-  share_card: "/js/shared/share_card.js?v=11",
+  share_card: "/js/shared/share_card.js?v=13",
   git: "/js/git.js?v=19",
   changes: "/js/changes.js?v=5",
   scan: "/js/scan.js?v=4",
@@ -1171,12 +1171,14 @@ function renderImagePreviews() {
   bar.classList.remove("hidden");
   const imagesHtml = pendingImages.map(img => {
     const imgSrc = img.previewUrl || img.dataUrl || img.thumbUrl || (img.attachmentId ? `/api/v1/attachments/${encodeURIComponent(img.attachmentId)}?preview=thumb` : "");
+    const origSrc = img.previewUrl || img.dataUrl || (img.attachmentId ? `/api/v1/attachments/${encodeURIComponent(img.attachmentId)}` : imgSrc);
+    const imgLabel = img.name || (typeof t === "function" ? t("图片") : "图片");
     const uploadingOverlay = img.uploading
       ? `<div class="image-preview-uploading" aria-label="上传中"><span class="ios-spinner-xs"></span></div>`
       : "";
     return `
       <div class="image-preview-item${img.uploading ? " is-uploading" : ""}" data-id="${escapeHtml(img.id)}">
-        <img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(img.name || (typeof t === "function" ? t("图片") : "图片"))}" />
+        <img src="${escapeHtml(imgSrc)}" data-action="preview-image" data-src="${escapeHtml(origSrc)}" data-original-url="${escapeHtml(origSrc)}" data-thumb-url="${escapeHtml(imgSrc)}" data-title="${escapeHtml(imgLabel)}" alt="${escapeHtml(imgLabel)}" />
         ${uploadingOverlay}
         <button class="image-preview-remove" type="button" aria-label="删除图片" data-action="remove-pending-image" data-id="${escapeHtml(img.id)}">✕</button>
       </div>
@@ -1245,6 +1247,9 @@ function removePendingImage(id) {
     abortPendingUpload(id);
   }
   if (img && img.previewUrl && String(img.previewUrl).startsWith("blob:")) {
+    if (typeof ImageViewerManager !== "undefined" && ImageViewerManager.currentUrl === img.previewUrl && typeof ImageViewerManager.close === "function") {
+      ImageViewerManager.close();
+    }
     try { URL.revokeObjectURL(img.previewUrl); } catch (_) {}
   }
   pendingImages = pendingImages.filter(item => item.id !== id);
@@ -1426,6 +1431,7 @@ function handleFilesSelected(files) {
                 gatewayPath: descriptor.gatewayPath,
                 estimatedTokens: descriptor.estimatedTokens,
                 base64Data: "",
+                _uploadBlob: upload,
                 previewUrl,
                 thumbUrl: `/api/v1/attachments/${encodeURIComponent(data.id)}?preview=thumb`,
                 uploading: false,
@@ -2066,6 +2072,7 @@ const GATEWAY_FEATURE = {
   SLASH: "slash",
   SUBAGENTS: "subagents",
   VOICE_CALL: "voice_call",
+  REMOTES: "remotes",
 };
 
 let gatewayCompat = { version: "", checked: false, coreOk: true, unavailable: [], cloudConversations: false, cloudBackend: "" };

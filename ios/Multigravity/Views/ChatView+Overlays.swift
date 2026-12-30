@@ -112,6 +112,7 @@ extension ChatView {
                 effectivePermissionMode: viewModel.effectiveConversationPermissionMode,
                 isPermissionOverridden: viewModel.isConversationPermissionOverridden,
                 globalPermissionMode: viewModel.permissionState.effectiveGlobalMode,
+                showSandboxLabels: viewModel.permissionState.showSandboxLabels,
                 cachedChangesData: viewModel.changesSheet?.data,
                 messageCount: viewModel.messages.count,
                 canStopSubagents: GatewayCompatStore.shared.isAvailable(GatewayFeature.subagents),
@@ -220,6 +221,7 @@ extension ChatView {
         let showsRunningTasksCard = !AppSettings.shared.useFloatingOverviewHub && !viewModel.runningTasks.isEmpty && !suppressAuxCardsForVoiceTip
         let showsSubagentsCard = !AppSettings.shared.useFloatingOverviewHub && !runningSubagents.isEmpty && !suppressAuxCardsForVoiceTip
         let showsQueuedCard = !viewModel.queuedMessages.isEmpty && !suppressAuxCardsForVoiceTip
+        let showsScheduledCard = !viewModel.scheduledMessages.isEmpty && !suppressAuxCardsForVoiceTip
         let showsVoiceCallCard = voiceCall.isInCall
         let showsAudioRecordingCard = audioRecorder.isRecording && audioRecorder.currentCascadeId == viewModel.draftKey
         let showsInteractionCard = viewModel.pendingInteraction != nil
@@ -231,7 +233,7 @@ extension ChatView {
             isCompactContext: isDockedKeyboardVisible || isInputFocused,
             showsRunningTasks: showsRunningTasksCard,
             showsSubagents: showsSubagentsCard,
-            showsQueuedMessages: showsQueuedCard,
+            showsQueuedMessages: showsQueuedCard || showsScheduledCard,
             showsInteraction: showsInteractionCard,
             showsVoiceCall: showsVoiceCallCard,
             showsAudioRecording: showsAudioRecordingCard
@@ -355,6 +357,33 @@ extension ChatView {
                 },
                 onDelete: { item in
                     viewModel.deleteQueuedMessage(item: item)
+                },
+                onToggleExpand: { isExpanded in
+                    handleFloatingCardToggle(isExpanded: isExpanded)
+                }
+            )
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+        }
+
+        if showsScheduledCard {
+            ScheduledMessagesCardView(
+                cascadeId: viewModel.cascadeId,
+                items: viewModel.scheduledMessages,
+                coexistsWithRunningQueue: showsQueuedCard,
+                maxAvailableHeight: cardBudget.queuedAvailableHeight,
+                isInputFocused: isInputFocused,
+                onSendNow: { item in
+                    Task {
+                        await viewModel.sendScheduledPromptNow(item)
+                    }
+                },
+                onEdit: { item in
+                    handleOpenSchedulePrompt(editing: item)
+                },
+                onDelete: { item in
+                    Task {
+                        await viewModel.deleteScheduledPrompt(item)
+                    }
                 },
                 onToggleExpand: { isExpanded in
                     handleFloatingCardToggle(isExpanded: isExpanded)

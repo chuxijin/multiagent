@@ -27,12 +27,12 @@ func TestGuestShareStore_LifecycleTTLGraceRenewAndCaps(t *testing.T) {
 		nil,
 	)
 
-	// 1. TTL clamped to 2h hard cap
+	// 1. TTL clamped to 6h default hard cap
 	sh, tok, keyB64, replaced, err := st.Create(CreateGuestShareParams{
 		CascadeID:                "cas-1",
 		FromStepIndex:            4,
 		FromTurnNumber:           2,
-		TTL:                      5 * time.Hour,
+		TTL:                      10 * time.Hour,
 		OriginalPermissionPreset: "auto",
 		PermissionMode:           "strict",
 	})
@@ -46,7 +46,7 @@ func TestGuestShareStore_LifecycleTTLGraceRenewAndCaps(t *testing.T) {
 		t.Fatalf("unexpected guest credentials: tok=%q keyLen=%d", tok, len(keyB64))
 	}
 	if sh.TTLSeconds != int(GuestShareMaxTTL.Seconds()) {
-		t.Fatalf("expected TTL clamped to 7200s, got %d", sh.TTLSeconds)
+		t.Fatalf("expected TTL clamped to %ds, got %d", int(GuestShareMaxTTL.Seconds()), sh.TTLSeconds)
 	}
 
 	// 2. Single active share per cascade preserves original pre-share permission preset
@@ -439,5 +439,223 @@ func TestGuestShare_DefaultTitleEmptyAndExpiredLocalized20Langs(t *testing.T) {
 	// Ensure i18n helper covers all 20 canonical codes directly.
 	if got := GuestShareExpiredMessage(i18n.LangHe); !strings.Contains(got, "יש לבקש") {
 		t.Errorf("he message = %q", got)
+	}
+}
+
+func TestGuestShareStore_SixHourPresetAndConfigurableBounds(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := NewGuestShareStore()
+	defer st.Close()
+
+	now := time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+
+	// 1. Default omitted TTL stays 2h, while 6h is accepted verbatim.
+	shDef, _, _, _, err := st.Create(CreateGuestShareParams{
+		CascadeID:     "cas-def",
+		FromStepIndex: 0,
+	})
+	if err != nil {
+		t.Fatalf("Create default TTL failed: %v", err)
+	}
+	if shDef.TTLSeconds != int(GuestShareDefaultTTL.Seconds()) {
+		t.Fatalf("expected default TTL 7200s, got %d", shDef.TTLSeconds)
+	}
+
+	sh6h, _, _, _, err := st.Create(CreateGuestShareParams{
+		CascadeID:     "cas-6h",
+		FromStepIndex: 0,
+		TTL:           6 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Create 6h TTL failed: %v", err)
+	}
+	if sh6h.TTLSeconds != 21600 {
+		t.Fatalf("expected 6h TTL (21600s) accepted verbatim, got %d", sh6h.TTLSeconds)
+	}
+
+	// 2. Store-level SetMaxTTL can expand up to 24h hard ceiling or tighten below 2h.
+	st.SetMaxTTL(48 * time.Hour)
+	if st.MaxTTL() != GuestShareHardMaxTTL {
+		t.Fatalf("expected MaxTTL clamped to 24h hard cap, got %v", st.MaxTTL())
+	}
+	sh12h, _, _, _, err := st.Create(CreateGuestShareParams{
+		CascadeID:     "cas-12h",
+		FromStepIndex: 0,
+		TTL:           12 * time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Create 12h TTL failed: %v", err)
+	}
+	if sh12h.TTLSeconds != 12*3600 {
+		t.Fatalf("expected 12h TTL (43200s), got %d", sh12h.TTLSeconds)
+	}
+
+	// Tightening MaxTTL below GuestShareDefaultTTL (e.g. 30m) must also clamp omitted/default TTL.
+	st.SetMaxTTL(30 * time.Minute)
+	shTight, _, _, _, err := st.Create(CreateGuestShareParams{
+		CascadeID:     "cas-tight",
+		FromStepIndex: 0,
+		TTL:           0,
+	})
+	if err != nil {
+		t.Fatalf("Create tight TTL failed: %v", err)
+	}
+	if shTight.TTLSeconds != 1800 {
+		t.Fatalf("expected omitted TTL clamped to configured MaxTTL 1800s, got %d", shTight.TTLSeconds)
+	}
+
+	// 3. Store-level SetMaxTurns bounds to [5, 200] and applies to created shares.
+	st.SetMaxTurns(2)
+	if st.MaxTurns() != GuestShareMinTurns {
+		t.Fatalf("expected MaxTurns floored to %d, got %d", GuestShareMinTurns, st.MaxTurns())
+	}
+	st.SetMaxTurns(500)
+	if st.MaxTurns() != GuestShareHardMaxTurns {
+		t.Fatalf("expected MaxTurns capped to %d, got %d", GuestShareHardMaxTurns, st.MaxTurns())
+	}
+	st.SetMaxTurns(60)
+	shTurns, _, _, _, err := st.Create(CreateGuestShareParams{
+		CascadeID:     "cas-turns",
+		FromStepIndex: 0,
+		TTL:           time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Create custom turns failed: %v", err)
+	}
+	if shTurns.MaxGuestTurns != 60 {
+		t.Fatalf("expected MaxGuestTurns=60, got %d", shTurns.MaxGuestTurns)
+	}
+}
+
+func TestGuestShareStore_RenewPastGraceInvokesOnRevoked(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := NewGuestShareStore()
+	defer st.Close()
+
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	st.SetClock(func() time.Time { return now })
+
+	var revoked []*GuestShare
+	st.SetCallbacks(nil, func(sh *GuestShare) {
+		revoked = append(revoked, sh)
+	}, nil)
+
+	sh, _, _, _, err := st.Create(CreateGuestShareParams{
+		CascadeID:                "cas-grace-renew",
+		FromStepIndex:            0,
+		TTL:                      10 * time.Minute,
+		OriginalPermissionPreset: "auto",
+		PermissionMode:           "strict",
+	})
+	if err != nil {
+		t.Fatalf("Create failed: %v", err)
+	}
+
+	// Jump directly past ExpiresAt + GuestShareGracePeriod without calling Sweep first.
+	now = now.Add(10*time.Minute + GuestShareGracePeriod + time.Second)
+	if _, err := st.Renew(sh.ShareID, 30*time.Minute); err != ErrGuestShareNotFound {
+		t.Fatalf("expected ErrGuestShareNotFound when renewing past grace, got %v", err)
+	}
+	if len(revoked) != 1 || revoked[0].ShareID != sh.ShareID || revoked[0].OriginalPermissionPreset != "auto" {
+		t.Fatalf("expected onRevoked fired once with preserved preset, got %+v", revoked)
+	}
+	if _, ok := st.GetByID(sh.ShareID); ok {
+		t.Fatalf("expected purged share to be removed from store")
+	}
+}
+
+func TestGuestCredentialsCannotEscalateLoopbackAdminEndpoints(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("MULTIGRAVITY_ADMIN_TOKEN", "")
+	store, err := NewAuthStore(filepath.Join(t.TempDir(), "auth_store.json"))
+	if err != nil {
+		t.Fatalf("NewAuthStore failed: %v", err)
+	}
+	defer store.Close()
+
+	victimID, victimTok, err := GenerateDeviceCredentials()
+	if err != nil {
+		t.Fatalf("GenerateDeviceCredentials: %v", err)
+	}
+	if err := store.AddDevice(PairedDevice{
+		DeviceID:  victimID,
+		TokenHash: HashToken(victimTok),
+		Platform:  "ios",
+	}); err != nil {
+		t.Fatalf("AddDevice: %v", err)
+	}
+
+	pm := NewPairingManager()
+	ah := NewAuthHandler(store, pm, "127.0.0.1", 58900, false)
+	defer ah.Close()
+	ah.SetAuthPolicy(AuthPolicy{ListenLoopback: true, TunnelEnabled: false})
+
+	sh, guestTok, _, _, err := store.GuestShares().Create(CreateGuestShareParams{
+		CascadeID:     "cas-guest-admin",
+		FromStepIndex: 0,
+		TTL:           time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("Create guest share: %v", err)
+	}
+	guestTicket, err := store.IssueWSTicket(sh.GuestDeviceID)
+	if err != nil {
+		t.Fatalf("IssueWSTicket: %v", err)
+	}
+
+	makeLoopbackReq := func(method, target string, authMode string) *http.Request {
+		r := httptest.NewRequest(method, target, nil)
+		r.Host = "127.0.0.1:58900"
+		r.RemoteAddr = "127.0.0.1:54321"
+		switch authMode {
+		case "bearer":
+			r.Header.Set("Authorization", "Bearer "+guestTok)
+		case "cookie":
+			r.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: guestTok})
+		case "cookie_plus_dummy_bearer":
+			r.Header.Set("Authorization", "Bearer not-a-real-token")
+			r.AddCookie(&http.Cookie{Name: DeviceCookieName, Value: guestTok})
+		case "ticket":
+			if strings.Contains(target, "?") {
+				r.URL.RawQuery += "&ticket=" + guestTicket
+			} else {
+				r.URL.RawQuery = "ticket=" + guestTicket
+			}
+		}
+		return r
+	}
+
+	for _, mode := range []string{"bearer", "cookie", "cookie_plus_dummy_bearer", "ticket"} {
+		t.Run(mode, func(t *testing.T) {
+			if ah.isAuthorizedAdmin(makeLoopbackReq(http.MethodGet, "/api/v1/devices", mode)) {
+				t.Fatalf("guest %s must NOT pass isAuthorizedAdmin on loopback", mode)
+			}
+			if ah.RequestAuthorized(makeLoopbackReq(http.MethodGet, "/", mode)) {
+				t.Fatalf("guest %s must NOT pass RequestAuthorized on loopback", mode)
+			}
+
+			rec := httptest.NewRecorder()
+			ah.HandleDevices(rec, makeLoopbackReq(http.MethodDelete, "/api/v1/devices/all", mode))
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("DELETE /api/v1/devices/all with guest %s: got %d, want 401", mode, rec.Code)
+			}
+
+			recSess := httptest.NewRecorder()
+			ah.HandleNewPairingSession(recSess, makeLoopbackReq(http.MethodPost, "/api/v1/auth/session", mode))
+			if recSess.Code != http.StatusUnauthorized {
+				t.Fatalf("POST /api/v1/auth/session with guest %s: got %d, want 401", mode, recSess.Code)
+			}
+
+			recUnpair := httptest.NewRecorder()
+			ah.HandleUnpair(recUnpair, makeLoopbackReq(http.MethodPost, "/api/v1/auth/unpair?id="+victimID, mode))
+			if recUnpair.Code != http.StatusUnauthorized {
+				t.Fatalf("POST /api/v1/auth/unpair with guest %s: got %d, want 401", mode, recUnpair.Code)
+			}
+		})
+	}
+
+	if !store.HasDevice(victimID) {
+		t.Fatalf("victim paired device was deleted by guest credential")
 	}
 }

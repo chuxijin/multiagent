@@ -93,6 +93,163 @@ struct SharePendingDeliveryPillV27: View {
         .padding(.bottom, toolbarVerticalEdge != nil ? 16 : 76)
     }
 }
+
+/// iPhone Duo (iOS 27.1+ vertical side-bar mode) quick access button positioned directly above
+/// Filter and Search in `.bottomBar`. Completely omitted on standard iPhones, iPads, and Duo
+/// unfolded split layout where `toolbarVerticalEdge == nil`.
+/// - Tap: opens Settings directly at Paired Hosts & Network (Sections 1–2).
+/// - Long-press: quick menu for multi-host switching and direct jumps to Paired Hosts / Network Diagnostics.
+@available(iOS 27.1, *)
+struct VerticalBarHostNetworkToolbarContent: ToolbarContent {
+    @Environment(\.toolbarVerticalEdge) private var toolbarVerticalEdge
+
+    let isPaired: Bool
+    let isDemoMode: Bool
+    let linkMonitor: ConversationEventsClient
+    let onOpenSettingsRoot: () -> Void
+    let onOpenPairedHosts: () -> Void
+    let onOpenNetworkDiagnostics: () -> Void
+    let onSelectGatewayProfile: (GatewayProfile) -> Void
+
+    @ToolbarContentBuilder
+    var body: some ToolbarContent {
+        if toolbarVerticalEdge != nil && isPaired {
+            ToolbarItem(placement: .bottomBar) {
+                VerticalBarHostNetworkQuickButton(
+                    isDemoMode: isDemoMode,
+                    linkMonitor: linkMonitor,
+                    onOpenSettingsRoot: onOpenSettingsRoot,
+                    onOpenPairedHosts: onOpenPairedHosts,
+                    onOpenNetworkDiagnostics: onOpenNetworkDiagnostics,
+                    onSelectGatewayProfile: onSelectGatewayProfile
+                )
+            }
+            ToolbarSpacer(.fixed, placement: .bottomBar)
+        }
+    }
+}
+
+@available(iOS 27.1, *)
+private struct VerticalBarHostNetworkQuickButton: View {
+    let isDemoMode: Bool
+    let linkMonitor: ConversationEventsClient
+    let onOpenSettingsRoot: () -> Void
+    let onOpenPairedHosts: () -> Void
+    let onOpenNetworkDiagnostics: () -> Void
+    let onSelectGatewayProfile: (GatewayProfile) -> Void
+
+    private var gatewayStore: GatewayProfileStore { GatewayProfileStore.shared }
+
+    var body: some View {
+        Menu {
+            if !isDemoMode && gatewayStore.hasMultipleGateways {
+                Section(String(localized: "已配对主机")) {
+                    ForEach(gatewayStore.profiles) { profile in
+                        let isActive = gatewayStore.activeProfileId == profile.id
+                        Button {
+                            guard !isActive else { return }
+                            onSelectGatewayProfile(profile)
+                        } label: {
+                            if isActive {
+                                Label(profile.resolvedDisplayName, systemImage: "checkmark")
+                            } else {
+                                Label(profile.resolvedDisplayName, systemImage: profile.platformIconName)
+                            }
+                        }
+                    }
+                }
+                Divider()
+            }
+
+            if !isDemoMode {
+                Button {
+                    onOpenPairedHosts()
+                } label: {
+                    Label(String(localized: "已配对主机"), systemImage: "desktopcomputer")
+                }
+            }
+
+            Button {
+                onOpenNetworkDiagnostics()
+            } label: {
+                Label(String(localized: "网络连接与诊断"), systemImage: "wifi")
+            }
+
+            Button {
+                onOpenSettingsRoot()
+            } label: {
+                Label(String(localized: "设置"), systemImage: "gearshape")
+            }
+        } label: {
+            VerticalBarHostNetworkIconView(
+                isDemoMode: isDemoMode,
+                linkMonitor: linkMonitor
+            )
+        } primaryAction: {
+            onOpenSettingsRoot()
+        }
+        .tint(Color.primary)
+        .menuOrder(.fixed)
+        .accessibilityIdentifier("mgy.duoHostNetworkQuickButton")
+    }
+}
+
+/// Isolated status icon view so heartbeat transitions never re-evaluate the parent list body.
+/// Schedules only discrete link-health transition dates (no 1Hz/60Hz ProMotion wakeups).
+@available(iOS 27.1, *)
+private struct VerticalBarHostNetworkIconView: View {
+    let isDemoMode: Bool
+    let linkMonitor: ConversationEventsClient
+
+    private func nextTransitionDates() -> [Date] {
+        guard !isDemoMode, linkMonitor.isStarted else { return [] }
+        let now = Date()
+        var dates: [Date] = [now]
+        if !linkMonitor.isConnected {
+            if let started = linkMonitor.startedAt {
+                let deadline = started.addingTimeInterval(LinkHealthState.connectingGrace + 0.1)
+                if deadline > now { dates.append(deadline) }
+            }
+        } else if linkMonitor.supportsBeat, let last = linkMonitor.lastBeatAt {
+            let warn = last.addingTimeInterval(LinkHealthState.attentionAfter + 0.1)
+            let drop = last.addingTimeInterval(LinkHealthState.disconnectedAfter + 0.1)
+            if warn > now { dates.append(warn) }
+            if drop > now { dates.append(drop) }
+        }
+        return dates
+    }
+
+    private func resolvedStatus(at now: Date) -> (dotColor: Color, statusLabel: String) {
+        if isDemoMode {
+            return (.green, String(localized: "演示模式"))
+        }
+        let state = linkMonitor.linkState(at: now)
+        return (state.dotColor, state.title)
+    }
+
+    var body: some View {
+        let dates = nextTransitionDates()
+        TimelineView(.explicit(dates)) { context in
+            let status = resolvedStatus(at: context.date)
+            ZStack(alignment: .topTrailing) {
+                Image(systemName: "network")
+                    .font(.system(size: 17, weight: .semibold))
+                Circle()
+                    .fill(status.dotColor)
+                    .frame(width: 8, height: 8)
+                    .overlay(
+                        Circle()
+                            .stroke(Color(uiColor: .systemBackground), lineWidth: 1.5)
+                    )
+                    .offset(x: 4, y: -3)
+            }
+            .frame(width: 32, height: 32)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("\(String(localized: "已配对主机")) · \(String(localized: "网络"))")
+            .accessibilityValue(status.statusLabel)
+        }
+    }
+}
 #endif
 
 /// Row interactions: long-press native context menu with Pin, Mute, Rename, Archive, Copy Session ID, and Delete.
@@ -236,7 +393,7 @@ struct SidebarToggleToolbarItem: ToolbarContent {
 
 /// iPhone: the system search field (a Liquid Glass capsule at the bottom). On iPad the system moves it into
 /// the top toolbar, so the same bottom capsule is drawn by hand with the native glass effect.
-struct ConversationSearch: ViewModifier {
+struct ConversationSearch<LeadingAccessory: View>: ViewModifier {
     @Binding var text: String
     let usesBottomCapsule: Bool
     let bottomSafeArea: CGFloat
@@ -244,6 +401,7 @@ struct ConversationSearch: ViewModifier {
     var isSearchFocused: FocusState<Bool>.Binding
     @Binding var isSearchPresented: Bool
     var onBottomCapsuleAppear: (() -> Void)? = nil
+    @ViewBuilder var leadingAccessory: () -> LeadingAccessory
     @State private var isDockedKeyboardVisible: Bool = false
     @State private var keyboardStateCoalescer = NextFrameCoalescer()
 
@@ -265,27 +423,34 @@ struct ConversationSearch: ViewModifier {
         if usesBottomCapsule {
             content
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .foregroundStyle(.secondary)
-                        TextField(prompt, text: $text)
-                            .textFieldStyle(.plain)
-                            .focused(isSearchFocused)
-                            .submitLabel(.search)
-                            .autocorrectionDisabled()
-                            .onAppear {
-                                onBottomCapsuleAppear?()
+                    GlassEffectContainerCompat(spacing: 10) {
+                        HStack(spacing: 10) {
+                            leadingAccessory()
+
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass")
+                                    .foregroundStyle(.secondary)
+                                TextField(prompt, text: $text)
+                                    .textFieldStyle(.plain)
+                                    .focused(isSearchFocused)
+                                    .submitLabel(.search)
+                                    .autocorrectionDisabled()
+                                    .onAppear {
+                                        onBottomCapsuleAppear?()
+                                    }
+                                if !text.isEmpty {
+                                    Button { text = "" } label: {
+                                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
                             }
-                        if !text.isEmpty {
-                            Button { text = "" } label: {
-                                Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
-                            }
-                            .buttonStyle(.plain)
+                            .padding(.horizontal, 16)
+                            .frame(height: 48)
+                            .frame(maxWidth: .infinity)
+                            .mgyGlassCapsule()
                         }
                     }
-                    .padding(.horizontal, 16)
-                    .frame(height: 48)
-                    .mgyGlassCapsule()
                     .padding(.horizontal, 16)
                     .padding(.bottom, capsuleBottomPadding)
                 }
@@ -661,6 +826,7 @@ struct ArchivedConversationsModalSheet: View {
     @State private var searchText = ""
     @State private var pendingDeleteItem: ConversationItem? = nil
     @State private var selectedTab: ArchivedTab = .conversations
+    @State private var swipeCoordinator = BranchChildSwipeCoordinator()
 
     private enum ArchivedTab: Hashable {
         case conversations
@@ -747,11 +913,14 @@ struct ArchivedConversationsModalSheet: View {
                                                 Text(String(localized: "取消归档"))
                                                     .font(.system(size: 12, weight: .semibold))
                                                     .foregroundStyle(.primary.opacity(0.82))
+                                                    .lineLimit(1)
+                                                    .fixedSize(horizontal: true, vertical: false)
                                                     .padding(.horizontal, 10)
                                                     .padding(.vertical, 5)
                                                     .background(Color(uiColor: .secondarySystemFill), in: Capsule())
                                             }
                                             .buttonStyle(.borderless)
+                                            .layoutPriority(1)
                                         }
                                     }
                                     .padding(.vertical, 3)
@@ -787,107 +956,78 @@ struct ArchivedConversationsModalSheet: View {
                             : String(localized: "尝试更换关键词，或向下加载更多已归档会话。"))
                     )
                 } else {
-                    List {
-                        if let err = viewModel.archivedErrorMessage {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .foregroundStyle(.orange)
-                                Text(err)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                                Spacer(minLength: 4)
-                                Button(String(localized: "重试")) {
-                                    let shouldResetRetry = !viewModel.archivedHasMore || viewModel.archivedPageItems.isEmpty
-                                    Task { await viewModel.loadArchivedConversationsPage(reset: shouldResetRetry, queryOverride: searchText) }
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            if let err = viewModel.archivedErrorMessage {
+                                HStack(spacing: 8) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundStyle(.orange)
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                    Spacer(minLength: 4)
+                                    Button(String(localized: "重试")) {
+                                        let shouldResetRetry = !viewModel.archivedHasMore || viewModel.archivedPageItems.isEmpty
+                                        Task { await viewModel.loadArchivedConversationsPage(reset: shouldResetRetry, queryOverride: searchText) }
+                                    }
+                                    .font(.caption.weight(.semibold))
                                 }
-                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(Color(uiColor: .secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             }
-                        }
-                        ForEach(filteredItems) { item in
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                onOpenConversation(item)
-                            } label: {
-                                HStack(alignment: .center, spacing: 10) {
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(item.title)
-                                            .font(.system(size: 15, weight: .semibold))
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
-                                        HStack(spacing: 6) {
-                                            let wsArchived = item.isPureChat ? String(localized: "独立会话") : item.workspaceName
-                                            Text(wsArchived)
-                                                .font(.system(size: 12, design: workspaceDisplayFontDesign(for: wsArchived, preferDefault: item.isPureChat)))
+                            ForEach(filteredItems) { item in
+                                ArchivedConversationSwipeRow(
+                                    item: item,
+                                    swipeCoordinator: swipeCoordinator,
+                                    onOpen: {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        onOpenConversation(item)
+                                    },
+                                    onUnarchive: {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        swipeCoordinator.closeAll()
+                                        viewModel.toggleArchive(item: item)
+                                    },
+                                    onRequestDelete: {
+                                        pendingDeleteItem = item
+                                    }
+                                )
+                            }
+
+                            if viewModel.archivedHasMore || viewModel.isLoadingArchivedPage {
+                                HStack {
+                                    Spacer()
+                                    if viewModel.isLoadingArchivedPage {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Button {
+                                            Task { await viewModel.loadArchivedConversationsPage(reset: false, queryOverride: searchText) }
+                                        } label: {
+                                            Text(String(localized: "加载更多已归档会话 (\(viewModel.archivedConversations.count)/\(viewModel.archivedTotalCount))", locale: AppUILanguage.westernDigitLocale))
+                                                .font(.system(size: 12.5, weight: .medium))
                                                 .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                            if !item.relativeTimeString.isEmpty {
-                                                Text("· \(item.relativeTimeString)")
-                                                    .font(.system(size: 12))
-                                                    .foregroundStyle(.secondary)
-                                                    .lineLimit(1)
-                                            }
+                                        }
+                                        .onAppear {
+                                            Task { await viewModel.loadArchivedConversationsPage(reset: false, queryOverride: searchText) }
                                         }
                                     }
-                                    Spacer(minLength: 8)
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        viewModel.toggleArchive(item: item)
-                                    } label: {
-                                        Text(String(localized: "取消归档"))
-                                            .font(.system(size: 12, weight: .semibold))
-                                            .foregroundStyle(.primary.opacity(0.82))
-                                            .padding(.horizontal, 10)
-                                            .padding(.vertical, 5)
-                                            .background(Color(uiColor: .secondarySystemFill), in: Capsule())
-                                    }
-                                    .buttonStyle(.borderless)
+                                    Spacer()
                                 }
-                                .padding(.vertical, 3)
-                            }
-                            .buttonStyle(.plain)
-                            .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                                Button(role: .destructive) {
-                                    pendingDeleteItem = item
-                                } label: {
-                                    Label(String(localized: "删除"), systemImage: "trash")
-                                }
-                                Button {
-                                    viewModel.toggleArchive(item: item)
-                                } label: {
-                                    Label(String(localized: "取消归档"), systemImage: "tray.and.arrow.up")
-                                }
-                                .tint(.indigo)
+                                .padding(.vertical, 10)
                             }
                         }
-
-                        if viewModel.archivedHasMore || viewModel.isLoadingArchivedPage {
-                            HStack {
-                                Spacer()
-                                if viewModel.isLoadingArchivedPage {
-                                    ProgressView()
-                                        .controlSize(.small)
-                                } else {
-                                    Button {
-                                        Task { await viewModel.loadArchivedConversationsPage(reset: false, queryOverride: searchText) }
-                                    } label: {
-                                        Text(String(localized: "加载更多已归档会话 (\(viewModel.archivedConversations.count)/\(viewModel.archivedTotalCount))", locale: AppUILanguage.westernDigitLocale))
-                                            .font(.system(size: 12.5, weight: .medium))
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    .onAppear {
-                                        Task { await viewModel.loadArchivedConversationsPage(reset: false, queryOverride: searchText) }
-                                    }
-                                }
-                                Spacer()
-                            }
-                            .listRowSeparator(.hidden)
-                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                        .padding(.bottom, 20)
                     }
-                    .listStyle(.insetGrouped)
+                    .scrollDismissesKeyboard(.interactively)
                 }
             }
             }
+            .background(Color(uiColor: .systemGroupedBackground))
             .navigationTitle(
                 selectedTab == .projects
                     ? String(localized: "已归档项目 (\(viewModel.archivedProjects.count))", locale: AppUILanguage.westernDigitLocale)
@@ -900,9 +1040,13 @@ struct ArchivedConversationsModalSheet: View {
                 prompt: selectedTab == .projects ? String(localized: "搜索已归档项目") : String(localized: "搜索归档会话")
             )
             .onChange(of: selectedTab) { _, newTab in
+                swipeCoordinator.closeAll()
                 if newTab == .projects {
                     Task { await viewModel.loadArchivedProjects() }
                 }
+            }
+            .onChange(of: searchText) { _, _ in
+                swipeCoordinator.closeAll()
             }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -928,7 +1072,7 @@ struct ArchivedConversationsModalSheet: View {
                 viewModel.clearArchivedError()
             }
             .confirmationDialog(
-                String(localized: "确定永久删除此归档会话吗？"),
+                archivedDeleteConfirmationTitle,
                 isPresented: Binding(
                     get: { pendingDeleteItem != nil },
                     set: { if !$0 { pendingDeleteItem = nil } }
@@ -946,16 +1090,267 @@ struct ArchivedConversationsModalSheet: View {
             }
         }
     }
+
+    private var archivedDeleteConfirmationTitle: String {
+        let baseTitle = String(localized: "确定永久删除此归档会话吗？")
+        guard let item = pendingDeleteItem else { return baseTitle }
+        let impact = viewModel.deleteCascadeImpact(for: item)
+        if let warning = sideBranchCascadeDeleteWarning(
+            sideBranchCount: impact.totalCount,
+            runningSideBranchCount: impact.runningCount
+        ) {
+            return "\(baseTitle)\n\(warning)"
+        }
+        return baseTitle
+    }
+}
+
+@Observable
+@MainActor
+private final class ArchivedSwipeRowMotionState {
+    var offsetX: CGFloat = 0
+    @ObservationIgnored var dragStartOffset: CGFloat = 0
+}
+
+private struct ArchivedSwipeTrailingDeleteView: View {
+    let motion: ArchivedSwipeRowMotionState
+    let maxTrailingReveal: CGFloat
+    let onDelete: () -> Void
+
+    var body: some View {
+        let revealed = max(0, -motion.offsetX)
+        let progress = min(1, revealed / maxTrailingReveal)
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            if revealed > 0.5 {
+                Button {
+                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    onDelete()
+                } label: {
+                    Image(systemName: "trash.fill")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .background(Color(uiColor: .systemRed), in: Circle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(String(localized: "删除"))
+                .scaleEffect(0.76 + 0.24 * progress)
+                .opacity(Double(min(1, progress * 1.4)))
+                .allowsHitTesting(revealed > 12)
+                .frame(width: maxTrailingReveal)
+            } else {
+                Color.clear
+                    .frame(width: maxTrailingReveal, height: 1)
+            }
+        }
+    }
+}
+
+private struct ArchivedSwipeForegroundOffsetView<Content: View>: View {
+    let motion: ArchivedSwipeRowMotionState
+    let dirSign: CGFloat
+    let content: Content
+
+    var body: some View {
+        content
+            .offset(x: motion.offsetX * dirSign)
+    }
+}
+
+private struct ArchivedSwipeExternalCloseObserver: View {
+    let rowId: String
+    let coordinator: BranchChildSwipeCoordinator
+    let motion: ArchivedSwipeRowMotionState
+
+    var body: some View {
+        let isOpen = coordinator.openRowId == rowId
+        Color.clear
+            .allowsHitTesting(false)
+            .onChange(of: isOpen) { _, open in
+                if !open && motion.offsetX != 0 {
+                    withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                        motion.offsetX = 0
+                    }
+                }
+            }
+    }
+}
+
+private struct ArchivedConversationSwipeRow: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    let item: ConversationItem
+    let swipeCoordinator: BranchChildSwipeCoordinator
+    let onOpen: () -> Void
+    let onUnarchive: () -> Void
+    let onRequestDelete: () -> Void
+
+    @State private var motion = ArchivedSwipeRowMotionState()
+    private let maxTrailingReveal: CGFloat = 64
+
+    private var swipeDirSign: CGFloat {
+        layoutDirection == .rightToLeft ? -1 : 1
+    }
+
+    private func closeSwipe() {
+        swipeCoordinator.closeIfMatching(item.id)
+        if motion.offsetX != 0 {
+            withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                motion.offsetX = 0
+            }
+        }
+    }
+
+    var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let cardBg = Color(uiColor: .secondarySystemGroupedBackground)
+        let cardBorder = colorScheme == .dark
+            ? Color.white.opacity(0.08)
+            : Color.black.opacity(0.06)
+
+        let foreground = HStack(alignment: .center, spacing: 10) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(item.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    let wsArchived = item.isPureChat ? String(localized: "独立会话") : item.workspaceName
+                    Text(wsArchived)
+                        .font(.system(size: 12, design: workspaceDisplayFontDesign(for: wsArchived, preferDefault: item.isPureChat)))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    if !item.relativeTimeString.isEmpty {
+                        Text("· \(item.relativeTimeString)")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            Spacer(minLength: 8)
+            Button {
+                if abs(motion.offsetX) > 1 {
+                    closeSwipe()
+                } else {
+                    onUnarchive()
+                }
+            } label: {
+                Text(String(localized: "取消归档"))
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary.opacity(0.82))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color(uiColor: .secondarySystemFill), in: Capsule())
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .background(cardBg, in: cardShape)
+        .overlay(
+            cardShape.strokeBorder(cardBorder, lineWidth: 0.5)
+        )
+        .contentShape(cardShape)
+        .onTapGesture {
+            if abs(motion.offsetX) > 1 {
+                closeSwipe()
+            } else {
+                onOpen()
+            }
+        }
+        .modifier(
+            BranchChildHorizontalSwipeModifier(
+                canSwipeRight: { layoutDirection == .rightToLeft ? true : motion.offsetX < -0.5 },
+                onBegan: {
+                    swipeCoordinator.closeOtherThan(item.id)
+                    motion.dragStartOffset = motion.offsetX
+                },
+                onChanged: { tx in
+                    let signedTx = tx * swipeDirSign
+                    let raw = motion.dragStartOffset + signedTx
+                    if raw > 0 {
+                        motion.offsetX = 0
+                    } else if raw < -maxTrailingReveal {
+                        motion.offsetX = -maxTrailingReveal + (raw + maxTrailingReveal) * 0.22
+                    } else {
+                        motion.offsetX = raw
+                    }
+                },
+                onEnded: { _, vx in
+                    let signedVx = vx * swipeDirSign
+                    let target: CGFloat
+                    if signedVx < -420 || motion.offsetX < -maxTrailingReveal * 0.45 {
+                        target = -maxTrailingReveal
+                    } else {
+                        target = 0
+                    }
+                    if target != 0 && motion.dragStartOffset == 0 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
+                    withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+                        motion.offsetX = target
+                    }
+                    if target != 0 {
+                        swipeCoordinator.setOpen(item.id)
+                    } else {
+                        swipeCoordinator.closeIfMatching(item.id)
+                    }
+                }
+            )
+        )
+
+        ZStack {
+            ArchivedSwipeTrailingDeleteView(
+                motion: motion,
+                maxTrailingReveal: maxTrailingReveal,
+                onDelete: {
+                    closeSwipe()
+                    onRequestDelete()
+                }
+            )
+            ArchivedSwipeForegroundOffsetView(
+                motion: motion,
+                dirSign: swipeDirSign,
+                content: foreground
+            )
+        }
+        .clipShape(cardShape)
+        .background(
+            ArchivedSwipeExternalCloseObserver(
+                rowId: item.id,
+                coordinator: swipeCoordinator,
+                motion: motion
+            )
+        )
+    }
+}
+
+func sideBranchCascadeDeleteWarning(sideBranchCount: Int, runningSideBranchCount: Int) -> String? {
+    guard sideBranchCount > 0 else { return nil }
+    let loc = AppUILanguage.westernDigitLocale
+    if runningSideBranchCount > 0 {
+        if sideBranchCount == 1 {
+            return String(localized: "该会话下有 1 个正在运行的 /btw 旁路分支将被一并永久删除，且无法撤销。")
+        }
+        return String(localized: "该会话下有 \(sideBranchCount) 个 /btw 旁路分支（含 \(runningSideBranchCount) 个运行中）将被一并永久删除，且无法撤销。", locale: loc)
+    }
+    if sideBranchCount == 1 {
+        return String(localized: "该会话下有 1 个 /btw 旁路分支将被一并永久删除，且无法撤销。")
+    }
+    return String(localized: "该会话下有 \(sideBranchCount) 个 /btw 旁路分支将被一并永久删除，且无法撤销。", locale: loc)
 }
 
 enum ConversationRowConfirmation: Equatable {
     case pin(ConversationItem)
     case archive(ConversationItem)
-    case delete(ConversationItem)
+    case delete(ConversationItem, sideBranchCount: Int = 0, runningSideBranchCount: Int = 0)
 
     var item: ConversationItem {
         switch self {
-        case .pin(let item), .archive(let item), .delete(let item):
+        case .pin(let item), .archive(let item), .delete(let item, _, _):
             return item
         }
     }
@@ -972,10 +1367,17 @@ enum ConversationRowConfirmation: Equatable {
             return item.isArchived
                 ? String(localized: "确定取消归档此会话吗？")
                 : String(localized: "确定归档此会话吗？\n归档后该会话将移入「已归档」，随时可查看或恢复。")
-        case .delete(let item):
-            return item.isDraft
-                ? String(localized: "确定删除此草稿会话吗？\n此操作将删除本地临时会话且无法撤销。")
-                : String(localized: "确定删除此会话吗？\n此操作将永久删除会话记录且无法撤销。")
+        case .delete(let item, let sideBranchCount, let runningSideBranchCount):
+            if item.isDraft {
+                return String(localized: "确定删除此草稿会话吗？\n此操作将删除本地临时会话且无法撤销。")
+            }
+            if let warning = sideBranchCascadeDeleteWarning(
+                sideBranchCount: sideBranchCount,
+                runningSideBranchCount: runningSideBranchCount
+            ) {
+                return "\(String(localized: "确定删除此会话吗？"))\n\(warning)"
+            }
+            return String(localized: "确定删除此会话吗？\n此操作将永久删除会话记录且无法撤销。")
         }
     }
 
@@ -985,8 +1387,8 @@ enum ConversationRowConfirmation: Equatable {
             return a.id == b.id && a.isPinned == b.isPinned
         case (.archive(let a), .archive(let b)):
             return a.id == b.id && a.isArchived == b.isArchived
-        case (.delete(let a), .delete(let b)):
-            return a.id == b.id && a.isDraft == b.isDraft
+        case (.delete(let a, let aSide, let aRun), .delete(let b, let bSide, let bRun)):
+            return a.id == b.id && a.isDraft == b.isDraft && aSide == bSide && aRun == bRun
         default:
             return false
         }
@@ -1029,7 +1431,7 @@ struct ConversationRowConfirmationDialogModifier: ViewModifier {
                         onDismiss()
                         onToggleArchive(target)
                     }
-                case .delete(let target):
+                case .delete(let target, _, _):
                     Button("删除", role: .destructive) {
                         onDismiss()
                         onDelete(target)
@@ -1197,7 +1599,14 @@ struct WorkspaceDrawerPanelContent: View {
                     .minimumScaleFactor(0.76)
                     .allowsTightening(true)
 
-                Text("\(sections.count)")
+                let headerBadgeCount: Int = {
+                    if sections.first?.groupBy == .project {
+                        let projectsOnly = sections.filter { !$0.isPinnedSection }.count
+                        return projectsOnly > 0 ? projectsOnly : sections.count
+                    }
+                    return sections.count
+                }()
+                Text("\(headerBadgeCount)")
                     .font(.system(size: 11.5, weight: .semibold).monospacedDigit())
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 7)
@@ -1252,14 +1661,14 @@ struct WorkspaceDrawerPanelContent: View {
                                     ZStack {
                                         RoundedRectangle(cornerRadius: 9, style: .continuous)
                                             .fill(
-                                                section.isPinned
+                                                (section.isPinned || section.isPinnedSection)
                                                     ? Color.orange.opacity(0.15)
                                                     : Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06)
                                             )
                                             .frame(width: 30, height: 30)
-                                        Image(systemName: section.groupBy == .project ? (section.isPureChat ? "bubble.left.and.bubble.right.fill" : "folder.fill") : section.iconName)
+                                        Image(systemName: section.isPinnedSection ? "pin.fill" : (section.groupBy == .project ? (section.isPureChat ? "bubble.left.and.bubble.right.fill" : "folder.fill") : section.iconName))
                                             .font(.system(size: 12.5, weight: .semibold))
-                                            .foregroundStyle(section.isPinned ? Color.orange : Color.indigo)
+                                            .foregroundStyle((section.isPinned || section.isPinnedSection) ? Color.orange : Color.indigo)
                                     }
 
                                     VStack(alignment: .leading, spacing: 2) {
@@ -1270,7 +1679,7 @@ struct WorkspaceDrawerPanelContent: View {
                                                     .foregroundStyle(.orange)
                                             }
                                             Text(section.title)
-                                                .font(.system(size: 14, weight: .semibold, design: workspaceDisplayFontDesign(for: section.title, preferDefault: section.isPureChat)))
+                                                .font(.system(size: 14, weight: .semibold, design: workspaceDisplayFontDesign(for: section.title, preferDefault: section.isPinnedSection || section.isPureChat)))
                                                 .foregroundStyle(.primary)
                                                 .lineLimit(1)
                                             if section.isScheduledTask {

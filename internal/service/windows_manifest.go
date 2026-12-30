@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf16"
+
+	"antigravity-mobile/internal/securefile"
 )
 
 const (
@@ -82,7 +84,7 @@ func SaveWindowsUserServiceSpec(dataDir string, spec WindowsUserServiceSpec) err
 		return fmt.Errorf("marshal windows user service spec: %w", err)
 	}
 	raw = append(raw, '\n')
-	if err := os.WriteFile(WindowsUserServiceSpecPath(dataDir), raw, 0600); err != nil {
+	if err := securefile.WriteFileAtomic(WindowsUserServiceSpecPath(dataDir), raw); err != nil {
 		return fmt.Errorf("write windows user service spec: %w", err)
 	}
 	return nil
@@ -150,6 +152,45 @@ type WindowsTaskSpec struct {
 	LogonOnly      bool   // true => InteractiveToken + LogonTrigger (+ conhost --headless); false => S4U + BootTrigger + LogonTrigger
 	ConhostPath    string // optional C:\Windows\System32\conhost.exe for headless InteractiveToken launch
 	LeastPrivilege bool   // enforced to LeastPrivilege in RenderWindowsTaskXML to prevent UAC elevation of user-writable binaries
+}
+
+// ResolveWindowsTaskLogonOnly determines whether a Windows Task Scheduler task should
+// use InteractiveToken + AtLogOn (true, Session 1) instead of S4U + BootTrigger (false, Session 0).
+//
+// Desktop gateway modes (run, node, and non-headless hub) default to InteractiveToken
+// even when installed with Administrator privileges, because S4U runs in Windows Session 0
+// where Windows Session 0 Isolation blocks Antigravity desktop relaunch (account switch / remote wake).
+// Pre-logon S4U is used only for headless hub mode (-mode hub -headless) or explicit opt-in (-s4u).
+func ResolveWindowsTaskLogonOnly(cfg InstallConfig, elevated bool) bool {
+	if !elevated {
+		return true
+	}
+	if cfg.WindowsLogonOnly {
+		return true
+	}
+	if cfg.WindowsBootS4U {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(cfg.Mode), "hub") && cfg.Headless {
+		return false
+	}
+	return true
+}
+
+// IsWindowsNonHeadlessS4UTask reports whether a registered Windows Task Scheduler task runs
+// a non-headless gateway with LogonType=S4U (Windows Session 0), which blocks desktop GUI
+// relaunch during account switching and remote wake.
+func IsWindowsNonHeadlessS4UTask(meta WindowsTaskMetadata) bool {
+	if !strings.EqualFold(strings.TrimSpace(meta.LogonType), "S4U") {
+		return false
+	}
+	for _, tok := range strings.Fields(meta.Arguments) {
+		lower := strings.ToLower(strings.TrimSpace(tok))
+		if lower == "-headless" || lower == "--headless" || lower == "-headless=true" || lower == "--headless=true" || lower == "-headless=1" || lower == "--headless=1" {
+			return false
+		}
+	}
+	return true
 }
 
 // QuoteWindowsArg quotes an argument following Windows CommandLineToArgvW rules.
@@ -436,6 +477,10 @@ func escapePowerShellSingleQuoteContent(raw string) string {
 // the registered scheduled task to userID's exact Windows SID. This allows a non-elevated
 // LeastPrivilege mgy.exe service process to query and restart its own Admin-registered task
 // during remote self-update without relaxing RunLevel=LeastPrivilege.
+//
+// Windows Task Scheduler commonly stores task DACLs in non-canonical order (inherited ACEs
+// preceding explicit ACEs), causing .NET DiscretionaryAcl.AddAccess to throw
+// InvalidOperationException unless the DACL is canonicalized first.
 func BuildWindowsTaskGrantUserExecuteACLScript(taskName, userID string) string {
 	escTask := escapePowerShellSingleQuoteContent(taskName)
 	escUser := escapePowerShellSingleQuoteContent(userID)
@@ -448,6 +493,21 @@ func BuildWindowsTaskGrantUserExecuteACLScript(taskName, userID string) string {
 			"$sid = (New-Object System.Security.Principal.NTAccount('%s')).Translate([System.Security.Principal.SecurityIdentifier])\n"+
 			"$sddl = $task.GetSecurityDescriptor(0x4)\n"+
 			"$sd = New-Object System.Security.AccessControl.CommonSecurityDescriptor($false, $false, $sddl)\n"+
+			"if (-not $sd.DiscretionaryAcl.IsCanonical) {\n"+
+			"  $raw = New-Object System.Security.AccessControl.RawAcl($sd.DiscretionaryAcl.Revision, $sd.DiscretionaryAcl.Count)\n"+
+			"  $exp = @(); $inh = @()\n"+
+			"  foreach ($ace in $sd.DiscretionaryAcl) {\n"+
+			"    if ($ace.IsInherited) { $inh += $ace } else { $exp += $ace }\n"+
+			"  }\n"+
+			"  $denyTypes = @([System.Security.AccessControl.AceType]::AccessDenied, [System.Security.AccessControl.AceType]::AccessDeniedObject, [System.Security.AccessControl.AceType]::AccessDeniedCallback, [System.Security.AccessControl.AceType]::AccessDeniedCallbackObject)\n"+
+			"  $allowTypes = @([System.Security.AccessControl.AceType]::AccessAllowed, [System.Security.AccessControl.AceType]::AccessAllowedObject, [System.Security.AccessControl.AceType]::AccessAllowedCallback, [System.Security.AccessControl.AceType]::AccessAllowedCallbackObject)\n"+
+			"  foreach ($grp in @($exp, $inh)) {\n"+
+			"    foreach ($a in $grp) { if ($denyTypes -contains $a.AceType) { $raw.InsertAce($raw.Count, $a) } }\n"+
+			"    foreach ($a in $grp) { if ($allowTypes -contains $a.AceType) { $raw.InsertAce($raw.Count, $a) } }\n"+
+			"    foreach ($a in $grp) { if (($denyTypes -notcontains $a.AceType) -and ($allowTypes -notcontains $a.AceType)) { $raw.InsertAce($raw.Count, $a) } }\n"+
+			"  }\n"+
+			"  $sd.DiscretionaryAcl = New-Object System.Security.AccessControl.DiscretionaryAcl($false, $false, $raw)\n"+
+			"}\n"+
 			"$sd.DiscretionaryAcl.AddAccess([System.Security.AccessControl.AccessControlType]::Allow, $sid, 0x1200A9, [System.Security.AccessControl.InheritanceFlags]::None, [System.Security.AccessControl.PropagationFlags]::None)\n"+
 			"$newSddl = $sd.GetSddlForm([System.Security.AccessControl.AccessControlSections]::Access)\n"+
 			"$task.SetSecurityDescriptor($newSddl, 0)\n"+

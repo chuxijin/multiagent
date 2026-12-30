@@ -296,6 +296,25 @@ function normalizeMediaCascadeId(rawCascadeId) {
   return cid;
 }
 
+function isSafeRasterDataImageUrl(url) {
+  if (!url) return false;
+  return /^data:image\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|vnd\.microsoft\.icon);base64,[A-Za-z0-9+/=\s]+$/i.test(String(url).trim());
+}
+
+function isSafeBlobMediaUrl(url) {
+  if (!url) return false;
+  const trimmed = String(url).trim();
+  if (!/^blob:/i.test(trimmed) || /[\u0000-\u001F\u007F]/.test(trimmed)) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "blob:") return false;
+    const inner = trimmed.slice(5);
+    return /^https?:\/\//i.test(inner) || /^null\//i.test(inner);
+  } catch (_) {
+    return false;
+  }
+}
+
 /**
  * Normalizes raw image paths/URIs into a URL loadable by the browser.
  * Converts local filesystem paths (/Users/..., file:///..., etc.) and workspace-relative paths
@@ -309,12 +328,19 @@ function resolveMediaRawUrl(rawPath, cascadeId) {
   }
   // Strip enclosing quotes, backticks, or brackets
   clean = clean.replace(/^[`"'<(\[]+|[`>"')\]]+$/g, "");
-  
-  if (clean.startsWith("data:image/") || clean.startsWith("blob:")) {
-    return clean;
+  if (!clean || /[\u0000-\u001F\u007F]/.test(clean)) return "";
+
+  if (/^data:/i.test(clean)) {
+    return isSafeRasterDataImageUrl(clean) ? clean : "";
   }
-  if (clean.startsWith("http://") || clean.startsWith("https://")) {
-    return clean;
+  if (/^blob:/i.test(clean)) {
+    return isSafeBlobMediaUrl(clean) ? clean : "";
+  }
+  if (/^(?:javascript|vbscript):/i.test(clean)) {
+    return "";
+  }
+  if (/^https?:\/\//i.test(clean)) {
+    return (typeof isSafeURL === "function" ? isSafeURL(clean) : true) ? clean : "";
   }
   const resolvedCid = normalizeMediaCascadeId(
     cascadeId !== undefined
@@ -332,6 +358,12 @@ function resolveMediaRawUrl(rawPath, cascadeId) {
     } catch (_) {}
     return clean;
   }
+  if (/^\/api\/v1\/attachments\/[A-Za-z0-9._%-]+(?:\?[^#\s]*)?$/i.test(clean) && !clean.includes("..")) {
+    return clean;
+  }
+  if (/^\/api\/v1\/files\/zip-entry(?:\?[^#\s]*)?$/i.test(clean) && !clean.includes("..")) {
+    return clean;
+  }
   clean = stripFileSchemeForGateway(clean);
   clean = stripTrailingLocalLocationSuffix(clean);
   
@@ -346,15 +378,21 @@ function resolveMediaRawUrl(rawPath, cascadeId) {
 }
 
 /**
- * Appends or replaces `?preview=<mode>` on gateway `/api/v1/files/raw` URLs.
+ * Appends or replaces `?preview=<mode>` on gateway `/api/v1/files/raw` and `/api/v1/attachments/<id>` URLs.
  * Non-gateway, data:, blob:, or external URLs are returned unchanged.
  */
 function withImagePreviewUrl(rawUrl, mode) {
   if (!rawUrl || !mode) return rawUrl || "";
   if (rawUrl.startsWith("data:") || rawUrl.startsWith("blob:")) return rawUrl;
   try {
-    const parsed = new URL(rawUrl, window.location.origin);
-    if (!parsed.pathname.endsWith("/api/v1/files/raw")) return rawUrl;
+    const base = (typeof window !== "undefined" && window.location && window.location.origin && window.location.origin !== "null")
+      ? window.location.origin
+      : "https://mgy.invalid";
+    const parsed = new URL(rawUrl, base);
+    const isGatewayPreviewable =
+      parsed.pathname.endsWith("/api/v1/files/raw") ||
+      /^\/api\/v1\/attachments\/[A-Za-z0-9._%-]+$/i.test(parsed.pathname);
+    if (!isGatewayPreviewable) return rawUrl;
     parsed.searchParams.set("preview", mode);
     if (rawUrl.startsWith("/")) {
       return `${parsed.pathname}?${parsed.searchParams.toString()}${parsed.hash || ""}`;
@@ -365,6 +403,49 @@ function withImagePreviewUrl(rawUrl, mode) {
   }
 }
 window.withImagePreviewUrl = withImagePreviewUrl;
+
+/**
+ * Resolves the crisp full-size preview URL for lightbox viewing:
+ * - `/api/v1/attachments/<id>?preview=...` -> strips `preview` to fetch full original attachment
+ * - `/api/v1/files/raw?...` -> sets `?preview=1`
+ * - all other URLs -> returned unchanged
+ */
+function resolveImageOriginalUrl(rawUrl) {
+  if (!rawUrl) return "";
+  const s = String(rawUrl).trim();
+  if (!s || s.startsWith("data:") || s.startsWith("blob:")) return s;
+  try {
+    const base = (typeof window !== "undefined" && window.location && window.location.origin && window.location.origin !== "null")
+      ? window.location.origin
+      : "https://mgy.invalid";
+    const parsed = new URL(s, base);
+    if (/^\/api\/v1\/attachments\/[A-Za-z0-9._%-]+$/i.test(parsed.pathname)) {
+      parsed.searchParams.delete("preview");
+      parsed.searchParams.delete("thumb");
+      const qs = parsed.searchParams.toString();
+      if (s.startsWith("/")) {
+        return `${parsed.pathname}${qs ? `?${qs}` : ""}${parsed.hash || ""}`;
+      }
+      return parsed.toString();
+    }
+    if (parsed.pathname.endsWith("/api/v1/files/raw")) {
+      return withImagePreviewUrl(s, "1");
+    }
+  } catch (_) {}
+  return s;
+}
+window.resolveImageOriginalUrl = resolveImageOriginalUrl;
+
+/**
+ * Checks whether a path/filename points to a raster image safe for lightbox viewing
+ * (intentionally excludes `.svg` to prevent opening untrusted SVG documents in new tabs).
+ */
+function isRasterImagePath(rawPath) {
+  if (!rawPath) return false;
+  const clean = stripTrailingLocalLocationSuffix(rawPath).replace(/:l?\d+(?:[:-]l?\d+)?$/i, "").toLowerCase();
+  return /\.(?:png|jpe?g|webp|gif|bmp|ico|heic|heif|avif|tiff?)$/.test(clean);
+}
+window.isRasterImagePath = isRasterImagePath;
 
 /**
  * Returns gateway chat-bubble thumbnail URL (`?preview=thumb`) for local files.
@@ -386,7 +467,12 @@ function extractImageFileName(rawPath) {
   clean = stripFileSchemeForGateway(clean);
   clean = stripTrailingLocalLocationSuffix(clean);
   const parts = clean.split(/[/\\]/);
-  const last = parts.pop() || "";
+  let last = parts.pop() || "";
+  if (last && last.includes("%")) {
+    try {
+      last = decodeURIComponent(last);
+    } catch (_) {}
+  }
   return last || _mdT("图片");
 }
 
@@ -398,7 +484,7 @@ function isImageResource(url) {
   const clean = stripTrailingLocalLocationSuffix(url).toLowerCase();
   return clean.endsWith(".png") || clean.endsWith(".jpg") || clean.endsWith(".jpeg") ||
          clean.endsWith(".webp") || clean.endsWith(".gif") || clean.endsWith(".svg") ||
-         clean.endsWith(".bmp") || clean.endsWith(".ico") || clean.startsWith("data:image/");
+         clean.endsWith(".bmp") || clean.endsWith(".ico") || isSafeRasterDataImageUrl(url);
 }
 window.isImageResource = isImageResource;
 
@@ -435,10 +521,14 @@ function compactHtmlTemplate(html) {
 function buildImageThumbnailCard(originalPath, thumbPath, altText) {
   if (!originalPath) return "";
   const origRawUrl = resolveMediaRawUrl(originalPath);
+  if (!origRawUrl) return altText ? escapeHtml(String(altText).trim()) : "";
   const isGatewayRaw = origRawUrl.includes("/api/v1/files/raw");
-  const previewFullUrl = isGatewayRaw ? withImagePreviewUrl(origRawUrl, "1") : origRawUrl;
+  const isGatewayAttachment = /^\/api\/v1\/attachments\/[A-Za-z0-9._%-]+/i.test(origRawUrl);
+  const previewFullUrl = isGatewayAttachment
+    ? resolveImageOriginalUrl(origRawUrl)
+    : (isGatewayRaw ? withImagePreviewUrl(origRawUrl, "1") : origRawUrl);
   const fallbackThumbUrl = thumbPath ? resolveMediaRawUrl(thumbPath) : "";
-  const bubbleThumbUrl = isGatewayRaw
+  const bubbleThumbUrl = (isGatewayRaw || isGatewayAttachment)
     ? withImagePreviewUrl(origRawUrl, "thumb")
     : (fallbackThumbUrl || origRawUrl);
   const fileName = extractImageFileName(originalPath);
@@ -691,19 +781,206 @@ window.buildAntigravityThemeCss = function(isDark, mode = "inline", includeConta
 :where(img, svg, video) { max-width: 100%; }`;
 };
 
+function _findHtmlCommentEnd(src, start) {
+  // HTML5 comment tokenizer (§13.2.5.42-51): abrupt <!--> / <!--->, standard -->, and bang --!>
+  if (src[start + 4] === ">") return start + 5;
+  if (src.startsWith("->", start + 4)) return start + 6;
+  let p = start + 4;
+  while (p < src.length) {
+    const dash = src.indexOf("--", p);
+    if (dash === -1) return src.length;
+    if (src[dash + 2] === ">") return dash + 3;
+    if (src[dash + 2] === "!" && src[dash + 3] === ">") return dash + 4;
+    p = dash + 1;
+  }
+  return src.length;
+}
+
+function _findHtmlDoctypeEnd(src, start) {
+  // WHATWG HTML5 §13.2.5.58: '>' ALWAYS terminates a DOCTYPE token even inside quotes.
+  for (let j = start + 9; j < src.length; j++) {
+    const ch = src[j];
+    if (ch === "<") return -1;
+    if (ch === ">") return j + 1;
+  }
+  return -1;
+}
+
+function _findHtmlTagEnd(src, start) {
+  // Strict HTML5 start-tag attribute scanner. Returns index after closing '>',
+  // or -1 on malformed/ambiguous quotes or unclosed tag (caller fails closed).
+  let j = start + 1;
+  while (j < src.length && !/[\t\n\f\r />]/.test(src[j])) j++;
+  // States: 1=beforeAttrName, 2=attrName, 3=afterAttrName, 4=beforeAttrVal, 5=dqVal, 6=sqVal, 7=unqVal
+  let state = 1;
+  for (; j < src.length; j++) {
+    const ch = src[j];
+    if (state === 1) {
+      if (ch === ">" ) return j + 1;
+      if (ch === "/" || /[\t\n\f\r ]/.test(ch)) continue;
+      if (ch === '"' || ch === "'" || ch === "=" || ch === "<") return -1;
+      state = 2;
+    } else if (state === 2) {
+      if (ch === ">") return j + 1;
+      if (ch === "=") { state = 4; continue; }
+      if (ch === "/") { state = 1; continue; }
+      if (/[\t\n\f\r ]/.test(ch)) { state = 3; continue; }
+      if (ch === '"' || ch === "'" || ch === "<") return -1;
+    } else if (state === 3) {
+      if (ch === ">") return j + 1;
+      if (ch === "=") { state = 4; continue; }
+      if (ch === "/") { state = 1; continue; }
+      if (/[\t\n\f\r ]/.test(ch)) continue;
+      if (ch === '"' || ch === "'" || ch === "<") return -1;
+      state = 2;
+    } else if (state === 4) {
+      if (/[\t\n\f\r ]/.test(ch)) continue;
+      if (ch === '"') { state = 5; continue; }
+      if (ch === "'") { state = 6; continue; }
+      if (ch === ">") return j + 1;
+      if (ch === "<" || ch === "=") return -1;
+      state = 7;
+    } else if (state === 5) {
+      if (ch === '"') state = 1;
+    } else if (state === 6) {
+      if (ch === "'") state = 1;
+    } else if (state === 7) {
+      if (ch === ">") return j + 1;
+      if (/[\t\n\f\r ]/.test(ch)) { state = 1; continue; }
+      if (ch === '"' || ch === "'" || ch === "<" || ch === "=" || ch === "`") return -1;
+    }
+  }
+  return -1;
+}
+
+function _scanHtmlDocumentProlog(html) {
+  const src = String(html || "");
+  let i = src.startsWith("\uFEFF") ? 1 : 0;
+  let htmlTag = null;
+  let headTag = null;
+  let sawDoctype = false;
+
+  const skipTrivia = () => {
+    while (i < src.length) {
+      const ws = src.slice(i).match(/^[\t\n\f\r ]+/);
+      if (ws) {
+        i += ws[0].length;
+        continue;
+      }
+      if (src.startsWith("<!--", i)) {
+        i = _findHtmlCommentEnd(src, i);
+        continue;
+      }
+      if (!sawDoctype && !htmlTag && !headTag && /^<!doctype(?=[\t\n\f\r >])/i.test(src.slice(i, i + 10))) {
+        const dtEnd = _findHtmlDoctypeEnd(src, i);
+        if (dtEnd === -1) return false;
+        sawDoctype = true;
+        i = dtEnd;
+        continue;
+      }
+      break;
+    }
+    return true;
+  };
+
+  if (!skipTrivia()) return { htmlTag: null, headTag: null };
+  if (/^<html(?=[\t\n\f\r />])/i.test(src.slice(i, i + 6))) {
+    const end = _findHtmlTagEnd(src, i);
+    if (end === -1) return { htmlTag: null, headTag: null };
+    htmlTag = { start: i, end, attrs: src.slice(i + 5, end - 1), raw: src.slice(i, end) };
+    i = end;
+    if (!skipTrivia()) return { htmlTag: null, headTag: null };
+  }
+  if (/^<head(?=[\t\n\f\r />])/i.test(src.slice(i, i + 6))) {
+    const headEnd = _findHtmlTagEnd(src, i);
+    if (headEnd === -1) return { htmlTag: null, headTag: null };
+    let insertEnd = headEnd;
+    // Preserve leading <meta charset=...> directly after <head> when well-formed
+    let j = headEnd;
+    while (j < src.length && /[\t\n\f\r ]/.test(src[j])) j++;
+    if (/^<meta(?=[\t\n\f\r />])/i.test(src.slice(j, j + 6))) {
+      const metaEnd = _findHtmlTagEnd(src, j);
+      if (metaEnd !== -1) {
+        const metaRaw = src.slice(j, metaEnd);
+        if (/\bcharset\s*=/i.test(metaRaw) && !/\bhttp-equiv\s*=\s*["']?refresh\b/i.test(metaRaw)) {
+          insertEnd = metaEnd;
+        }
+      }
+    }
+    headTag = { start: i, end: insertEnd, raw: src.slice(i, insertEnd) };
+  }
+  return { htmlTag, headTag };
+}
+
+function _stripHtmlCommentsForProbe(html) {
+  const src = String(html || "");
+  let out = "";
+  let pos = 0;
+  while (pos < src.length) {
+    const idx = src.indexOf("<!--", pos);
+    if (idx === -1) {
+      out += src.slice(pos);
+      break;
+    }
+    out += src.slice(pos, idx);
+    pos = _findHtmlCommentEnd(src, idx);
+  }
+  return out;
+}
+
+function _removeViewportMetaOutsideComments(html) {
+  const src = String(html || "");
+  let out = "";
+  let pos = 0;
+  while (pos < src.length) {
+    const lt = src.indexOf("<", pos);
+    if (lt === -1) {
+      out += src.slice(pos);
+      break;
+    }
+    out += src.slice(pos, lt);
+    if (src.startsWith("<!--", lt)) {
+      const cEnd = _findHtmlCommentEnd(src, lt);
+      out += src.slice(lt, cEnd);
+      pos = cEnd;
+      continue;
+    }
+    if (/^<meta(?=[\t\n\f\r />])/i.test(src.slice(lt, lt + 6))) {
+      const mEnd = _findHtmlTagEnd(src, lt);
+      if (mEnd !== -1) {
+        const tag = src.slice(lt, mEnd);
+        if (/\bname\s*=\s*(?:"viewport"|'viewport'|viewport(?=[\t\n\f\r />]))/i.test(tag)) {
+          pos = mEnd;
+          continue;
+        }
+        out += tag;
+        pos = mEnd;
+        continue;
+      }
+    }
+    out += "<";
+    pos = lt + 1;
+  }
+  return out;
+}
+
 function applyHtmlRootThemeClass(html, isDark) {
   const darkClass = isDark ? "dark" : "light";
   const oppositeClass = isDark ? "light" : "dark";
-  return html.replace(/<html\b([^>]*)>/i, (_, attrs) => {
-    if (/\bclass\s*=\s*(["'])([^"']*)\1/i.test(attrs)) {
-      const updatedAttrs = attrs.replace(/(\bclass\s*=\s*)(["'])([^"']*)\2/i, (__, prefix, quote, existing) => {
-        const tokens = existing.split(/\s+/).filter(t => t && t !== oppositeClass && t !== darkClass);
-        return `${prefix}${quote}${[darkClass, ...tokens].join(" ")}${quote}`;
-      });
-      return `<html${updatedAttrs}>`;
-    }
-    return `<html class="${darkClass}"${attrs}>`;
-  });
+  const { htmlTag } = _scanHtmlDocumentProlog(html);
+  if (!htmlTag) return html;
+  const attrs = htmlTag.attrs;
+  let replacement;
+  if (/\bclass\s*=\s*(["'])([^"']*)\1/i.test(attrs)) {
+    const updatedAttrs = attrs.replace(/(\bclass\s*=\s*)(["'])([^"']*)\2/i, (__, prefix, quote, existing) => {
+      const tokens = existing.split(/\s+/).filter(t => t && t !== oppositeClass && t !== darkClass);
+      return `${prefix}${quote}${[darkClass, ...tokens].join(" ")}${quote}`;
+    });
+    replacement = `<html${updatedAttrs}>`;
+  } else {
+    replacement = `<html class="${darkClass}"${attrs}>`;
+  }
+  return html.slice(0, htmlTag.start) + replacement + html.slice(htmlTag.end);
 }
 
 const SANDBOX_IFRAME_CLIPBOARD_BRIDGE_JS = `(function() {
@@ -1010,6 +1287,192 @@ if (typeof window !== "undefined" && typeof window.addEventListener === "functio
   });
 }
 
+const MAX_SANDBOX_IMAGE_DATA_URL_LEN = 6 * 1024 * 1024;
+
+function isSafeSandboxPreviewImageUrl(rawUrl, loc) {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > MAX_SANDBOX_IMAGE_DATA_URL_LEN || /[\u0000-\u001F\u007F]/.test(trimmed)) {
+    return false;
+  }
+  if (/^data:/i.test(trimmed)) {
+    return isSafeRasterDataImageUrl(trimmed);
+  }
+  if (/^https:\/\//i.test(trimmed)) {
+    if (typeof isSafeURL === "function" && !isSafeURL(trimmed)) return false;
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol !== "https:" || !parsed.hostname) return false;
+      const hostLoc = loc || (typeof location !== "undefined" ? location : null);
+      if (hostLoc && hostLoc.host && parsed.host.toLowerCase() === String(hostLoc.host).toLowerCase()) {
+        const p = parsed.pathname.toLowerCase();
+        if (p.startsWith("/api/") || p.startsWith("/gateway/") || p.startsWith("/static/artifacts/")) {
+          return false;
+        }
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  return false;
+}
+window.isSafeSandboxPreviewImageUrl = isSafeSandboxPreviewImageUrl;
+
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  const _embedImagePreviewTimestamps = [];
+  window.addEventListener("message", (e) => {
+    if (!e || !e.data || typeof e.data !== "object" || e.data.type !== "mgy:embed-image-preview") return;
+    if (e.origin && e.origin !== "null" && typeof location !== "undefined" && location?.origin && e.origin !== location.origin) return;
+    if (!e.source || typeof document === "undefined" || typeof document.querySelectorAll !== "function") return;
+
+    let sourceFrame = null;
+    const frames = document.querySelectorAll("iframe.html-artifact-preview-frame, iframe.agent-embed-frame");
+    for (const f of frames) {
+      if (f.isConnected && f.contentWindow === e.source) {
+        sourceFrame = f;
+        break;
+      }
+    }
+    if (!sourceFrame) return;
+
+    if (typeof navigator !== "undefined" && navigator.userActivation && typeof navigator.userActivation.isActive === "boolean" && !navigator.userActivation.isActive) {
+      return;
+    }
+
+    if (sourceFrame.classList && sourceFrame.classList.contains("agent-embed-frame")) {
+      const parentCard = typeof sourceFrame.closest === "function" ? sourceFrame.closest(".agent-embed-card") : null;
+      const cardCascadeId = parentCard ? String(parentCard.getAttribute("data-cascade-id") || "").trim() : "";
+      const curCascadeId = typeof activeCascadeId !== "undefined" ? String(activeCascadeId || "").trim() : "";
+      if (cardCascadeId && curCascadeId && cardCascadeId !== curCascadeId) {
+        return;
+      }
+    }
+
+    const rawSrc = typeof e.data.src === "string" ? e.data.src.trim() : "";
+    if (!isSafeSandboxPreviewImageUrl(rawSrc)) return;
+
+    const now = Date.now();
+    while (_embedImagePreviewTimestamps.length > 0 && now - _embedImagePreviewTimestamps[0] > 2000) {
+      _embedImagePreviewTimestamps.shift();
+    }
+    if (_embedImagePreviewTimestamps.length >= 6) return;
+    _embedImagePreviewTimestamps.push(now);
+
+    const rawTitle = typeof e.data.title === "string" ? e.data.title.replace(/[\u0000-\u001F\u007F]/g, " ").trim().slice(0, 160) : "";
+    const safeTitle = rawTitle || _mdT("图片");
+    if (typeof ImageViewerManager !== "undefined" && typeof ImageViewerManager.open === "function") {
+      ImageViewerManager.open(rawSrc, safeTitle, rawSrc);
+    }
+  });
+}
+
+function buildSandboxIframeImagePreviewBridgeJs() {
+  return `(function() {
+  if (window.__MGY_IFRAME_IMAGE_PREVIEW_BRIDGE__) return;
+  window.__MGY_IFRAME_IMAGE_PREVIEW_BRIDGE__ = true;
+  var MAX_BLOB_DATA_URL_LEN = 4 * 1024 * 1024;
+  var MAX_BLOB_DIM = 2048;
+  var downPt = null;
+  var INTERACTIVE_ANCESTOR = 'a[href], button, label, summary, [role="button"], [role="link"], [onclick], input, select, textarea';
+
+  document.addEventListener('pointerdown', function(e) {
+    if (!e || (typeof e.button === 'number' && e.button !== 0)) { downPt = null; return; }
+    downPt = { x: Number(e.clientX), y: Number(e.clientY), ts: Date.now() };
+  }, { passive: true, capture: true });
+
+  function isRasterDataUrl(s) {
+    return /^data:image\\/(?:png|jpeg|jpg|gif|webp|bmp|x-icon|vnd\\.microsoft\\.icon);base64,[A-Za-z0-9+/=\\s]+$/i.test(s);
+  }
+
+  function convertBlobImgToDataUrl(img) {
+    try {
+      var nw = img.naturalWidth || 0;
+      var nh = img.naturalHeight || 0;
+      if (!(nw > 0 && nh > 0)) return '';
+      var scale = Math.min(1, MAX_BLOB_DIM / Math.max(nw, nh));
+      var cw = Math.max(1, Math.round(nw * scale));
+      var ch = Math.max(1, Math.round(nh * scale));
+      var canvas = document.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      var ctx = canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.drawImage(img, 0, 0, cw, ch);
+      var out = canvas.toDataURL('image/png');
+      if (out.length > MAX_BLOB_DATA_URL_LEN) {
+        out = canvas.toDataURL('image/jpeg', 0.88);
+      }
+      canvas.width = 0;
+      canvas.height = 0;
+      return out.length <= MAX_BLOB_DATA_URL_LEN && isRasterDataUrl(out) ? out : '';
+    } catch (_) {
+      return '';
+    }
+  }
+
+  function inferTitle(img, src) {
+    var alt = String(img.getAttribute('alt') || img.getAttribute('title') || '').trim();
+    if (alt) return alt.slice(0, 160);
+    if (/^https:\\/\\//i.test(src)) {
+      try {
+        var u = new URL(src);
+        var seg = decodeURIComponent((u.pathname.split('/').pop() || '').trim());
+        if (seg) return seg.slice(0, 160);
+      } catch (_) {}
+    }
+    return '';
+  }
+
+  document.addEventListener('click', function(e) {
+    var dp = downPt;
+    downPt = null;
+    if (!e || e.defaultPrevented) return;
+    if (typeof e.button === 'number' && e.button !== 0) return;
+    if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    try {
+      var sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed && String(sel.toString() || '').trim().length > 0) return;
+    } catch (_) {}
+    if (dp && e.detail !== 0 && Date.now() - dp.ts <= 2500) {
+      if (Math.hypot((Number(e.clientX) || 0) - dp.x, (Number(e.clientY) || 0) - dp.y) > 6) return;
+    }
+    var target = e.target;
+    if (!target || target.tagName !== 'IMG') return;
+    if (target.getAttribute('data-mgy-no-preview') === '1' || target.getAttribute('aria-hidden') === 'true') return;
+    if (target.closest && target.closest(INTERACTIVE_ANCESTOR)) return;
+    if (!target.complete || !(target.naturalWidth > 0)) return;
+
+    var rect = typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+    if (rect) {
+      if (rect.width < 24 || rect.height < 24) return;
+      if ((rect.width < 48 || rect.height < 48) && target.naturalWidth < 64 && target.naturalHeight < 64) return;
+    }
+
+    var rawSrc = String(target.currentSrc || target.getAttribute('src') || '').trim();
+    if (!rawSrc) return;
+    var payloadSrc = '';
+    if (/^https:\\/\\//i.test(rawSrc) || isRasterDataUrl(rawSrc)) {
+      payloadSrc = rawSrc;
+    } else if (/^blob:/i.test(rawSrc)) {
+      payloadSrc = convertBlobImgToDataUrl(target);
+    }
+    if (!payloadSrc || payloadSrc.length > MAX_BLOB_DATA_URL_LEN * 1.5) return;
+
+    if (window.parent && window.parent !== window && typeof window.parent.postMessage === 'function') {
+      try {
+        window.parent.postMessage({
+          type: 'mgy:embed-image-preview',
+          src: payloadSrc,
+          title: inferTitle(target, rawSrc)
+        }, '*');
+      } catch (_) {}
+    }
+  }, false);
+})();`;
+}
+window.buildSandboxIframeImagePreviewBridgeJs = buildSandboxIframeImagePreviewBridgeJs;
+
 function buildSandboxIframeQuoteBridgeJs(labelText) {
   const safeLabel = JSON.stringify(String(labelText || "引用到对话"))
     .replace(/</g, "\\u003c")
@@ -1095,25 +1558,121 @@ function buildSandboxIframeQuoteBridgeJs(labelText) {
 })();`;
 }
 
+function buildSandboxIframeZoomBridgeJs(initiallyActive) {
+  const initFlag = initiallyActive ? "true" : "false";
+  return `(function() {
+  if (window.__MGY_IFRAME_ZOOM_BRIDGE__) return;
+  window.__MGY_IFRAME_ZOOM_BRIDGE__ = true;
+  var zoomActive = ${initFlag};
+  var pinchStartDist = 0;
+  var pinchLastDist = 0;
+  var pinchRaf = 0;
+  var pendingRatio = 1;
+
+  function post(payload) {
+    if (!window.parent || window.parent === window || typeof window.parent.postMessage !== 'function') return;
+    try { window.parent.postMessage(payload, '*'); } catch (_) {}
+  }
+
+  window.addEventListener('message', function(e) {
+    if (!e || e.source !== window.parent || !e.data || e.data.type !== 'mgy:iframe-zoom-mode') return;
+    zoomActive = !!e.data.active;
+  });
+
+  window.addEventListener('wheel', function(e) {
+    if (!zoomActive || !e || (!e.ctrlKey && !e.metaKey)) return;
+    e.preventDefault();
+    post({
+      type: 'mgy:iframe-zoom-intent',
+      kind: 'wheel',
+      deltaY: Number(e.deltaY) || 0,
+      deltaMode: Number(e.deltaMode) || 0,
+      ctrlKey: !!e.ctrlKey,
+      metaKey: !!e.metaKey
+    });
+  }, { passive: false, capture: true });
+
+  window.addEventListener('keydown', function(e) {
+    if (!zoomActive || !e || (!e.ctrlKey && !e.metaKey) || e.altKey) return;
+    var t = e.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    var k = e.key, c = e.code;
+    var act = null;
+    if (k === '+' || k === '=' || c === 'Equal' || c === 'NumpadAdd') act = 'in';
+    else if (k === '-' || k === '_' || c === 'Minus' || c === 'NumpadSubtract') act = 'out';
+    else if (k === '0' || c === 'Digit0' || c === 'Numpad0') act = 'reset';
+    if (!act) return;
+    e.preventDefault();
+    post({ type: 'mgy:iframe-zoom-intent', kind: 'key', action: act });
+  }, true);
+
+  document.addEventListener('touchstart', function(e) {
+    if (!zoomActive || !e.touches || e.touches.length !== 2) return;
+    pinchStartDist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    pinchLastDist = pinchStartDist;
+  }, { passive: true, capture: true });
+
+  document.addEventListener('touchmove', function(e) {
+    if (!zoomActive || !pinchStartDist || !e.touches || e.touches.length !== 2) return;
+    e.preventDefault();
+    var dist = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY
+    );
+    if (dist > 0 && pinchLastDist > 0) {
+      pendingRatio *= (dist / pinchLastDist);
+      pinchLastDist = dist;
+      if (!pinchRaf) {
+        pinchRaf = requestAnimationFrame(function() {
+          pinchRaf = 0;
+          var r = pendingRatio;
+          pendingRatio = 1;
+          if (Math.abs(r - 1) > 0.002) {
+            post({ type: 'mgy:iframe-zoom-intent', kind: 'pinch', ratio: r });
+          }
+        });
+      }
+    }
+  }, { passive: false, capture: true });
+
+  function resetPinch(e) {
+    if (!e || !e.touches || e.touches.length < 2) {
+      pinchStartDist = 0;
+      pinchLastDist = 0;
+      pendingRatio = 1;
+    }
+  }
+  document.addEventListener('touchend', resetPinch, { passive: true, capture: true });
+  document.addEventListener('touchcancel', resetPinch, { passive: true, capture: true });
+})();`;
+}
+
 window.buildAntigravityThemedHtml = function(rawContent, isDark, options = {}) {
   const mode = options.mode === "standalone" ? "standalone" : "inline";
   let rawHtml = String(rawContent || "");
   const isGenUi = mode === "inline" ? true : window.usesAntigravityTheme(rawHtml);
 
   if (mode === "inline") {
-    rawHtml = rawHtml.replace(/<meta\s+[^>]*?name\s*=\s*["']viewport["'][^>]*>/gi, "");
+    rawHtml = _removeViewportMetaOutsideComments(rawHtml);
   }
   if (isGenUi) {
     rawHtml = applyHtmlRootThemeClass(rawHtml, isDark);
   }
 
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval' https://www.gstatic.com/antigravity/web/dev/tailwindcss.min.js; style-src 'unsafe-inline'; img-src data: blob: https:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';">`;
-  const hasViewport = /<meta\s+[^>]*?name\s*=\s*["']viewport["'][^>]*>/i.test(rawHtml);
+  const hasViewport = /<meta\s+[^>]*?name\s*=\s*["']viewport["'][^>]*>/i.test(_stripHtmlCommentsForProbe(rawHtml));
   const viewportMeta = mode === "inline"
     ? `<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no, viewport-fit=cover">`
     : (hasViewport ? "" : `<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">`);
   const themeStyle = `<style id="antigravity-theme-vars">\n${window.buildAntigravityThemeCss(isDark, mode, isGenUi)}\n</style>`;
+  const imagePreviewStyle = `<style id="mgy-iframe-image-preview-style">\n@media (hover: hover) and (pointer: fine) {\n  img:where(:not([aria-hidden="true"]):not([data-mgy-no-preview="1"])) { cursor: zoom-in; }\n  a[href] img, button img, label img, summary img, [role="button"] img, [role="link"] img, [onclick] img { cursor: inherit; }\n}\n</style>`;
   const clipboardBridgeScript = `<script id="mgy-iframe-clipboard-bridge">\n${SANDBOX_IFRAME_CLIPBOARD_BRIDGE_JS}\n</script>`;
+  const zoomBridgeActive = mode === "standalone" || Boolean(options.zoomBridgeActive);
+  const zoomBridgeScript = `<script id="mgy-iframe-zoom-bridge">\n${buildSandboxIframeZoomBridgeJs(zoomBridgeActive)}\n</script>`;
+  const imagePreviewBridgeScript = `<script id="mgy-iframe-image-preview-bridge">\n${buildSandboxIframeImagePreviewBridgeJs()}\n</script>`;
   const quoteBridgeScript = mode === "inline"
     ? `<script id="mgy-iframe-quote-bridge">\n${buildSandboxIframeQuoteBridgeJs(_mdT("引用到对话"))}\n</script>`
     : "";
@@ -1146,12 +1705,13 @@ window.buildAntigravityThemedHtml = function(rawContent, isDark, options = {}) {
     })();
   </script>` : "";
 
-  const injections = "\n" + [cspMeta, viewportMeta, themeStyle, clipboardBridgeScript, quoteBridgeScript, liveSyncScript].filter(Boolean).join("\n") + "\n";
-  if (/<head\b[^>]*>(?:\s*<meta\s+[^>]*charset[^>]*>)?/i.test(rawHtml)) {
-    return rawHtml.replace(/<head\b[^>]*>(?:\s*<meta\s+[^>]*charset[^>]*>)?/i, (m) => m + injections);
+  const injections = "\n" + [cspMeta, viewportMeta, themeStyle, imagePreviewStyle, clipboardBridgeScript, zoomBridgeScript, imagePreviewBridgeScript, quoteBridgeScript, liveSyncScript].filter(Boolean).join("\n") + "\n";
+  const prolog = _scanHtmlDocumentProlog(rawHtml);
+  if (prolog.headTag) {
+    return rawHtml.slice(0, prolog.headTag.end) + injections + rawHtml.slice(prolog.headTag.end);
   }
-  if (/<html\b[^>]*>/i.test(rawHtml)) {
-    return rawHtml.replace(/<html\b[^>]*>/i, (m) => m + `<head><meta charset="UTF-8">${injections}</head>`);
+  if (prolog.htmlTag) {
+    return rawHtml.slice(0, prolog.htmlTag.end) + `<head><meta charset="UTF-8">${injections}</head>` + rawHtml.slice(prolog.htmlTag.end);
   }
   const classAttr = isGenUi ? ` class="${isDark ? "dark" : "light"}"` : "";
   return `<!DOCTYPE html><html${classAttr}><head><meta charset="UTF-8">${injections}</head><body>${rawHtml}</body></html>`;
@@ -1247,7 +1807,8 @@ window.loadAgentEmbedContent = function(cardOrId, src, forceRefresh = false) {
       delete card.__mgyMcpContext;
     }
     const isDark = window.isWebDarkTheme();
-    const themedHtml = window.buildAntigravityThemedHtml(rawContent || "", isDark, { mode: "inline" });
+    const isFs = Boolean(card.classList && card.classList.contains("fullscreen"));
+    const themedHtml = window.buildAntigravityThemedHtml(rawContent || "", isDark, { mode: "inline", zoomBridgeActive: isFs });
     window.renderSandboxedHtmlInFrame(frame, themedHtml);
   };
 
@@ -1321,7 +1882,27 @@ window.refreshAgentEmbedCard = function(cardOrTrigger) {
 window.toggleFullscreenAgentEmbed = function(cardOrTrigger) {
   const card = resolveAgentEmbedCard(cardOrTrigger);
   if (!card) return;
-  card.classList.toggle("fullscreen");
+  const isFs = card.classList.toggle("fullscreen");
+  const frame = card.querySelector?.(".agent-embed-frame") || null;
+  const viewport = card.querySelector?.(".agent-embed-viewport") || null;
+  try {
+    frame?.contentWindow?.postMessage?.({ type: "mgy:iframe-zoom-mode", active: isFs }, "*");
+  } catch (_) {}
+  if (typeof window !== "undefined" && window.MgyPreviewZoom && frame && viewport) {
+    if (isFs) {
+      const ctrl = window.MgyPreviewZoom.attachIframeZoom({
+        overlayEl: card,
+        wrapEl: viewport,
+        frameEl: frame,
+        isActiveFn: () => Boolean(card.isConnected !== false && card.classList.contains("fullscreen")),
+        bindSameOrigin: false,
+      });
+      ctrl?.reset?.({ silent: true });
+    } else {
+      const prev = window.MgyPreviewZoom.getIframeController?.(frame);
+      prev?.destroy?.();
+    }
+  }
 };
 
 window.handleThumbnailLoad = function(img) {

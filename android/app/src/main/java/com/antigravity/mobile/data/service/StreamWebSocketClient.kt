@@ -108,7 +108,7 @@ class StreamWebSocketClient(
             if (latestKey == null || latestKey != activeRouteKey ||
                 (status != ConnectionStatus.CONNECTED && status != ConnectionStatus.CONNECTING)
             ) {
-                Log.d("StreamWS", "Route changed to $newUrl, reconnecting stream...")
+                Log.d("StreamWS", "Route changed to ${DiagnosticLogStore.sanitize(newUrl)}, reconnecting stream...")
                 disconnect(intentional = false)
                 startConnection()
             }
@@ -492,6 +492,12 @@ class StreamWebSocketClient(
                     _connectionStatus.value = ConnectionStatus.DISCONNECTED
                     scheduleReconnect()
                 }
+            }
+
+            override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                // Acknowledge server-initiated graceful close so OkHttp completes the closing
+                // handshake and delivers onClosed() (including E2EE auth-failure close codes).
+                runCatching { webSocket.close(1000, null) }
             }
         })
         val installed = synchronized(stateLock) {

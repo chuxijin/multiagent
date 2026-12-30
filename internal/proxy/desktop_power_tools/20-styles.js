@@ -384,13 +384,16 @@
         display: inline-flex;
         align-items: center;
         gap: 4px;
-        height: 24px;
-        padding: 0 7px;
+        min-height: 24px;
+        padding: 3px 7px;
         border-radius: 6px;
         border: 1px solid var(--mgy-border);
         background: transparent;
         color: var(--mgy-ink-2);
         font-size: 11px;
+        line-height: 1.2;
+        white-space: nowrap;
+        flex-shrink: 0;
         cursor: pointer;
         transition: background-color 110ms ease, color 110ms ease, border-color 110ms ease;
       }
@@ -516,8 +519,8 @@
         transition: transform 150ms ease-in, opacity 140ms ease-in;
       }
       .mgy-sc-sidebar {
-        width: 216px;
-        flex: 0 0 216px;
+        width: 232px;
+        flex: 0 0 232px;
         min-height: 0;
         overflow-y: auto;
         background: var(--mgy-surface-sub);
@@ -610,17 +613,23 @@
         display: flex;
         align-items: center;
         gap: 9px;
-        height: 33px;
-        padding: 0 10px;
+        min-height: 33px;
+        padding: 6px 10px;
         border-radius: 8px;
         border: none;
         background: transparent;
         color: var(--mgy-ink-2);
         font-size: 12.5px;
         font-weight: 500;
+        line-height: 1.28;
         cursor: pointer;
         text-align: start;
         transition: color 180ms var(--mgy-ease), background-color 140ms var(--mgy-ease);
+      }
+      .mgy-sc-nav-btn > span:not(.mgy-sc-nav-dot) {
+        min-width: 0;
+        flex: 1 1 auto;
+        overflow-wrap: break-word;
       }
       .mgy-sc-nav-btn:hover:not(.active) {
         background: var(--mgy-surface-hover);
@@ -1439,22 +1448,39 @@
         color: var(--mgy-ink);
       }
       .mgy-sf-btn.sf-waiting.has-items .mgy-wait-core {
-        fill: var(--mgy-orange);
+        fill: var(--mgy-accent);
+      }
+      .mgy-sf-btn.sf-running.has-items .mgy-ico-4dot {
+        color: var(--mgy-green);
+      }
+      .mgy-sf-btn.sf-drafts.has-items svg {
+        color: var(--mgy-red);
       }
       .mgy-sf-btn .mgy-sf-pin {
         position: absolute;
         top: 4px;
-        inset-inline-end: 5px;
-        width: 4px;
-        height: 4px;
+        inset-inline-end: 4px;
+        width: 4.5px;
+        height: 4.5px;
         border-radius: 999px;
-        background: var(--mgy-orange);
+        background: var(--mgy-accent);
         opacity: 0;
         transform: scale(0.4);
         transition: opacity 200ms var(--mgy-ease), transform 260ms var(--mgy-spring);
         pointer-events: none;
       }
-      .mgy-sf-btn.sf-waiting.has-items .mgy-sf-pin {
+      .mgy-sf-btn.sf-running .mgy-sf-pin {
+        background: var(--mgy-green);
+      }
+      .mgy-sf-btn.sf-waiting .mgy-sf-pin {
+        background: var(--mgy-accent);
+      }
+      .mgy-sf-btn.sf-drafts .mgy-sf-pin {
+        background: var(--mgy-red);
+      }
+      .mgy-sf-btn.sf-running.has-items .mgy-sf-pin,
+      .mgy-sf-btn.sf-waiting.has-items .mgy-sf-pin,
+      .mgy-sf-btn.sf-drafts.has-items .mgy-sf-pin {
         opacity: 1;
         transform: scale(1);
       }
@@ -1535,6 +1561,71 @@
       }
       .mgy-ri-running {
         color: var(--mgy-ink-2);
+      }
+
+      /* Native Sidebar Collapsed Project Header Aggregate Unread / Status Indicator */
+      .mgy-proj-agg-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 4px;
+        flex: 0 0 auto;
+        margin-inline-start: 6px;
+        border-radius: 999px;
+        line-height: 1;
+        font-variant-numeric: tabular-nums;
+        pointer-events: none;
+        user-select: none;
+        white-space: nowrap;
+      }
+      .mgy-proj-agg-badge.is-unread-dot {
+        padding: 2px 3px;
+        background: transparent;
+      }
+      .mgy-proj-agg-badge.is-unread-pill {
+        padding: 2.5px 6px;
+        background: var(--mgy-accent-soft);
+        color: var(--mgy-accent);
+      }
+      .mgy-proj-agg-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--mgy-accent);
+        flex: 0 0 auto;
+      }
+      .mgy-proj-agg-count {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--mgy-accent);
+        line-height: 1.1;
+      }
+      .mgy-proj-agg-badge.is-pill-status {
+        font-size: 10px;
+        font-weight: 700;
+        padding: 2px 6px;
+        line-height: 1.2;
+      }
+      .mgy-proj-agg-badge.is-action {
+        background: var(--mgy-accent-soft);
+        color: var(--mgy-accent);
+      }
+      .mgy-proj-agg-badge.is-error {
+        background: var(--mgy-red-soft);
+        color: var(--mgy-red-text);
+      }
+      .mgy-proj-agg-badge.is-working {
+        background: var(--mgy-green-soft);
+        color: var(--mgy-green-text);
+      }
+      .mgy-proj-agg-badge.is-working .mgy-proj-agg-dot {
+        width: 5.5px;
+        height: 5.5px;
+        background: var(--mgy-green);
+      }
+      .mgy-proj-agg-badge.is-draft {
+        background: var(--mgy-orange-soft);
+        color: var(--mgy-orange-text);
       }
 
       /* Filtered Results Panel — Smooth Crossfade Reveal */

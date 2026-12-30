@@ -144,6 +144,38 @@ class DraftSyncManager(
         }
     }
 
+    fun evictStaleAttachmentIds(
+        localId: String,
+        staleIds: Set<String>,
+        localShas: Set<String> = emptySet()
+    ) {
+        val normIds = staleIds.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        val normShas = localShas.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.toSet()
+        if (localId.isNotBlank()) {
+            scopeKeyFor(localId)?.let { sk ->
+                serverSyncedTextHashByScope.remove(sk)
+                serverSyncedAttIdsByScope.remove(sk)
+            }
+            val metas = prefs.loadDraftImageMetas(localId)
+            if (metas.isNotEmpty()) {
+                var changed = false
+                val updated = metas.map { meta ->
+                    val mid = meta.attachmentId?.trim()?.lowercase().orEmpty()
+                    val msha = meta.sha256.trim().lowercase()
+                    if ((mid.isNotEmpty() && normIds.contains(mid)) || (msha.isNotEmpty() && normShas.contains(msha))) {
+                        changed = true
+                        meta.copy(attachmentId = null, gatewayPath = "", isThumbOnly = false)
+                    } else {
+                        meta
+                    }
+                }
+                if (changed) {
+                    prefs.saveDraftImageMetas(localId, updated)
+                }
+            }
+        }
+    }
+
     fun resolveCloudDraftSend(
         scopeKey: String?,
         text: String,
@@ -587,9 +619,12 @@ class DraftSyncManager(
         debounceJobs.remove(scopeKey)?.cancel()
         val startEpoch = GatewayRuntimeState.epoch
         debounceJobs[scopeKey] = scope.launch {
+            val selfJob = coroutineContext[Job]
             delay(TEXT_DEBOUNCE_MS)
             if (GatewayRuntimeState.epoch != startEpoch) return@launch
-            debounceJobs.remove(scopeKey)
+            if (selfJob != null) {
+                debounceJobs.remove(scopeKey, selfJob)
+            }
             pushScopeInternal(localId, scopeKey, force = false)
         }
     }
@@ -1913,7 +1948,7 @@ class DraftSyncManager(
     ) {
         val existing = prefs.getLocalDraftSession(localId)
         val ts = updatedAtMs.takeIf { it > 0L } ?: System.currentTimeMillis()
-        val project = resolveProjectForRemoteDraft(workspaceUri, workspaceName, existing?.project)
+        val project = resolveProjectForRemoteDraft(workspaceUri, workspaceName, existing?.project, scopeKey)
         val updated = if (existing != null) {
             existing.copy(
                 project = project,
@@ -1936,14 +1971,20 @@ class DraftSyncManager(
         scopeKeyToLocalId[scopeKey] = localId
     }
 
-    private fun resolveProjectForRemoteDraft(
+    internal fun resolveProjectForRemoteDraft(
         workspaceUri: String,
         workspaceName: String,
-        fallback: ProjectItem?
+        fallback: ProjectItem?,
+        scopeKey: String = ""
     ): ProjectItem {
         val cleanUri = workspaceUri.trim()
         val cleanName = workspaceName.trim()
-        if (cleanUri.isEmpty() && (cleanName.isEmpty() || cleanName.equals("Chat", ignoreCase = true))) {
+        val scopePid = if (scopeKey.startsWith("new:project:")) {
+            scopeKey.removePrefix("new:project:").trim().takeIf { it.isNotEmpty() && it != "outside-of-project" } ?: ""
+        } else {
+            ""
+        }
+        if (cleanUri.isEmpty() && (cleanName.isEmpty() || cleanName.equals("Chat", ignoreCase = true)) && scopePid.isEmpty()) {
             return fallback ?: ProjectItem.PURE_CHAT
         }
         val cachedProjects = try {
@@ -1956,26 +1997,34 @@ class DraftSyncManager(
         } catch (_: Exception) {
             emptyList()
         }
+        if (scopePid.isNotEmpty()) {
+            cachedProjects.firstOrNull {
+                it.rawId == scopePid || it.id == scopePid || it.uri == scopePid || it.path == scopePid || it.name == scopePid
+            }?.let { return it }
+        }
         if (cleanUri.isNotEmpty()) {
             cachedProjects.firstOrNull { it.uri == cleanUri }?.let { return it }
         }
-        if (cleanName.isNotEmpty()) {
+        if (cleanName.isNotEmpty() && !cleanName.equals("Chat", ignoreCase = true)) {
             cachedProjects.firstOrNull { it.name == cleanName || it.displayName == cleanName }?.let { return it }
         }
         if (fallback != null && !fallback.isPureChat && (cleanUri.isEmpty() || fallback.uri == cleanUri)) {
             return fallback
         }
-        val derivedName = cleanName.ifBlank {
-            cleanUri.trimEnd('/').substringAfterLast('/').ifBlank { "Chat" }
-        }
-        return if (cleanUri.isEmpty() && derivedName == "Chat") {
+        val derivedName = cleanName.takeIf { it.isNotBlank() && !it.equals("Chat", ignoreCase = true) }
+            ?: cleanUri.trimEnd('/').substringAfterLast('/').ifBlank {
+                scopePid.ifBlank { "Chat" }
+            }
+        return if (cleanUri.isEmpty() && scopePid.isEmpty() && derivedName == "Chat") {
             ProjectItem.PURE_CHAT
         } else {
             ProjectItem(
+                rawId = scopePid.ifBlank { null },
                 name = derivedName,
                 uri = cleanUri,
                 path = cleanUri.removePrefix("file://"),
-                isWorkspace = cleanUri.isNotEmpty()
+                isWorkspace = cleanUri.isNotEmpty(),
+                isVirtual = cleanUri.isEmpty() && scopePid.isNotEmpty()
             )
         }
     }
@@ -1997,17 +2046,13 @@ class DraftSyncManager(
             }
         }
         return try {
-            val res = deferred.await()
-            if (res == null) {
-                inFlightImageUploads.remove(key, deferred)
-            }
-            res
+            deferred.await()
         } catch (ce: CancellationException) {
-            inFlightImageUploads.remove(key, deferred)
             throw ce
         } catch (_: Exception) {
-            inFlightImageUploads.remove(key, deferred)
             null
+        } finally {
+            inFlightImageUploads.remove(key, deferred)
         }
     }
 

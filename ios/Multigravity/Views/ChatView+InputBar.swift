@@ -226,6 +226,13 @@ extension ChatView {
                 classicInputBar
             }
         }
+        .transaction(value: viewModel.isSending) { transaction in
+            // Don't leave the old multi-line editor over the controls as the draft clears.
+            if viewModel.isSending {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
         .fullScreenCover(item: $previewDraftGallery) { gallery in
             DraftImageGalleryCover(
                 gallery: gallery,
@@ -242,12 +249,13 @@ extension ChatView {
     private func handleSendSuggestedReply(_ chosen: String) {
         guard !viewModel.isSending else { return }
         guard viewModel.settings.serverURL != nil else { return }
-        dismissKeyboardOnSend()
-        scrollHUD.enterFollowingBottom(clearEntrySettle: true)
-        viewModel.suggestedResponses = []
-        viewModel.suggestedResponseSource = ""
-        viewModel.dismissedPredictedSuggestion = nil
-        Task {
+        Task { @MainActor in
+            guard !viewModel.isSending else { return }
+            dismissKeyboardOnSend()
+            scrollHUD.enterFollowingBottom(clearEntrySettle: true)
+            viewModel.suggestedResponses = []
+            viewModel.suggestedResponseSource = ""
+            viewModel.dismissedPredictedSuggestion = nil
             _ = await viewModel.sendMessage(text: chosen)
         }
     }
@@ -264,8 +272,7 @@ extension ChatView {
             viewModel.errorMessage = String(localized: "无法构建语音识别连接")
             return
         }
-        let permission = AVAudioSession.sharedInstance().recordPermission
-        switch permission {
+        switch AVAudioApplication.shared.recordPermission {
         case .granted:
             dictationManager.start(
                 cascadeId: viewModel.cascadeId,
@@ -273,6 +280,7 @@ extension ChatView {
                 initialText: viewModel.inputText,
                 triggerSource: source,
                 isHoldToTalk: isHoldToTalk,
+                readCurrentText: { viewModel.inputText },
                 onTranscriptUpdate: { fullText in
                     viewModel.inputText = fullText
                 },
@@ -281,7 +289,7 @@ extension ChatView {
                 }
             )
         case .undetermined:
-            AVAudioSession.sharedInstance().requestRecordPermission { granted in
+            AVAudioApplication.requestRecordPermission { granted in
                 DispatchQueue.main.async {
                     if !granted {
                         showMicrophonePermissionAlert = true
@@ -439,6 +447,10 @@ extension ChatView {
                         },
                         onLongPressUsed: {
                             markModelLongPressTipSeen()
+                        },
+                        onAnchorMounted: {
+                            scheduleModelLongPressTipIfNeeded()
+                            scheduleFavoriteModelsTipIfNeeded()
                         }
                     )
 
@@ -449,6 +461,7 @@ extension ChatView {
                             compactLabel: viewModel.conversationPermissionCompactLabel,
                             isOverridden: viewModel.isConversationPermissionOverridden,
                             globalMode: viewModel.permissionState.effectiveGlobalMode,
+                            showSandbox: viewModel.permissionState.showSandboxLabels,
                             pickerState: permissionPickerState,
                             onCycleMode: {
                                 markChatToolsPermissionTipSeen()
@@ -591,7 +604,7 @@ extension ChatView {
                                 ZStack(alignment: .topTrailing) {
                                     Button {
                                         isInputFocused = false
-                                        let draftImages = viewModel.selectedImageData.compactMap { UIImage(data: $0) }.map { IdentifiableImage(image: $0) }
+                                        let draftImages = viewModel.selectedImageData.map { IdentifiableImage(imageData: $0) }
                                         previewDraftGallery = ImageGalleryData(items: draftImages, initialIndex: index)
                                     } label: {
                                         Image(uiImage: uiImage)
@@ -693,6 +706,7 @@ extension ChatView {
                 isSlashPickerDismissed: $isSlashPickerDismissed,
                 bottomPadding: chatBottomPadding,
                 onExpandComposer: presentExpandedComposer,
+                onSelectWorkflow: { showWorkflowTemplateSheet = true },
                 onPasteImages: { images in handlePickedImages(images) },
                 onSend: handleSend,
                 onAlternateSend: handleAlternateSend,
@@ -749,7 +763,7 @@ extension ChatView {
                                     ZStack(alignment: .topTrailing) {
                                         Button {
                                             isInputFocused = false
-                                            let draftImages = viewModel.selectedImageData.compactMap { UIImage(data: $0) }.map { IdentifiableImage(image: $0) }
+                                            let draftImages = viewModel.selectedImageData.map { IdentifiableImage(imageData: $0) }
                                             previewDraftGallery = ImageGalleryData(items: draftImages, initialIndex: index)
                                         } label: {
                                             Image(uiImage: uiImage)
@@ -854,8 +868,10 @@ extension ChatView {
                     isSlashPickerDismissed: $isSlashPickerDismissed,
                     hasTopAttachments: !viewModel.selectedImageData.isEmpty || !viewModel.selectedFiles.isEmpty || !viewModel.selectedContextItems.isEmpty,
                     onExpandComposer: presentExpandedComposer,
+                    onSelectWorkflow: { showWorkflowTemplateSheet = true },
                     onPasteImages: { images in handlePickedImages(images) },
                     onSend: handleSend,
+                    onAlternateSend: handleAlternateSend,
                     onStartDictation: handleStartDictation
                 )
                 .clipped()
@@ -927,6 +943,10 @@ extension ChatView {
                                 },
                                 onLongPressUsed: {
                                     markModelLongPressTipSeen()
+                                },
+                                onAnchorMounted: {
+                                    scheduleModelLongPressTipIfNeeded()
+                                    scheduleFavoriteModelsTipIfNeeded()
                                 }
                             )
 
@@ -936,6 +956,7 @@ extension ChatView {
                                     compactLabel: viewModel.conversationPermissionCompactLabel,
                                     isOverridden: viewModel.isConversationPermissionOverridden,
                                     globalMode: viewModel.permissionState.effectiveGlobalMode,
+                                    showSandbox: viewModel.permissionState.showSandboxLabels,
                                     pickerState: permissionPickerState,
                                     onCycleMode: {
                                         markChatToolsPermissionTipSeen()
@@ -1050,6 +1071,7 @@ extension ChatView {
                         viewModel: viewModel,
                         voiceCall: voiceCall,
                         dictationManager: dictationManager,
+                        expandedComposerState: expandedComposerState,
                         isInputFocused: isInputFocused,
                         onSend: handleSend,
                         onAlternateSend: handleAlternateSend,
@@ -1122,7 +1144,7 @@ extension ChatView {
             },
             onPreviewImageAt: { index in
                 isInputFocused = false
-                let draftImages = viewModel.selectedImageData.compactMap { UIImage(data: $0) }.map { IdentifiableImage(image: $0) }
+                let draftImages = viewModel.selectedImageData.map { IdentifiableImage(imageData: $0) }
                 previewDraftGallery = ImageGalleryData(items: draftImages, initialIndex: index)
             },
             onPreviewVideo: { videoItem in

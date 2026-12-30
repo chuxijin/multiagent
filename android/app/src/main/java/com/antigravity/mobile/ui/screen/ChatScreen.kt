@@ -531,20 +531,6 @@ fun ChatScreen(
     var highlightedTurnMessageId by highlightedTurnMessageIdState
     val activeTurnJumpJobState = remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var activeTurnJumpJob by activeTurnJumpJobState
-    val isSyncingCachedChat = uiState.messages.isNotEmpty() &&
-        uiState.isShowingCachedMessages &&
-        uiState.isSyncingLive &&
-        uiState.syncFailureWhileCached == null &&
-        !uiState.hasActiveSendDelivery
-    val listJumpAlphaState = androidx.compose.animation.core.animateFloatAsState(
-        targetValue = when {
-            jumpTransitionDimmed -> 0.35f
-            isSyncingCachedChat -> 0.62f
-            else -> 1.0f
-        },
-        animationSpec = androidx.compose.animation.core.tween(durationMillis = 220),
-        label = "listJumpAlpha"
-    )
     val chatStickyCollapseState = remember(cascadeId) { com.antigravity.mobile.ui.components.ChatStickyCollapseState() }
     LaunchedEffect(highlightedTurnMessageId) {
         val currentId = highlightedTurnMessageId ?: return@LaunchedEffect
@@ -621,6 +607,63 @@ fun ChatScreen(
             && !hasConsumedUnreadEntry
             && initialStatus?.isRunning != true
             && isUnreadOnEntry
+    }
+    val isAwaitingEntryRevealState = remember(cascadeId) {
+        val initialStale = !isSessionMismatched &&
+            uiState.isEntryCacheKnownStale &&
+            uiState.messages.isNotEmpty() &&
+            !preserveScrollOnReturn
+        val initialAnchorWait = !isSessionMismatched &&
+            !preserveScrollOnReturn &&
+            !hasInitiallyAligned &&
+            uiState.messages.isNotEmpty() &&
+            (entryIsUnread || entryBookmark != null)
+        mutableStateOf(initialStale || initialAnchorWait)
+    }
+    var isAwaitingEntryReveal by isAwaitingEntryRevealState
+    val isSyncingCachedChat = uiState.messages.isNotEmpty() &&
+        uiState.isShowingCachedMessages &&
+        uiState.isSyncingLive &&
+        uiState.syncFailureWhileCached == null &&
+        !uiState.hasActiveSendDelivery
+    var showDelayedCachedDim by remember(cascadeId) { mutableStateOf(false) }
+    LaunchedEffect(isSyncingCachedChat, isAwaitingEntryReveal) {
+        if (!isSyncingCachedChat || isAwaitingEntryReveal) {
+            showDelayedCachedDim = false
+            return@LaunchedEffect
+        }
+        delay(CACHED_SYNC_DIM_DELAY_MS)
+        showDelayedCachedDim = true
+    }
+    LaunchedEffect(uiState.isEntryCacheKnownStale, isSessionMismatched) {
+        if (!isSessionMismatched &&
+            uiState.isEntryCacheKnownStale &&
+            !hasInitiallyAligned &&
+            !preserveScrollOnReturn &&
+            uiState.messages.isNotEmpty()
+        ) {
+            isAwaitingEntryReveal = true
+        }
+    }
+    LaunchedEffect(isAwaitingEntryReveal, uiState.isEntryCacheKnownStale) {
+        if (!isAwaitingEntryReveal) return@LaunchedEffect
+        val graceMs = if (uiState.isEntryCacheKnownStale) STALE_ENTRY_REVEAL_GRACE_MS else ANCHOR_ENTRY_REVEAL_GRACE_MS
+        delay(graceMs)
+        isAwaitingEntryReveal = false
+    }
+    val dimAlphaState = androidx.compose.animation.core.animateFloatAsState(
+        targetValue = when {
+            jumpTransitionDimmed -> 0.35f
+            showDelayedCachedDim -> 0.62f
+            else -> 1.0f
+        },
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 180),
+        label = "listJumpDimAlpha"
+    )
+    val listJumpAlphaState = remember {
+        derivedStateOf {
+            if (isAwaitingEntryReveal) 0f else dimAlphaState.value
+        }
     }
     val hasAppliedEntryBookmarkState = remember(cascadeId) { mutableStateOf(false) }
     var hasAppliedEntryBookmark by hasAppliedEntryBookmarkState
@@ -1128,6 +1171,8 @@ fun ChatScreen(
                 }
                 pendingCameraUri = uri
                 cameraLauncher.launch(uri)
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 android.widget.Toast.makeText(context, "无法打开相机".loc, android.widget.Toast.LENGTH_SHORT).show()
                 scheduleFocusAfterCaptureDismiss()
@@ -1234,9 +1279,10 @@ fun ChatScreen(
         }
     }
 
-    // 语音通话期间保持屏幕常亮、绑定通话音量键流，并在切回前台时自动恢复音频焦点与扬声器/耳机路由
+    // 语音通话期间保持屏幕常亮、按当前音频模式动态绑定音量键流（通话/媒体），并在切回前台时恢复路由
     val currentLocalView = LocalView.current
     val voiceLifecycleOwner = LocalLifecycleOwner.current
+    val preferredVoiceVolumeStream by voiceCall.preferredVolumeControlStream.collectAsState()
     DisposableEffect(isInVoiceCall, voiceLifecycleOwner) {
         if (isInVoiceCall) {
             val previousKeepScreenOn = currentLocalView.keepScreenOn
@@ -1248,7 +1294,7 @@ fun ChatScreen(
             val hostActivity = ctx as? android.app.Activity
             val previousVolumeStream = hostActivity?.volumeControlStream
                 ?: android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
-            hostActivity?.volumeControlStream = android.media.AudioManager.STREAM_VOICE_CALL
+            hostActivity?.volumeControlStream = voiceCall.preferredVolumeControlStream.value
 
             var pausedDuringCall = false
             val observer = LifecycleEventObserver { _, event ->
@@ -1271,6 +1317,15 @@ fun ChatScreen(
             }
         } else {
             onDispose {}
+        }
+    }
+    LaunchedEffect(isInVoiceCall, preferredVoiceVolumeStream) {
+        if (isInVoiceCall) {
+            var ctx: android.content.Context? = context
+            while (ctx is android.content.ContextWrapper && ctx !is android.app.Activity) {
+                ctx = ctx.baseContext
+            }
+            (ctx as? android.app.Activity)?.volumeControlStream = preferredVoiceVolumeStream
         }
     }
     val enableVoiceMode by voicePrefs.enableVoiceModeFlow.collectAsState()
@@ -1495,6 +1550,10 @@ fun ChatScreen(
     var pendingTurboModeConfirm by pendingTurboModeConfirmState
     val showBtwSheetState = remember { mutableStateOf(false) }
     var showBtwSheet by showBtwSheetState
+    val showSchedulePromptDialogState = remember { mutableStateOf(false) }
+    var showSchedulePromptDialog by showSchedulePromptDialogState
+    val editingScheduledPromptState = remember { mutableStateOf<com.antigravity.mobile.data.model.ScheduledPromptItem?>(null) }
+    var editingScheduledPrompt by editingScheduledPromptState
     val btwAnchorStepIndexState = remember { mutableStateOf<Int?>(null) }
     var btwAnchorStepIndex by btwAnchorStepIndexState
     val btwAnchorPreviewState = remember { mutableStateOf<String?>(null) }
@@ -1611,6 +1670,8 @@ fun ChatScreen(
             showPermissionMenu = false
             pendingTurboModeConfirm = false
             showBtwSheet = false
+            showSchedulePromptDialog = false
+            editingScheduledPrompt = null
             btwAnchorStepIndex = null
             pendingForkStepIndex = null
             showPromoteSideQuestionDialog = false
@@ -1767,7 +1828,12 @@ fun ChatScreen(
     // In tablet split root mode, do not hijack root back to pop the detail pane; instead, restore a
     // collapsed sidebar on Back before falling through to normal Activity back behavior.
     val hasAutoFocusedForSessionState = remember(cascadeId) { mutableStateOf(false) }
-    val initialKeyboardLatchState = remember(cascadeId) { mutableStateOf(effectiveIsNewConversation && initialLaunchAction == null) }
+    val initialKeyboardLatchState = remember(cascadeId) {
+        val suppressForVoiceBar = voicePrefs.enableVoiceMode &&
+            voicePrefs.enableWeChatHoldToTalk &&
+            voicePrefs.wechatVoiceBarActive
+        mutableStateOf(effectiveIsNewConversation && initialLaunchAction == null && !suppressForVoiceBar)
+    }
 
     val effectsHost = ChatScreenEffectsHost(
         cascadeId = cascadeId,
@@ -1833,6 +1899,7 @@ fun ChatScreen(
         userDragTickState = userDragTickState,
         entryBookmark = entryBookmark,
         entryIsUnread = entryIsUnread,
+        isAwaitingEntryRevealState = isAwaitingEntryRevealState,
         hasAppliedEntryBookmarkState = hasAppliedEntryBookmarkState,
         lastAppliedEntryAnchorIdState = lastAppliedEntryAnchorIdState,
         wasUserScrollingDownState = wasUserScrollingDownState,
@@ -1873,8 +1940,24 @@ fun ChatScreen(
         val clean = uri.trim()
         val lower = clean.lowercase()
 
-        // 0. Native Sidecar UI links (sidecar://<id>/...)
-        if (lower.startsWith("sidecar://")) {
+        // 0. Native in-app conversation links (conversation://<cascadeId>)
+        if (lower.startsWith("conversation://")) {
+            val targetId = clean.substring("conversation://".length)
+                .trimStart('/')
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+                .trim()
+            if (com.antigravity.mobile.data.service.CacheManager.isValidCascadeId(targetId)) {
+                haptic.light()
+                if (uiState.markdownViewerData != null) {
+                    viewModel.closeMarkdownViewer()
+                }
+                if (targetId != effectiveCascadeId) {
+                    onOpenConversation(targetId, title.ifBlank { "会话".loc })
+                }
+            }
+        } else if (lower.startsWith("sidecar://")) {
             val rest = clean.substring("sidecar://".length).trimStart('/')
             val sidecarId = rest.substringBefore('/').substringBefore('?').substringBefore('#').trim()
             if (sidecarId.equals("swarm", ignoreCase = true) || sidecarId.equals("swarm_board", ignoreCase = true)) {
@@ -2112,6 +2195,8 @@ fun ChatScreen(
         showPermissionMenuState = showPermissionMenuState,
         pendingTurboModeConfirmState = pendingTurboModeConfirmState,
         showBtwSheetState = showBtwSheetState,
+        showSchedulePromptDialogState = showSchedulePromptDialogState,
+        editingScheduledPromptState = editingScheduledPromptState,
         btwAnchorStepIndexState = btwAnchorStepIndexState,
         btwAnchorPreviewState = btwAnchorPreviewState,
         btwSelectedQuoteState = btwSelectedQuoteState,
@@ -2128,6 +2213,37 @@ fun ChatScreen(
         hasAutoFocusedForSessionState = hasAutoFocusedForSessionState,
         initialKeyboardLatchState = initialKeyboardLatchState
     )
+
+    val keyboardCoordinator = com.antigravity.mobile.ui.util.LocalHardwareKeyboardCoordinator.current
+    val latestUiHost by rememberUpdatedState(uiHost)
+    DisposableEffect(keyboardCoordinator, cascadeId) {
+        if (keyboardCoordinator == null) {
+            onDispose {}
+        } else {
+            val escapeHandler: () -> Boolean = { latestUiHost.handleChatInWindowEscape() }
+            val hasDismissibleTarget: () -> Boolean = { latestUiHost.hasDismissibleChatEscapeTarget() }
+            val overlayBlockingProvider: () -> Boolean = { latestUiHost.isChatInWindowOverlayBlockingGlobalShortcuts() }
+            val composingProvider: (Long) -> Boolean = { now -> latestUiHost.composerState.isComposingOrRecentlyEnded(now) }
+            keyboardCoordinator.chatEscapeHandler = escapeHandler
+            keyboardCoordinator.chatHasDismissibleEscapeTarget = hasDismissibleTarget
+            keyboardCoordinator.chatOverlayBlockingProvider = overlayBlockingProvider
+            keyboardCoordinator.chatComposingOrGraceProvider = composingProvider
+            onDispose {
+                if (keyboardCoordinator.chatEscapeHandler === escapeHandler) {
+                    keyboardCoordinator.chatEscapeHandler = null
+                }
+                if (keyboardCoordinator.chatHasDismissibleEscapeTarget === hasDismissibleTarget) {
+                    keyboardCoordinator.chatHasDismissibleEscapeTarget = null
+                }
+                if (keyboardCoordinator.chatOverlayBlockingProvider === overlayBlockingProvider) {
+                    keyboardCoordinator.chatOverlayBlockingProvider = null
+                }
+                if (keyboardCoordinator.chatComposingOrGraceProvider === composingProvider) {
+                    keyboardCoordinator.chatComposingOrGraceProvider = null
+                }
+            }
+        }
+    }
 
     CompositionLocalProvider(
         com.antigravity.mobile.ui.components.LocalMarkdownBodyScale provides com.antigravity.mobile.data.service.PreferencesManager.bodyScaleFactor(fontSizeScaleSetting),

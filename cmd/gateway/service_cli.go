@@ -104,6 +104,7 @@ func runServiceInstall(args []string) {
 	hubURLFlag := fs.String("hub", "", i18n.Cat("gateway.service_cli.target_hub_url_for_node_mode"))
 	noDiscFlag := fs.Bool("no-discovery", false, i18n.Cat("gateway.service_cli.disable_lan_udp_auto_discovery"))
 	logonOnlyFlag := fs.Bool("logon-only", false, i18n.Cat("gateway.service_cli.windows_only_run_silently_on_user_lo"))
+	s4uFlag := fs.Bool("s4u", false, i18n.Cat("gateway.service_cli.windows_only_s4u_pre_logon"))
 	noStartFlag := fs.Bool("no-start", false, i18n.Cat("gateway.service_cli.register_auto_start_without_starting"))
 	binaryFlag := fs.String("binary", "", i18n.Cat("gateway.service_cli.custom_path_to_mgy_binary_defaults_t"))
 
@@ -135,6 +136,7 @@ func runServiceInstall(args []string) {
 		HubURL:           strings.TrimSpace(*hubURLFlag),
 		NoDiscovery:      *noDiscFlag,
 		WindowsLogonOnly: *logonOnlyFlag,
+		WindowsBootS4U:   *s4uFlag,
 		NoStart:          *noStartFlag,
 		ExplicitDataDir:  strings.TrimSpace(os.Getenv("MULTIGRAVITY_DATA_DIR")) != "",
 	}
@@ -283,13 +285,20 @@ func executeServiceUninstall(args []string, opts globalCLIOptions, deps serviceU
 	return 0
 }
 
+func serviceActionTimeout(action string) time.Duration {
+	if strings.EqualFold(strings.TrimSpace(action), "restart") {
+		return 35 * time.Second
+	}
+	return 20 * time.Second
+}
+
 func runServiceAction(action string, args []string) {
 	if hasHelpArg(args) {
 		runServiceHelp()
 		return
 	}
 	mgr := newServiceManagerOrExit()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), serviceActionTimeout(action))
 	defer cancel()
 
 	var err error
@@ -396,6 +405,8 @@ func runServiceStatus(args []string) {
 		} else {
 			fmt.Println(i18n.Cat("gateway.service_cli.tip_run_mgy_service_install_to_regis"))
 		}
+	} else if st.Session0DesktopBlocked {
+		fmt.Println(i18n.Cat("gateway.service_cli.warn_windows_s4u_session0"))
 	}
 	fmt.Println()
 }

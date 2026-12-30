@@ -130,6 +130,7 @@ func TestTitleTranslator_FutureOnlyOverwriteAndSkipExisting(t *testing.T) {
 	t.Cleanup(func() { titleTranslateDebounce = oldDebounce })
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 
 	// Seed an existing cached conversation ID (without createdTime) before enabling title translation.
 	p.allTrajectories.mu.Lock()
@@ -408,10 +409,11 @@ func TestTitleTranslator_LongTitleAbove36RunesEndToEnd(t *testing.T) {
 		}
 		http.NotFound(w, r)
 	}))
-	defer mockUpstream.Close()
+	t.Cleanup(mockUpstream.Close)
 
 	port := mockUpstream.Listener.Addr().(*net.TCPAddr).Port
 	p := NewProxy(inspector.NewInspector(5 * time.Second))
+	t.Cleanup(p.Shutdown)
 	p.mediumClient = mockUpstream.Client()
 	p.updateUpstream(inspector.InstanceInfo{
 		PID:       1234,
@@ -527,6 +529,75 @@ func TestTitleTranslator_LongTitleAbove36RunesEndToEnd(t *testing.T) {
 	}
 	if len(prompts) == 0 || !strings.Contains(prompts[0], titleBoth) || !strings.Contains(prompts[0], titleSummary) {
 		t.Fatalf("expected model prompt to receive full untruncated titles, got %v", prompts)
+	}
+}
+
+func TestTitleTranslator_ShutdownDrainsInFlightBatchBeforeTempDirCleanup(t *testing.T) {
+	dataDir := t.TempDir()
+	t.Setenv("MULTIGRAVITY_DATA_DIR", dataDir)
+	testutil.TempHome(t)
+
+	oldDebounce := titleTranslateDebounce
+	titleTranslateDebounce = 10 * time.Millisecond
+	t.Cleanup(func() { titleTranslateDebounce = oldDebounce })
+
+	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
+
+	enableReq := httptest.NewRequest(http.MethodPost, "/gateway/ai-assist/prefs",
+		strings.NewReader(`{"engineMode":"builtin","titleTranslateEnabled":true,"titleTranslateLang":"zh-Hans","titleTranslateLangName":"Simplified Chinese"}`))
+	enableRec := httptest.NewRecorder()
+	p.HandleAIAssistPrefs(enableRec, enableReq)
+	if enableRec.Code != http.StatusOK {
+		t.Fatalf("enable prefs status = %d: %s", enableRec.Code, enableRec.Body.String())
+	}
+
+	hookEntered := make(chan struct{}, 1)
+	var afterShutdown atomic.Bool
+	var exitedBeforeShutdown atomic.Bool
+	p.titleWriteHook = func(ctx context.Context, cascadeID, title string) error {
+		return nil
+	}
+	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
+		select {
+		case hookEntered <- struct{}{}:
+		default:
+		}
+		<-ctx.Done()
+		if !afterShutdown.Load() {
+			exitedBeforeShutdown.Store(true)
+		}
+		return "", ctx.Err()
+	}
+
+	futureStr := time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
+	p.MaybeAutoTranslateSummaries(map[string]map[string]interface{}{
+		"conv-shutdown-drain": {
+			"summary":          "Verify Shutdown Drains Background Translator",
+			"createdTime":      futureStr,
+			"lastModifiedTime": futureStr,
+		},
+	})
+
+	select {
+	case <-hookEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for background auto title batch to start")
+	}
+
+	// Shutdown must cancel the in-flight batch context and block until the background
+	// goroutine completely exits before returning (and before TempDir RemoveAll runs).
+	p.Shutdown()
+	afterShutdown.Store(true)
+
+	if !exitedBeforeShutdown.Load() {
+		t.Fatal("expected Shutdown() to wait for in-flight drainAutoTitleQueue goroutine to exit")
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "translation_logs.jsonl")); err == nil {
+		t.Fatal("expected canceled shutdown batch not to create translation_logs.jsonl")
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "live_text_translations.json")); err == nil {
+		t.Fatal("expected shutdown not to create live_text_translations.json")
 	}
 }
 
@@ -766,6 +837,28 @@ func TestLiveTextNeedsTranslation_MixedLanguageAndLocales(t *testing.T) {
 		// Paths & empty
 		{"/Users/hal9000/Projects/antigravity-mobile", "zh-Hans", false},
 		{"", "zh-Hans", false},
+		// Swarm roster slugs & swarm tool commands must be skipped (zero LLM noise)
+		{"verifier-core", "zh-Hans", false},
+		{"http-sec-fixer", "zh-Hans", false},
+		{"infra-vision-fixer", "zh-Hans", false},
+		{"core-focus-fixer", "zh-Hans", false},
+		{"store-kernel", "zh-Hans", false},
+		{"worker-sched", "zh-Hans", false},
+		{"delivery-guard", "zh-Hans", false},
+		{"log-analyst", "zh-Hans", false},
+		{"web", "zh-Hans", false},
+		{"integrator", "zh-Hans", false},
+		{"worker", "zh-Hans", false},
+		{"swarm add audit-paths", "zh-Hans", false},
+		{"swarm add perf-scan", "zh-Hans", false},
+		{"swarm models", "zh-Hans", false},
+		{"swarm status", "zh-Hans", false},
+		{"swarm kill worker-1", "zh-Hans", false},
+		// Capitalized status words & natural Swarm prose must still translate
+		{"Working", "zh-Hans", true},
+		{"Implementation", "zh-Hans", true},
+		{"Swarm status overview", "zh-Hans", true},
+		{"Swarm board translation", "zh-Hans", true},
 		// English target -> never translate
 		{"Update iOS layout, trackpad cursor, and HUD", "en", false},
 		{"更新 iOS 布局", "en-US", false},
@@ -790,6 +883,7 @@ func TestLiveTextTranslator_SeparateTogglesCopyOnWriteAndLiveActivity(t *testing
 	testutil.TempHome(t)
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	lang := "zh-Hans"
 	langName := "Simplified Chinese"
 	stepOn := true
@@ -955,6 +1049,7 @@ func TestTitleTranslator_OutputValidationFallbackAndNoTruncation(t *testing.T) {
 
 	// 3. When primary model echoes English, translator automatically retries on fallback model and succeeds.
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	builtinMode := AIAssistEngineBuiltin
 	_, _ = p.aiAssistPrefs.Update(AIAssistPrefsPatch{EngineMode: &builtinMode})
 	var mu sync.Mutex
@@ -1024,6 +1119,7 @@ func TestTitleTranslator_OutputValidationFallbackAndNoTruncation(t *testing.T) {
 
 	// 4. If ALL models echo untranslated English, must NOT overwrite titles.
 	p2 := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p2.Shutdown)
 	_, _ = p2.aiAssistPrefs.Update(AIAssistPrefsPatch{EngineMode: &builtinMode})
 	wroteAny := false
 	p2.titleWriteHook = func(ctx context.Context, cascadeID, title string) error {
@@ -1047,6 +1143,7 @@ func TestLiveTextTranslator_RejectsEchoAndRetriesFallbackModel(t *testing.T) {
 	testutil.TempHome(t)
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	lang := "zh-Hans"
 	langName := "Simplified Chinese"
 	stepOn := true
@@ -1409,6 +1506,7 @@ func TestAIAssistOnDemandStepDetailTranslate_CacheAndGate(t *testing.T) {
 	t.Setenv("MULTIGRAVITY_DATA_DIR", tmp)
 
 	p := &Proxy{}
+	t.Cleanup(p.Shutdown)
 	calls := 0
 	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
 		calls++
@@ -1529,6 +1627,7 @@ func TestAIAssistStepDetailTranslate_CancelSafetyValidationAndMultiLocale(t *tes
 
 	// 3. Client context.Canceled must NEVER poison failBackoff
 	p := &Proxy{}
+	t.Cleanup(p.Shutdown)
 	on := true
 	zhLang := "zh-Hans"
 	builtin := AIAssistEngineBuiltin
@@ -2213,6 +2312,17 @@ func TestStepDetailTranslate_T2006DecouplingT2008PlaceholdersAndT2013CacheShellF
 		`kubectl get pods -n prod | grep CrashLoopBackOff`,
 		`$ go build ./cmd/gateway`,
 		`./scripts/deploy.sh --env=staging`,
+		`swarm add audit-paths`,
+		`swarm add monitor`,
+		`swarm add bugs-cockpit`,
+		`swarm models`,
+		`swarm status`,
+		`swarm kill worker-1`,
+		`verifier-core`,
+		`http-sec-fixer`,
+		`worker`,
+		`integrator`,
+		`web`,
 	} {
 		if stepDetailNeedsTranslation(cmd, "zh-Hans") {
 			t.Errorf("expected CLI command to be skipped by stepDetailNeedsTranslation: %q", cmd)
@@ -2223,6 +2333,10 @@ func TestStepDetailTranslate_T2006DecouplingT2008PlaceholdersAndT2013CacheShellF
 		"Go ahead and check the sidebar contrast.",
 		"Check the [[MGY_0]] file and run [[MGY_1]] before deploying to [[MGY_2]].",
 		"Reading configuration files and verifying step translation.",
+		"Swarm status overview",
+		"Swarm board translation",
+		"Working",
+		"Implementation",
 	} {
 		if !stepDetailNeedsTranslation(prose, "zh-Hans") {
 			t.Errorf("expected natural prose to require translation: %q", prose)
@@ -2246,6 +2360,7 @@ func TestStepDetailTranslate_T2006DecouplingT2008PlaceholdersAndT2013CacheShellF
 
 	// 3. T2-006: Enabling ONLY titleTranslateEnabled MUST issue 0 LLM calls for prose/artifact/title/subagent/task
 	p := &Proxy{}
+	t.Cleanup(p.Shutdown)
 	calls := 0
 	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
 		calls++
@@ -2294,6 +2409,7 @@ func TestStepDetailTranslate_T2006DecouplingT2008PlaceholdersAndT2013CacheShellF
 func TestStepDetailTranslateStrictScopeGates(t *testing.T) {
 	t.Setenv("MULTIGRAVITY_DATA_DIR", t.TempDir())
 	p := &Proxy{}
+	t.Cleanup(p.Shutdown)
 	calls := 0
 	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
 		calls++
@@ -2730,10 +2846,11 @@ func TestLiveSummaryTitleTranslations_LocaleIsolationAndCachePartition(t *testin
 		}
 		http.NotFound(w, r)
 	}))
-	defer upstream.Close()
+	t.Cleanup(upstream.Close)
 
 	port := upstream.Listener.Addr().(*net.TCPAddr).Port
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	p.mediumClient = upstream.Client()
 	p.updateUpstream(inspector.InstanceInfo{
 		PID:       1234,
@@ -3141,6 +3258,7 @@ func TestLiveSummaryTitleTranslations_RespectsBaselineAndAvoidsDoubleTranslate(t
 	testutil.TempHome(t)
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	on := true
 	zh := "zh-Hans"
 	builtin := AIAssistEngineBuiltin
@@ -3189,29 +3307,51 @@ func TestLiveSummaryTitleTranslations_RespectsBaselineAndAvoidsDoubleTranslate(t
 		},
 	}
 
-	// 1. Primary language (zh-Hans): cached historical title is overlaid with 0 LLM calls,
-	//    uncached historical title is NEVER scheduled, and new regular title is left to
-	//    gateway.title_auto (0 duplicate LLM calls from live_summary_title).
+	// 1. Primary language (zh-Hans): cached historical title & cached parent sideQuestionTitles
+	//    are overlaid with 0 LLM calls, uncached historical title is NEVER scheduled, and new
+	//    local regular + side-question titles are owned by gateway.title_auto (0 duplicate calls).
+	summaries["cid-parent-with-side"] = map[string]interface{}{
+		"summary":     "已有父对话",
+		"createdTime": enabledTime.Add(-1 * time.Hour).Format(time.RFC3339),
+		"annotations": map[string]interface{}{
+			"sideQuestionTitles": map[string]interface{}{
+				"cid-side-cached": "Historical Cached Title",
+			},
+		},
+	}
+	summaries["cid-new-sideq-local"] = map[string]interface{}{
+		"summary":        "Local Side Question Owned By Title Auto",
+		"isSideQuestion": true,
+		"createdTime":    enabledTime.Add(5 * time.Minute).Format(time.RFC3339),
+	}
 	p.ApplyLiveSummaryTitleTranslationsForLang(summaries, "zh-Hans")
 	time.Sleep(40 * time.Millisecond)
 	if got := summaries["cid-old-cached"]["summary"]; got != "历史已缓存标题" {
 		t.Fatalf("expected cached historical title overlay, got %v", got)
 	}
+	if ann, _ := summaries["cid-parent-with-side"]["annotations"].(map[string]interface{}); ann == nil {
+		t.Fatal("expected parent annotations present")
+	} else if sqt, _ := ann["sideQuestionTitles"].(map[string]interface{}); sqt == nil || sqt["cid-side-cached"] != "历史已缓存标题" {
+		t.Fatalf("expected cached parent sideQuestionTitles overlay, got %+v", sqt)
+	}
 	if calls.Load() != 0 {
 		t.Fatalf("expected 0 live_summary_title LLM calls for primary lang / historical baseline, got %d", calls.Load())
 	}
 
-	// 2. Post-enablement /btw side-question IS scheduled (since title_auto skips side-questions),
-	//    while pre-existing historical uncached titles are STILL skipped.
+	// 2. Post-enablement Remote Control mirror /btw side-question IS scheduled for read-only
+	//    live overlay (since gateway.title_auto cannot write back to peer machines), while
+	//    pre-existing historical uncached titles are STILL skipped.
 	summariesSideQ := map[string]map[string]interface{}{
 		"cid-old-uncached": {
-			"summary":     "Legacy Preexisting Conversation Title",
-			"createdTime": enabledTime.Add(-2 * time.Hour).Format(time.RFC3339),
+			"summary":                   "Legacy Preexisting Conversation Title",
+			"offlineRemoteControlCache": true,
+			"createdTime":               enabledTime.Add(-2 * time.Hour).Format(time.RFC3339),
 		},
-		"cid-new-sideq": {
-			"summary":        "Quick Side Question About Cache",
-			"isSideQuestion": true,
-			"createdTime":    enabledTime.Add(5 * time.Minute).Format(time.RFC3339),
+		"cid-new-sideq-rc": {
+			"summary":                   "Quick Side Question About Cache",
+			"isSideQuestion":            true,
+			"offlineRemoteControlCache": true,
+			"createdTime":               enabledTime.Add(5 * time.Minute).Format(time.RFC3339),
 		},
 	}
 	p.ApplyLiveSummaryTitleTranslationsForLang(summariesSideQ, "zh-Hans")
@@ -3220,7 +3360,7 @@ func TestLiveSummaryTitleTranslations_RespectsBaselineAndAvoidsDoubleTranslate(t
 		time.Sleep(10 * time.Millisecond)
 	}
 	if calls.Load() != 1 {
-		t.Fatalf("expected exactly 1 live_summary_title call for new side-question only, got %d", calls.Load())
+		t.Fatalf("expected exactly 1 live_summary_title call for remote-control new side-question only, got %d", calls.Load())
 	}
 	promptMu.Lock()
 	gotPrompt := lastPrompt
@@ -3238,6 +3378,7 @@ func TestStepDetail_CrossCacheReuseProperNounBackoffAndPackedChunks(t *testing.T
 	testutil.TempHome(t)
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	on := true
 	zh := "zh-Hans"
 	builtin := AIAssistEngineBuiltin
@@ -3328,9 +3469,10 @@ func TestTitleTranslator_NoCustomAPISingleItemRetryExplosion(t *testing.T) {
 		// Valid JSON batch where item 0 succeeds and item 1 echoes unchanged proper noun "TestFlight"
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"[{\"i\":0,\"t\":\"修复翻译缓存\"},{\"i\":1,\"t\":\"TestFlight\"}]"}}]}`))
 	}))
-	defer mockAPI.Close()
+	t.Cleanup(mockAPI.Close)
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	on := true
 	zh := "zh-Hans"
 	openai := AIAssistEngineOpenAI
@@ -3364,6 +3506,7 @@ func TestLiveTextTranslator_DebouncedFocusCoalescesRapidTransitions(t *testing.T
 	t.Cleanup(func() { liveTextFocusDebounce = prevDebounce })
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	on := true
 	zh := "zh-Hans"
 	builtin := AIAssistEngineBuiltin
@@ -3420,6 +3563,7 @@ func TestAIAssistTranslate_VoiceSummaryGateAndPerClientLocale(t *testing.T) {
 	t.Setenv("MULTIGRAVITY_DATA_DIR", t.TempDir())
 	testutil.TempHome(t)
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 
 	var calls atomic.Int32
 	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
@@ -4050,8 +4194,15 @@ func TestTitleTranslator_DesktopWatcherAutoPersistedPbtxtDoesNotBlockAutoTransla
 	// Start real Desktop annotations watcher polling much faster than titleTranslateDebounce
 	// so scanPass() is guaranteed to observe every .pbtxt write BEFORE debounce fires.
 	watchCtx, watchCancel := context.WithCancel(context.Background())
-	defer watchCancel()
-	go p.startDesktopFocusWatcherWithInterval(watchCtx, 15*time.Millisecond)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		p.startDesktopFocusWatcherWithInterval(watchCtx, 15*time.Millisecond)
+	}()
+	defer func() {
+		watchCancel()
+		<-watchDone
+	}()
 	time.Sleep(45 * time.Millisecond)
 
 	futureStr := time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
@@ -4131,7 +4282,9 @@ func TestTitleTranslator_DiskAheadOfJetboxRaceSelfHealsAndProtectsManualRenames(
 	ClearNewestAnnotationCache()
 
 	oldDebounce := titleTranslateDebounce
-	titleTranslateDebounce = 120 * time.Millisecond
+	// Keep debounce well above Windows 15.6ms timer ticks + focus-watcher scan latency so
+	// Step 2's .pbtxt write is observed before manualRenameCID's auto-translate debounce fires.
+	titleTranslateDebounce = 400 * time.Millisecond
 	t.Cleanup(func() { titleTranslateDebounce = oldDebounce })
 
 	annDir := filepath.Join(home, ".gemini", "antigravity", "annotations")
@@ -4226,8 +4379,15 @@ func TestTitleTranslator_DiskAheadOfJetboxRaceSelfHealsAndProtectsManualRenames(
 	}
 
 	watchCtx, watchCancel := context.WithCancel(context.Background())
-	defer watchCancel()
-	go p.startDesktopFocusWatcherWithInterval(watchCtx, 15*time.Millisecond)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		p.startDesktopFocusWatcherWithInterval(watchCtx, 15*time.Millisecond)
+	}()
+	defer func() {
+		watchCancel()
+		<-watchDone
+	}()
 	time.Sleep(45 * time.Millisecond)
 
 	futureStr := time.Now().Add(5 * time.Second).UTC().Format(time.RFC3339Nano)
@@ -4252,17 +4412,56 @@ func TestTitleTranslator_DiskAheadOfJetboxRaceSelfHealsAndProtectsManualRenames(
 	if err := os.WriteFile(twoStepPath, []byte("title:\"Draft Raw Title\" last_user_view_time:{seconds:1797838900 nanos:0}\n"), 0o600); err != nil {
 		t.Fatalf("write two-step draft pbtxt: %v", err)
 	}
+	waitTentative := func(want map[string]string, label string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			p.titleTranslator.mu.Lock()
+			matched := true
+			for k, wantVal := range want {
+				if p.titleTranslator.tentativeDiskEdits[k] != wantVal {
+					matched = false
+					break
+				}
+			}
+			p.titleTranslator.mu.Unlock()
+			if matched {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		p.titleTranslator.mu.Lock()
+		got := map[string]string{}
+		for k, v := range p.titleTranslator.tentativeDiskEdits {
+			got[k] = v
+		}
+		handledSnap := map[string]bool{}
+		for k, v := range p.titleTranslator.handled {
+			handledSnap[k] = v
+		}
+		p.titleTranslator.mu.Unlock()
+		t.Fatalf("timed out waiting for tentativeDiskEdits (%s): want=%+v got=%+v handled=%+v", label, want, got, handledSnap)
+	}
+
 	manualPath := filepath.Join(annDir, manualRenameCID+".pbtxt")
 	if err := os.WriteFile(manualPath, []byte("title:\"My Custom English Name\" last_user_view_time:{seconds:1797838900 nanos:0}\n"), 0o600); err != nil {
 		t.Fatalf("write manual rename pbtxt: %v", err)
 	}
-	time.Sleep(55 * time.Millisecond)
+	waitTentative(map[string]string{
+		raceShortPromptCID: "Proxy Routing Availability Check",
+		raceTwoStepDiskCID: "Draft Raw Title",
+		manualRenameCID:    "My Custom English Name",
+	}, "initial .pbtxt writes")
 
 	// Second .pbtxt write for raceTwoStepDiskCID (still before Jetbox updates summary).
 	if err := os.WriteFile(twoStepPath, []byte("title:\"Fix Proxy Timeout\" last_user_view_time:{seconds:1797838901 nanos:0}\n"), 0o600); err != nil {
 		t.Fatalf("write two-step final pbtxt: %v", err)
 	}
-	time.Sleep(55 * time.Millisecond)
+	waitTentative(map[string]string{
+		raceShortPromptCID: "Proxy Routing Availability Check",
+		raceTwoStepDiskCID: "Fix Proxy Timeout",
+		manualRenameCID:    "My Custom English Name",
+	}, "second two-step .pbtxt write")
 
 	// Verify watcher recorded tentative disk edits rather than permanently poisoning ts.handled.
 	p.titleTranslator.mu.Lock()
@@ -4359,9 +4558,21 @@ func TestTitleTranslator_DiskAheadOfJetboxRaceSelfHealsAndProtectsManualRenames(
 	if err := os.WriteFile(inFlightPath, []byte("title:\"Renamed While Translating\" last_user_view_time:{seconds:1797838905 nanos:0}\n"), 0o600); err != nil {
 		t.Fatalf("write inflight rename pbtxt: %v", err)
 	}
-	time.Sleep(55 * time.Millisecond)
+	waitTentative(map[string]string{
+		inFlightRenameCID: "Renamed While Translating",
+	}, "in-flight manual rename")
 	releaseOnce.Do(func() { close(releaseInFlight) })
-	time.Sleep(220 * time.Millisecond)
+	inFlightDoneDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(inFlightDoneDeadline) {
+		p.titleTranslator.mu.Lock()
+		stillInFlight := p.titleTranslator.inFlightAuto[inFlightRenameCID]
+		p.titleTranslator.mu.Unlock()
+		if !stillInFlight {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -4566,12 +4777,13 @@ func TestTranslationLeakedPromptAndDirectMT(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"正在检查网关缓存驱逐行为。"}}]}`))
 	}))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 
 	t.Setenv("MULTIGRAVITY_DATA_DIR", t.TempDir())
 	testutil.TempHome(t)
 
 	p := &Proxy{}
+	t.Cleanup(p.Shutdown)
 	on := true
 	mode := AIAssistEngineOpenAI
 	baseURL := srv.URL + "/v1"
@@ -4885,5 +5097,255 @@ func TestAIAssist_OpenAITemperatureLockedFallbackAndCache(t *testing.T) {
 	}
 	if errHits.Load() != 1 || shouldOmitOpenAITemperature(errKey) {
 		t.Fatalf("expected 1 attempt and no cached temperature omission, hits=%d cached=%v", errHits.Load(), shouldOmitOpenAITemperature(errKey))
+	}
+}
+
+func TestSideQuestionSmartTranslation_TitleWritebackAndEndpoints(t *testing.T) {
+	t.Setenv("MULTIGRAVITY_DATA_DIR", t.TempDir())
+	testutil.TempHome(t)
+
+	prevDebounce := titleTranslateDebounce
+	titleTranslateDebounce = 15 * time.Millisecond
+	t.Cleanup(func() { titleTranslateDebounce = prevDebounce })
+
+	parentID := "11111111-1111-4111-8111-111111111111"
+	oldSideID := "22222222-2222-4222-8222-222222222222"
+	newSideID := "33333333-3333-4333-8333-333333333333"
+	renamedSideID := "44444444-4444-4444-8444-444444444444"
+	t.Cleanup(func() {
+		defaultBtwTracker.remove(oldSideID)
+		defaultBtwTracker.remove(newSideID)
+		defaultBtwTracker.remove(renamedSideID)
+		ClearTrajectoryCache(parentID)
+		ClearTrajectoryCache(newSideID)
+	})
+
+	var updateMu sync.Mutex
+	var upstreamUpdates []map[string]interface{}
+	createdAfter := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339)
+
+	p := newFakeLSProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/GetAllCascadeTrajectories"):
+			_, _ = w.Write([]byte(`{"trajectorySummaries":{` +
+				`"` + parentID + `":{"status":"CASCADE_RUN_STATUS_IDLE","summary":"Parent Main Chat","annotations":{"title":"主对话标题","sideQuestionCascadeIds":["` + oldSideID + `","` + newSideID + `"],"sideQuestionTitles":{"` + oldSideID + `":"Existing Sibling Side Question","` + newSideID + `":"Explain OAuth2 PKCE Flow"}}},` +
+				`"` + oldSideID + `":{"status":"CASCADE_RUN_STATUS_IDLE","summary":"Existing Sibling Side Question","trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION","createdTime":"2026-01-01T00:00:00Z"},` +
+				`"` + newSideID + `":{"status":"CASCADE_RUN_STATUS_IDLE","summary":"Explain OAuth2 PKCE Flow","trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION","createdTime":"` + createdAfter + `"}` +
+				`}}`))
+		case strings.HasSuffix(r.URL.Path, "/UpdateConversationAnnotations"):
+			var body map[string]interface{}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			updateMu.Lock()
+			upstreamUpdates = append(upstreamUpdates, body)
+			updateMu.Unlock()
+			_, _ = w.Write([]byte(`{}`))
+		case strings.HasSuffix(r.URL.Path, "/GetCascadeTrajectory"):
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if body["cascadeId"] == newSideID {
+				_, _ = w.Write([]byte(`{"status":"CASCADE_RUN_STATUS_RUNNING","trajectory":{"cascadeId":"` + newSideID + `","trajectoryType":"CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION","summary":"Explain OAuth2 PKCE Flow","parentReferences":[{"conversationId":"` + parentID + `","trajectoryType":"CORTEX_TRAJECTORY_TYPE_CASCADE","stepIndex":1,"referenceType":"CORTEX_TRAJECTORY_REFERENCE_TYPE_FORK"}],"steps":[` +
+					`{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"items":[{"text":"Parent prompt"}]}},` +
+					`{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","plannerResponse":{"response":"Parent reply"}},` +
+					`{"type":"CORTEX_STEP_TYPE_SYSTEM_MESSAGE","systemMessage":{"eventType":"side_question_boundary","message":"side question"}},` +
+					`{"type":"CORTEX_STEP_TYPE_USER_INPUT","userInput":{"items":[{"text":"Explain OAuth2 PKCE Flow"}]}},` +
+					`{"type":"CORTEX_STEP_TYPE_GENERIC","status":"CORTEX_STEP_STATUS_DONE","metadata":{"toolCall":{"name":"update_steps","argumentsJson":"{\"steps\":[{\"title\":\"Inspect auth middleware\",\"status\":\"in_progress\"}]}"}}},` +
+					`{"type":"CORTEX_STEP_TYPE_GENERIC","status":"CORTEX_STEP_STATUS_DONE","metadata":{"toolCall":{"name":"update_focus","argumentsJson":"{\"focus\":\"Checking PKCE token exchange\"}"}}},` +
+					`{"type":"CORTEX_STEP_TYPE_PLANNER_RESPONSE","plannerResponse":{"thinking":"Need to verify PKCE verifier flow.","response":"Here is how PKCE works."}}` +
+					`]}}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			_, _ = w.Write([]byte(`{}`))
+		}
+	})
+
+	// Seed pre-existing parent entry BEFORE enabling title translation so oldSideID is baselined.
+	p.allTrajectories.mu.Lock()
+	p.allTrajectories.entries = map[string]json.RawMessage{
+		parentID: json.RawMessage(`{"summary":"Parent Main Chat","annotations":{"sideQuestionCascadeIds":["` + oldSideID + `"],"sideQuestionTitles":{"` + oldSideID + `":"Existing Sibling Side Question"}}}`),
+	}
+	p.allTrajectories.mu.Unlock()
+
+	on := true
+	off := false
+	zh := "zh-Hans"
+	builtin := AIAssistEngineBuiltin
+	if _, err := p.aiAssistPrefs.Update(AIAssistPrefsPatch{
+		EngineMode:               &builtin,
+		TitleTranslateEnabled:    &on,
+		StepPlanTranslateEnabled: &off,
+		FocusTranslateEnabled:    &off,
+		TitleTranslateLang:       &zh,
+	}); err != nil {
+		t.Fatalf("enable title translate: %v", err)
+	}
+	p.onTitleTranslateEnabled()
+
+	p.titleTranslator.mu.Lock()
+	baselinedOldSide := p.titleTranslator.baselineIDs[oldSideID]
+	p.titleTranslator.mu.Unlock()
+	if !baselinedOldSide {
+		t.Fatalf("expected pre-existing side question %s to be snapshotted into baselineIDs", oldSideID)
+	}
+
+	var llmCalls atomic.Int32
+	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
+		llmCalls.Add(1)
+		if strings.Contains(prompt, "JSON object") {
+			return `{"1":"解释 OAuth2 PKCE 流程"}`, nil
+		}
+		return "解释 OAuth2 PKCE 流程", nil
+	}
+
+	// 1. Trigger gateway.title_auto on summaries containing both old and new side questions + manually renamed side question.
+	p.MarkConversationTitleUserEdited(renamedSideID, "Manual Side Name")
+	summaries := map[string]map[string]interface{}{
+		parentID: {
+			"summary":     "Parent Main Chat",
+			"createdTime": "2026-01-01T00:00:00Z",
+			"annotations": map[string]interface{}{
+				"title":                  "主对话标题",
+				"sideQuestionCascadeIds": []interface{}{oldSideID, newSideID, renamedSideID},
+				"sideQuestionTitles": map[string]interface{}{
+					oldSideID:     "Existing Sibling Side Question",
+					newSideID:     "Explain OAuth2 PKCE Flow",
+					renamedSideID: "Manual Side Name",
+				},
+			},
+		},
+		oldSideID: {
+			"summary":        "Existing Sibling Side Question",
+			"trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+			"createdTime":    createdAfter, // even with recent time, baselineIDs blocks it
+		},
+		newSideID: {
+			"summary":        "Explain OAuth2 PKCE Flow",
+			"trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+			"createdTime":    createdAfter,
+		},
+		renamedSideID: {
+			"summary":        "Manual Side Name",
+			"trajectoryType": "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION",
+			"createdTime":    createdAfter,
+		},
+	}
+	p.MaybeAutoTranslateSummaries(summaries)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		updateMu.Lock()
+		n := len(upstreamUpdates)
+		updateMu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	updateMu.Lock()
+	updatesCopy := append([]map[string]interface{}(nil), upstreamUpdates...)
+	updateMu.Unlock()
+	if len(updatesCopy) < 2 {
+		t.Fatalf("expected 2 UpdateConversationAnnotations writes (side cascade + parent sideQuestionTitles), got %d: %+v", len(updatesCopy), updatesCopy)
+	}
+	var sawSideWrite, sawParentMergedWrite bool
+	for _, u := range updatesCopy {
+		ids, _ := u["cascadeIds"].([]interface{})
+		ann, _ := u["annotations"].(map[string]interface{})
+		if len(ids) == 1 && ids[0] == newSideID && ann["title"] == "解释 OAuth2 PKCE 流程" {
+			sawSideWrite = true
+		}
+		if len(ids) == 1 && ids[0] == parentID {
+			if _, hasParentTitle := ann["title"]; hasParentTitle {
+				t.Fatalf("parent sideQuestionTitles write must NEVER touch parent annotations.title: %+v", ann)
+			}
+			sqt, _ := ann["sideQuestionTitles"].(map[string]interface{})
+			if sqt != nil && sqt[newSideID] == "解释 OAuth2 PKCE 流程" && sqt[oldSideID] == "Existing Sibling Side Question" {
+				sawParentMergedWrite = true
+			}
+		}
+	}
+	if !sawSideWrite || !sawParentMergedWrite {
+		t.Fatalf("missing expected upstream writes (side=%v parentMerged=%v): %+v", sawSideWrite, sawParentMergedWrite, updatesCopy)
+	}
+
+	// 2. ApplyLiveTextTranslations translates SideQuestions[i].Title & BranchOrigin.ParentTitle
+	//    even when ONLY TitleTranslateEnabled is on (StepPlan & Focus OFF).
+	p.liveTextTranslator.mu.Lock()
+	p.liveTextTranslator.putLocked(makeLiveTextCacheKey(liveTextKindStep, "zh-Hans", "Parent Main Chat"), "主对话标题")
+	p.liveTextTranslator.mu.Unlock()
+	det := TrajectoryDetails{
+		Title: "Explain OAuth2 PKCE Flow",
+		BranchOrigin: &SideQuestionOrigin{
+			ParentCascadeID: parentID,
+			ParentTitle:     "Parent Main Chat",
+			IsSideQuestion:  true,
+		},
+		SideQuestions: []SideQuestionCardItem{
+			{CascadeID: newSideID, Title: "Explain OAuth2 PKCE Flow"},
+		},
+	}
+	p.ApplyLiveTextTranslations(newSideID, &det, "zh-Hans", false)
+	if det.Title != "解释 OAuth2 PKCE 流程" || det.SideQuestions[0].Title != "解释 OAuth2 PKCE 流程" || det.BranchOrigin.ParentTitle != "主对话标题" {
+		t.Fatalf("expected title/sideCard/parentTitle translated under TitleTranslateEnabled only, got title=%q sq=%q parent=%q",
+			det.Title, det.SideQuestions[0].Title, det.BranchOrigin.ParentTitle)
+	}
+
+	// 3. POST /gateway/ai-assist/translate accepts kind="side_question_title" under TitleTranslateEnabled only
+	//    (and reuses liveTextTranslator cache with 0 LLM calls!), while generic kind="title" stays rejected.
+	callsBefore := llmCalls.Load()
+	reqSQ := httptest.NewRequest(http.MethodPost, "/gateway/ai-assist/translate", strings.NewReader(`{"client":"desktop","sourceModule":"desktop.side_question_title","targetLang":"zh-Hans","items":[{"id":"sq1","kind":"side_question_title","text":"Explain OAuth2 PKCE Flow"}]}`))
+	recSQ := httptest.NewRecorder()
+	p.HandleAIAssistTranslate(recSQ, reqSQ)
+	var resSQ AIAssistTranslateResponse
+	_ = json.Unmarshal(recSQ.Body.Bytes(), &resSQ)
+	if resSQ.Translations["sq1"] != "解释 OAuth2 PKCE 流程" {
+		t.Fatalf("expected side_question_title cached translation, got %+v", resSQ)
+	}
+	if llmCalls.Load() != callsBefore {
+		t.Fatalf("expected 0 extra LLM calls on liveTextTranslator cross-cache hit, got +%d", llmCalls.Load()-callsBefore)
+	}
+
+	reqGen := httptest.NewRequest(http.MethodPost, "/gateway/ai-assist/translate", strings.NewReader(`{"client":"desktop","sourceModule":"desktop.overview","targetLang":"zh-Hans","items":[{"id":"g1","kind":"title","text":"Generic Overview Goal"}]}`))
+	recGen := httptest.NewRecorder()
+	p.HandleAIAssistTranslate(recGen, reqGen)
+	var resGen AIAssistTranslateResponse
+	_ = json.Unmarshal(recGen.Body.Bytes(), &resGen)
+	if len(resGen.Translations) != 0 {
+		t.Fatalf("expected generic title kind to stay gated when liveStatus is OFF, got %+v", resGen.Translations)
+	}
+
+	// 4. /gateway/btw/list and /gateway/btw/status overlay translated titles, steps, and focus.
+	if _, err := p.aiAssistPrefs.Update(AIAssistPrefsPatch{
+		StepPlanTranslateEnabled: &on,
+		FocusTranslateEnabled:    &on,
+	}); err != nil {
+		t.Fatalf("enable step/focus translate: %v", err)
+	}
+	p.liveTextTranslator.mu.Lock()
+	p.liveTextTranslator.putLocked(makeLiveTextCacheKey(liveTextKindStep, "zh-Hans", "Inspect auth middleware"), "检查鉴权中间件")
+	p.liveTextTranslator.putLocked(makeLiveTextCacheKey(liveTextKindFocus, "zh-Hans", "Checking PKCE token exchange"), "正在检查 PKCE 令牌交换")
+	p.liveTextTranslator.mu.Unlock()
+
+	listRec := httptest.NewRecorder()
+	p.HandleBtw(listRec, httptest.NewRequest(http.MethodGet, "/gateway/btw/list?cascadeId="+parentID+"&lang=zh", nil))
+	if listRec.Code != http.StatusOK || !strings.Contains(listRec.Body.String(), "解释 OAuth2 PKCE 流程") {
+		t.Fatalf("expected /gateway/btw/list to return translated side-question title, code=%d body=%s", listRec.Code, listRec.Body.String())
+	}
+
+	statusRec := httptest.NewRecorder()
+	p.HandleBtw(statusRec, httptest.NewRequest(http.MethodGet, "/gateway/btw/status?cascadeId="+newSideID+"&lang=zh", nil))
+	statusBody := statusRec.Body.String()
+	if statusRec.Code != http.StatusOK || !strings.Contains(statusBody, "解释 OAuth2 PKCE 流程") || !strings.Contains(statusBody, "检查鉴权中间件") || !strings.Contains(statusBody, "正在检查 PKCE 令牌交换") || !strings.Contains(statusBody, "Need to verify PKCE verifier flow.") {
+		t.Fatalf("expected /gateway/btw/status to return translated title/step/focus + thinking, code=%d body=%s", statusRec.Code, statusBody)
+	}
+
+	// 5. GET /gateway/cascade/messages?metaOnly=1 keeps cached translated Title.
+	metaRec := httptest.NewRecorder()
+	p.handleCascadeMessages(metaRec, httptest.NewRequest(http.MethodGet, "/gateway/cascade/messages?cascadeId="+newSideID+"&metaOnly=1&lang=zh", nil))
+	if metaRec.Code != http.StatusOK || !strings.Contains(metaRec.Body.String(), "解释 OAuth2 PKCE 流程") {
+		t.Fatalf("expected metaOnly response to keep translated title, code=%d body=%s", metaRec.Code, metaRec.Body.String())
 	}
 }

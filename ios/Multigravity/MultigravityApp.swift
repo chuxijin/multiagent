@@ -148,8 +148,16 @@ struct MultigravityApp: App {
                     let res = try await PairingService.shared.pair(with: info)
                     logChaosAutoPair("success attempt=\(attempt) deviceId=\(res.deviceId)")
                     await MainActor.run {
-                        AppSettings.shared.refreshPairedState()
+                        if !AppSettings.shared.isPaired {
+                            AppSettings.shared.refreshPairedState()
+                        }
                         ConnectionManager.shared.ensureStarted()
+                    }
+                    // Yield past the initial OnboardingGuideView -> NavigationStack mount pass before
+                    // broadcasting `.networkRoutingPreferenceChanged` so list loading & compat refresh
+                    // never collide with NavigationRequestObserver on the first paired frame.
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    await MainActor.run {
                         NotificationCenter.default.post(name: .networkRoutingPreferenceChanged, object: nil)
                     }
                     return
@@ -180,7 +188,6 @@ public extension View {
 /// Direction-aware rotating accordion chevron that points inward (`>` in LTR, `<` in RTL)
 /// when collapsed and smoothly rotates down (`v`) when expanded without double-flipping.
 public struct AccordionChevronImage: View {
-    @Environment(\.layoutDirection) private var layoutDirection
     public let isExpanded: Bool
     public var size: CGFloat = 10
     public var weight: Font.Weight = .semibold
@@ -192,9 +199,8 @@ public struct AccordionChevronImage: View {
     }
 
     public var body: some View {
-        Image(systemName: "chevron.right")
-            .flipsForRightToLeftLayoutDirection(true)
+        Image(systemName: "chevron.down")
             .font(.system(size: size, weight: weight))
-            .rotationEffect(.degrees(isExpanded ? (layoutDirection == .rightToLeft ? -90 : 90) : 0))
+            .rotationEffect(.degrees(isExpanded ? 0 : -90))
     }
 }

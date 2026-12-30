@@ -341,7 +341,8 @@ func (h *reactiveAgentStateHub) runSlot(ctx context.Context, p *Proxy, slot *age
 			continue
 		}
 
-		framesRead, supported := h.streamOnce(ctx, p, slot, gen, cascadeID, port, token)
+		attemptStart := time.Now()
+		_, supported := h.streamOnce(ctx, p, slot, gen, cascadeID, port, token)
 		if ctx.Err() != nil {
 			return
 		}
@@ -352,7 +353,7 @@ func (h *reactiveAgentStateHub) runSlot(ctx context.Context, p *Proxy, slot *age
 			}
 			continue
 		}
-		if framesRead > 0 {
+		if time.Since(attemptStart) >= remoteStreamHealthyMinDuration.Load() {
 			backoff = reactiveRetryBaseDelay.Load()
 		} else {
 			backoff *= 2
@@ -583,10 +584,8 @@ func (p *Proxy) liveStreamAuxSignature(cascadeID string) string {
 		}
 	}
 	pendingCacheMu.RUnlock()
-	mqSig := p.ManagedQueueSignature(cascadeID)
+	mqSig, managedOn, qMode := p.liveStreamQueueAuxSnapshot(cascadeID)
 	strategy := p.GetMessageDeliveryStrategy()
-	managedOn := p.GetManagedQueueEnabled()
-	qMode := p.GetQueueMode(cascadeID)
 	return fmt.Sprintf("%d/%d:%d:%s:%s|%d:%s|%s|%s:%t:%s", used, maxTok, qCount, firstID, lastID, immCount, immLastID, mqSig, strategy, managedOn, qMode)
 }
 

@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -82,6 +84,11 @@ func TestDesktopDraftsSyncScriptKeyHooks(t *testing.T) {
 		`mgy-drafts-popover`,
 		`mgy-draft-attachments-bar`,
 		`mgy-draft-conflict-bar`,
+		`mgy-dr-ws-pill`,
+		`scopeIndividual`,
+		`Individual Chat`,
+		`独立对话`,
+		`resolveDraftCardMeta`,
 	}
 	for _, needle := range required {
 		if !strings.Contains(script, needle) {
@@ -315,7 +322,16 @@ function makeSandbox(opts = {}) {
       this.url = url;
       this.readyState = 1; // OPEN
       this.sent = [];
+      this._listeners = new Map();
       wsInstances.push(this);
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    _emitMessage(data) {
+      const fns = this._listeners.get("message") || [];
+      for (const fn of fns) fn({ data });
     }
     send(d) { this.sent.push(d); }
     close() { this.readyState = 3; }
@@ -351,6 +367,7 @@ function makeSandbox(opts = {}) {
       appendChild(c) { if (c && c.id) elementsById.set(c.id, c); c.parentElement = el; },
       insertBefore(c) { if (c && c.id) elementsById.set(c.id, c); c.parentElement = el; },
       closest() { return null; },
+      getBoundingClientRect() { return { left: 920, right: 1120, top: 8, bottom: 36, width: 200, height: 28 }; },
       remove() { this.isConnected = false; if (this.id) elementsById.delete(this.id); },
       get innerHTML() { return this._html; },
       set innerHTML(v) { this._html = String(v); },
@@ -360,6 +377,9 @@ function makeSandbox(opts = {}) {
 
   const sandbox = {
     console,
+    __MGY_DESKTOP_LANG__: opts.lang || "en",
+    innerWidth: 1280,
+    innerHeight: 800,
     setTimeout: () => 0,
     clearTimeout: () => {},
     setInterval: () => 0,
@@ -383,8 +403,8 @@ function makeSandbox(opts = {}) {
     CSS: { escape: (s) => String(s) },
     navigator: { clipboard: { writeText: async () => {} } },
     WebSocket: MockWS,
-    location: { pathname: opts.pathname || "/c/11111111-1111-1111-1111-111111111111", search: "", protocol: "http:", host: "127.0.0.1:58900", href: "http://127.0.0.1:58900/c/11111111-1111-1111-1111-111111111111" },
-    history: { pushState: () => {}, replaceState: () => {} },
+    location: { pathname: opts.pathname || "/c/11111111-1111-1111-1111-111111111111", search: opts.search || "", protocol: "http:", host: "127.0.0.1:58900", href: "http://127.0.0.1:58900" + (opts.pathname || "/c/11111111-1111-1111-1111-111111111111") + (opts.search || "") },
+    history: opts.history || { pushState: () => {}, replaceState: () => {} },
     getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
     document: {
       readyState: "complete",
@@ -787,13 +807,625 @@ function makeSandbox(opts = {}) {
   assert.strictEqual(navApi.sanitizeDraftTitleLine("@contextScopeItemMention@contextScopeItemMention"), "");
   assert.strictEqual(navApi.sanitizeDraftTitleLine("foo@contextScopeItemMention"), "foo@contextScopeItemMention");
 
+  // 12. Issue #217 follow-up: StartCascade -> pushState(/c/<newId>) -> WS SendUserCascadeMessage (/release 6.3.1)
+  //     must NEVER keepalive-PUT the draft on navigation AND must DELETE new:project:<pid> on WS end(200)!
+  const newChatCid = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+  const lpLS = new MockStorage();
+  const lpHistory = {
+    pushState(_st, _t, url) {
+      const parsed = new URL(String(url), "http://127.0.0.1:58900");
+      lpTab.sandbox.location.pathname = parsed.pathname;
+      lpTab.sandbox.location.search = parsed.search;
+    },
+    replaceState() {},
+  };
+  const lpTab = makeSandbox({
+    pathname: "/",
+    search: "?project=proj-linepulse",
+    localStorage: lpLS,
+    history: lpHistory,
+    fetchHandler: async (url) => {
+      if (url === "/gateway/projects") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => [{ id: "proj-linepulse", name: "LinePulse", uri: "file:///Users/dev/LinePulse", path: "/Users/dev/LinePulse" }],
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-type": "application/json" }),
+        json: async () => ({ status: "ok", globalRev: 1, drafts: {} }),
+      };
+    },
+  });
+  vm.runInNewContext(draftsSrc, lpTab.sandbox);
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const lpApi = lpTab.sandbox.window.__MGY_DESKTOP_DRAFTS__;
+
+  // First verify project draft PUT automatically carries workspaceUri & workspaceName from /gateway/projects!
+  lpTab.mockLexical._emitUserEdit("/release 6.3.1");
+  lpApi.flush();
+  await new Promise((r) => setImmediate(r));
+  const firstProjPut = lpTab.fetchCalls.find((c) => c.url === "/gateway/drafts" && c.init && c.init.method === "PUT");
+  assert.ok(firstProjPut, "expected project draft PUT");
+  const firstProjPutBody = JSON.parse(firstProjPut.init.body);
+  assert.strictEqual(firstProjPutBody.scopeKey, "new:project:proj-linepulse");
+  assert.strictEqual(firstProjPutBody.workspaceName, "LinePulse", "Desktop project draft PUT must include workspaceName");
+  assert.strictEqual(firstProjPutBody.workspaceUri, "file:///Users/dev/LinePulse", "Desktop project draft PUT must include workspaceUri");
+
+  // Now simulate user pressing Enter to launch /release 6.3.1:
+  // 1) Antigravity sends StartCascade over /connect-websocket
+  // 2) Antigravity navigates via history.pushState('/c/' + newChatCid) BEFORE SendUserCascadeMessage
+  // 3) Antigravity sends SendUserCascadeMessage over /connect-websocket & clears localStorage.__home__
+  // 4) Upstream replies with stream end(200)
+  const putCountBeforeSend = lpTab.fetchCalls.filter((c) => c.url === "/gateway/drafts" && c.init && c.init.method === "PUT").length;
+  lpTab.mockLexical._emitUserEdit("/release 6.3.1");
+  const lpWs = new lpTab.sandbox.WebSocket("ws://127.0.0.1:58900/connect-websocket");
+  lpWs.send(JSON.stringify({ streamId: "start-1", type: "start", procedure: "/exa.language_server_pb.LanguageServerService/StartCascade", payload: {} }));
+  lpWs._emitMessage(JSON.stringify({ streamId: "start-1", type: "data", payload: { cascadeId: newChatCid } }));
+  lpTab.sandbox.history.pushState(null, "", "/c/" + newChatCid);
+  const putCountAfterNav = lpTab.fetchCalls.filter((c) => c.url === "/gateway/drafts" && c.init && c.init.method === "PUT").length;
+  assert.strictEqual(putCountAfterNav, putCountBeforeSend, "pushState after StartCascade must NOT keepalive-PUT the soon-to-be-sent draft");
+
+  lpWs.send(JSON.stringify({
+    streamId: "send-1",
+    type: "start",
+    procedure: "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+    payload: { cascadeId: newChatCid, items: [{ item: { slashCommand: { info: { name: "release" } } } }, { text: " 6.3.1" }] },
+  }));
+  // Before upstream end(200), draft is NOT prematurely wiped:
+  assert.strictEqual(lpApi.getScopeState("new:project:proj-linepulse").deleted, false);
+  // Upstream confirms send:
+  lpWs._emitMessage(JSON.stringify({ streamId: "send-1", type: "end", statusCode: 200 }));
+  const delCall = lpTab.fetchCalls.find((c) => c.init && c.init.method === "DELETE" && String(c.url).includes("new%3Aproject%3Aproj-linepulse") && String(c.url).includes("reason=sent"));
+  assert.ok(delCall, "WS end(200) after StartCascade must issue DELETE /gateway/drafts?scopeKey=new:project:...&reason=sent");
+  assert.strictEqual(lpApi.getScopeState("new:project:proj-linepulse").deleted, true, "new:project scope must be marked deleted locally");
+
+  // 13. Anti-false-positive: Leaving home draft WITHOUT StartCascade (clicking an existing chat) and sending
+  //     inside that existing chat MUST preserve the unfinished home draft!
+  const existingCid = "aaaaaaaa-bbbb-4ccc-8ddd-111111111111";
+  const safeHistory = {
+    pushState(_st, _t, url) {
+      const parsed = new URL(String(url), "http://127.0.0.1:58900");
+      safeTab.sandbox.location.pathname = parsed.pathname;
+      safeTab.sandbox.location.search = parsed.search;
+    },
+    replaceState() {},
+  };
+  const safeTab = makeSandbox({ pathname: "/", search: "", history: safeHistory });
+  vm.runInNewContext(draftsSrc, safeTab.sandbox);
+  await new Promise((r) => setImmediate(r));
+  const safeApi = safeTab.sandbox.window.__MGY_DESKTOP_DRAFTS__;
+  safeTab.mockLexical._emitUserEdit("Keep my unfinished home draft");
+  // User clicks an existing conversation (NO StartCascade):
+  safeTab.sandbox.history.pushState(null, "", "/c/" + existingCid);
+  const homeSavedOnLeave = safeTab.fetchCalls.find((c) => c.url === "/gateway/drafts" && c.init && c.init.method === "PUT" && String(c.init.body || "").includes("Keep my unfinished home draft"));
+  assert.ok(homeSavedOnLeave, "Leaving home to view existing chat without StartCascade must still flush home draft");
+  const safeWs = new safeTab.sandbox.WebSocket("ws://127.0.0.1:58900/connect-websocket");
+  safeWs.send(JSON.stringify({
+    streamId: "send-existing-1",
+    type: "start",
+    procedure: "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+    payload: { cascadeId: existingCid, items: [{ text: "unrelated message in existing chat" }] },
+  }));
+  safeWs._emitMessage(JSON.stringify({ streamId: "send-existing-1", type: "end", statusCode: 200 }));
+  const bogusHomeDel = safeTab.fetchCalls.find((c) => c.init && c.init.method === "DELETE" && String(c.url).includes("new%3Ahome"));
+  assert.strictEqual(bogusHomeDel, undefined, "Sending in an existing chat must NOT delete an unrelated unfinished new:home draft");
+
+  // 14. Issue #258: Cross-Device Drafts popover displays project/workspace pill and explicit Individual Chat label
+  //     across new:home, new:project:*, session:* (with & without project), and conv:* (with & without project).
+  const convProjCid = "12121212-aaaa-4bbb-8ccc-121212121212";
+  const convSoloCid = "34343434-aaaa-4bbb-8ccc-343434343434";
+  const popTab = makeSandbox({
+    lang: "en",
+    pathname: "/c/99999999-1111-4222-8333-444444444444",
+    fetchHandler: async (url) => {
+      if (url === "/gateway/projects") {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => [
+            { id: "proj-alpha", name: "alpha-raw", alias: "Alpha Workspace", uri: "file:///Users/dev/alpha-raw", path: "/Users/dev/alpha-raw" },
+          ],
+        };
+      }
+      if (String(url).includes("GetAllCascadeTrajectories")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          json: async () => ({
+            trajectorySummaries: {
+              [convProjCid]: {
+                summary: "Fix auth retry",
+                workspaceName: "antigravity-mobile",
+                trajectoryMetadata: { projectId: "proj-mgy", workspaceUris: ["file:///Users/dev/antigravity-mobile"] },
+              },
+              [convSoloCid]: {
+                summary: "Weekend notes",
+                workspaceName: "Chat",
+                annotations: { projectId: "outside-of-project", title: "Weekend notes" },
+                trajectoryMetadata: { projectId: "outside-of-project" },
+              },
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ globalRev: 1, drafts: {} }) };
+    },
+  });
+  vm.runInNewContext(draftsSrc, popTab.sandbox);
+  await new Promise((r) => setImmediate(r));
+  const popApi = popTab.sandbox.window.__MGY_DESKTOP_DRAFTS__;
+
+  // Verify outside-of-project normalizes to new:home
+  assert.strictEqual(popApi.mapLocalKeyToScopeKey("__home__", "outside-of-project"), "new:home", "outside-of-project must normalize to new:home");
+
+  // Seed 6 distinct drafts covering all scopes and edge cases:
+  popApi.applyRemoteDraft({
+    scopeKey: "new:home",
+    rev: 1,
+    text: "fix issue #213",
+    updatedByDeviceId: "desk-other",
+    updatedByDeviceLabel: "Desktop Web",
+    updatedAtMs: Date.now() - 360000,
+    deleted: false,
+  }, { silent: true });
+  popApi.applyRemoteDraft({
+    scopeKey: "new:project:proj-alpha",
+    rev: 1,
+    text: "draft inside alpha without pre-filled workspaceName",
+    updatedByDeviceId: "desk-other",
+    updatedByDeviceLabel: "Desktop Web",
+    updatedAtMs: Date.now() - 120000,
+    deleted: false,
+  }, { silent: true });
+  popApi.applyRemoteDraft({
+    scopeKey: "session:mobile-proj-1",
+    rev: 1,
+    text: "refactor draft popover badges",
+    title: "refactor draft popover badges",
+    workspaceName: "LinePulse",
+    workspaceUri: "file:///Users/dev/LinePulse",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now() - 60000,
+    deleted: false,
+  }, { silent: true });
+  popApi.applyRemoteDraft({
+    scopeKey: "session:mobile-pure-1",
+    rev: 1,
+    text: "quick brainstorm from android",
+    title: "quick brainstorm from android",
+    workspaceName: "Chat",
+    updatedByDeviceId: "android-other",
+    updatedByDeviceLabel: "Android",
+    updatedAtMs: Date.now() - 90000,
+    deleted: false,
+  }, { silent: true });
+  popApi.applyRemoteDraft({
+    scopeKey: "conv:" + convProjCid,
+    rev: 1,
+    text: "add jitter to retry loop",
+    updatedByDeviceId: "android-other",
+    updatedByDeviceLabel: "Android",
+    updatedAtMs: Date.now() - 180000,
+    deleted: false,
+  }, { silent: true });
+  popApi.applyRemoteDraft({
+    scopeKey: "conv:" + convSoloCid,
+    rev: 1,
+    text: "book Saturday train tickets",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now() - 240000,
+    deleted: false,
+  }, { silent: true });
+
+  // Open popover -> triggers lazy project & trajectory fetches, then re-renders automatically via updated popSig!
+  popApi.openInboxPopover();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+
+  const popEl = popTab.elementsById.get("mgy-drafts-popover");
+  assert.ok(popEl && popEl.style.display === "flex", "popover should be visible");
+  const html = popEl.innerHTML;
+
+  // 1) new:home shows explicit Individual Chat pill
+  const homeMeta = popApi.resolveDraftCardMeta(popApi.getScopeState("new:home"), popApi.getScopeState("new:home").serverDraft, "fix issue #213");
+  assert.strictEqual(homeMeta.isIndividual, true);
+  assert.strictEqual(homeMeta.workspaceLabel, "Individual Chat");
+  assert.ok(html.includes('data-dr-workspace="individual"') && html.includes("Individual Chat"), "new:home card must render Individual Chat badge");
+
+  // 2) new:project:proj-alpha resolved async to Alias 'Alpha Workspace' and updated open popover HTML
+  const alphaMeta = popApi.resolveDraftCardMeta(popApi.getScopeState("new:project:proj-alpha"), popApi.getScopeState("new:project:proj-alpha").serverDraft, "draft inside alpha");
+  assert.strictEqual(alphaMeta.isIndividual, false);
+  assert.strictEqual(alphaMeta.workspaceLabel, "Alpha Workspace");
+  assert.ok(html.includes("Alpha Workspace"), "open popover must re-render with resolved project alias 'Alpha Workspace'");
+
+  // 3) session:mobile-proj-1 shows LinePulse (NOT shadowed by title) and does NOT duplicate title in convTitle
+  const mobProjMeta = popApi.resolveDraftCardMeta(popApi.getScopeState("session:mobile-proj-1"), popApi.getScopeState("session:mobile-proj-1").serverDraft, "refactor draft popover badges");
+  assert.strictEqual(mobProjMeta.isIndividual, false);
+  assert.strictEqual(mobProjMeta.workspaceLabel, "LinePulse");
+  assert.strictEqual(mobProjMeta.convTitle, "", "session draft title identical to previewText must not be duplicated");
+  assert.ok(html.includes("LinePulse"), "session project draft must display LinePulse");
+
+  // 4) session:mobile-pure-1 with Android sentinel workspaceName='Chat' normalizes to Individual Chat
+  const mobPureMeta = popApi.resolveDraftCardMeta(popApi.getScopeState("session:mobile-pure-1"), popApi.getScopeState("session:mobile-pure-1").serverDraft, "quick brainstorm from android");
+  assert.strictEqual(mobPureMeta.isIndividual, true);
+  assert.strictEqual(mobPureMeta.workspaceLabel, "Individual Chat");
+  assert.strictEqual(mobPureMeta.convTitle, "");
+
+  // 5) conv:convProjCid resolves workspaceName='antigravity-mobile' AND convTitle='Fix auth retry' from GetAllCascadeTrajectories
+  const convProjMeta = popApi.resolveDraftCardMeta(popApi.getScopeState("conv:" + convProjCid), popApi.getScopeState("conv:" + convProjCid).serverDraft, "add jitter to retry loop");
+  assert.strictEqual(convProjMeta.isIndividual, false);
+  assert.strictEqual(convProjMeta.workspaceLabel, "antigravity-mobile");
+  assert.strictEqual(convProjMeta.convTitle, "Fix auth retry");
+  assert.ok(html.includes("antigravity-mobile") && html.includes("Fix auth retry"), "conv project draft must show both project badge and conversation title");
+
+  // 6) conv:convSoloCid (outside-of-project) resolves as Individual Chat + convTitle='Weekend notes'
+  const convSoloMeta = popApi.resolveDraftCardMeta(popApi.getScopeState("conv:" + convSoloCid), popApi.getScopeState("conv:" + convSoloCid).serverDraft, "book Saturday train tickets");
+  assert.strictEqual(convSoloMeta.isIndividual, true);
+  assert.strictEqual(convSoloMeta.workspaceLabel, "Individual Chat");
+  assert.strictEqual(convSoloMeta.convTitle, "Weekend notes");
+  assert.ok(html.includes("Weekend notes"), "standalone conv draft must show conversation title alongside Individual Chat badge");
+
+  // 7) Verify Chinese locale renders '独立对话'
+  const zhTab = makeSandbox({ lang: "zh", pathname: "/" });
+  vm.runInNewContext(draftsSrc, zhTab.sandbox);
+  const zhApi = zhTab.sandbox.window.__MGY_DESKTOP_DRAFTS__;
+  const zhMeta = zhApi.resolveDraftCardMeta({ scopeKey: "new:home" }, null, "测试草稿");
+  assert.strictEqual(zhMeta.isIndividual, true);
+  assert.strictEqual(zhMeta.workspaceLabel, "独立对话");
+
+  // 15. Issue #258 follow-up: Clicking "Load into Composer" (resumeDraft) must automatically switch
+  //     to the draft's originating project (/?project=<pid>) or Individual Chat (/?project=outside-of-project) before loading,
+  //     without leaking unsaved text from the previous project into the target scope or session draft.
+  const makeSwitchTab = (opts = {}) => {
+    const pushCalls = [];
+    const popEvents = [];
+    let hardAssigns = 0;
+    const timers = [];
+    let nextTimerId = 1;
+    const hist = {
+      pushState(_st, _t, url) {
+        pushCalls.push(String(url));
+        const parsed = new URL(String(url), "http://127.0.0.1:58900");
+        tab.sandbox.location.pathname = parsed.pathname;
+        tab.sandbox.location.search = parsed.search;
+        tab.sandbox.location.href = parsed.href;
+      },
+      replaceState(_st, _t, url) {
+        const parsed = new URL(String(url), "http://127.0.0.1:58900");
+        tab.sandbox.location.pathname = parsed.pathname;
+        tab.sandbox.location.search = parsed.search;
+        tab.sandbox.location.href = parsed.href;
+      },
+    };
+    const projects = opts.projects || [
+      { id: "proj-alpha", name: "alpha-raw", alias: "Alpha Workspace", uri: "file:///Users/dev/alpha-raw", path: "/Users/dev/alpha-raw" },
+      { id: "proj-beta", name: "beta", alias: "Beta", uri: "file:///Users/dev/beta", path: "/Users/dev/beta" },
+      { id: "proj-dup-1", name: "app", alias: "app", uri: "file:///Users/dev/one/app", path: "/Users/dev/one/app" },
+      { id: "proj-dup-2", name: "app", alias: "app", uri: "file:///Users/dev/two/app", path: "/Users/dev/two/app" },
+    ];
+    const tab = makeSandbox({
+      lang: "en",
+      pathname: opts.pathname || "/",
+      search: opts.search || "",
+      history: hist,
+      fetchHandler: async (url) => {
+        if (url === "/gateway/projects") {
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: async () => projects,
+          };
+        }
+        return { ok: true, status: 200, headers: new Headers({ "content-type": "application/json" }), json: async () => ({ status: "ok", globalRev: 1, drafts: {} }) };
+      },
+    });
+    tab.sandbox.location.assign = () => { hardAssigns++; };
+    tab.sandbox.setTimeout = (fn, delay) => {
+      const id = nextTimerId++;
+      timers.push({ id, fn, delay: Number(delay || 0), cancelled: false });
+      return id;
+    };
+    tab.sandbox.clearTimeout = (id) => {
+      const t = timers.find((x) => x.id === id);
+      if (t) t.cancelled = true;
+    };
+    const flushTimers = (maxDelayMs) => {
+      const pending = timers.filter((t) => !t.cancelled && t.delay <= maxDelayMs);
+      for (const t of pending) {
+        t.cancelled = true;
+        t.fn();
+      }
+    };
+    tab.sandbox.dispatchEvent = (ev) => {
+      if (ev && ev.type === "popstate") popEvents.push(ev.type);
+      return true;
+    };
+    vm.runInNewContext(draftsSrc, tab.sandbox);
+    const api = tab.sandbox.window.__MGY_DESKTOP_DRAFTS__;
+    const getText = () => api.extractPlainTextFromLexical(tab.mockLexical.getEditorState().toJSON());
+    return { tab, api, getText, flushTimers, pushCalls, popEvents, getHardAssigns: () => hardAssigns };
+  };
+
+  // 15a) Project A -> Project B (new:project:proj-beta) flushes A cleanly, switches URL, loads B into composer & localStorage
+  const swAB = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  await swAB.api.refreshProjectsCache(true);
+  swAB.tab.mockLexical._emitUserEdit("Unsaved edit in Alpha");
+  swAB.api.applyRemoteDraft({
+    scopeKey: "new:project:proj-beta",
+    rev: 2,
+    text: "Draft inside Beta",
+    workspaceName: "Beta",
+    workspaceUri: "file:///Users/dev/beta",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now() - 10000,
+    deleted: false,
+  }, { silent: true });
+  swAB.api.resumeDraft("new:project:proj-beta");
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(swAB.getHardAssigns(), 0, "resumeDraft must use SPA pushState, never location.assign");
+  assert.deepStrictEqual(swAB.pushCalls, ["/?project=proj-beta"], "resumeDraft for new:project:proj-beta must switch to /?project=proj-beta");
+  assert.strictEqual(swAB.popEvents.length, 1, "resumeDraft project switch must dispatch popstate for TanStack Router");
+  assert.strictEqual(swAB.getText(), "Draft inside Beta", "Target Beta draft text must load into composer");
+  const alphaFlushed = swAB.tab.fetchCalls.find((c) => {
+    if (c.url !== "/gateway/drafts" || !c.init || c.init.method !== "PUT") return false;
+    const body = JSON.parse(c.init.body);
+    return body.scopeKey === "new:project:proj-alpha" && body.text === "Unsaved edit in Alpha";
+  });
+  assert.ok(alphaFlushed, "Unsaved Alpha edit must flush strictly to new:project:proj-alpha before switching");
+  const betaCorrupted = swAB.tab.fetchCalls.find((c) => {
+    if (c.url !== "/gateway/drafts" || !c.init || c.init.method !== "PUT") return false;
+    const body = JSON.parse(c.init.body);
+    return body.scopeKey === "new:project:proj-beta" && String(body.text || "").includes("Unsaved edit in Alpha");
+  });
+  assert.strictEqual(betaCorrupted, undefined, "Alpha unsaved text must NEVER leak into Beta scope");
+  const betaLS = JSON.parse(swAB.tab.sandbox.localStorage.getItem("conversation-input-drafts") || "{}");
+  assert.ok(betaLS.__home__, "conversation-input-drafts.__home__ must be hydrated with Beta draft after route switch");
+  assert.strictEqual(swAB.api.extractPlainTextFromLexical(betaLS.__home__.editorStateJson), "Draft inside Beta");
+
+  // 15b) Inside /c/<cid>?lang=de -> new:project:proj-alpha preserves unrelated ?lang=de and switches to /?lang=de&project=proj-alpha
+  const swConv = makeSwitchTab({ pathname: "/c/55555555-6666-4777-8888-999999999999", search: "?lang=de&tab=files&projectId=stale-proj" });
+  await new Promise((r) => setImmediate(r));
+  swConv.api.applyRemoteDraft({
+    scopeKey: "new:project:proj-alpha",
+    rev: 1,
+    text: "Alpha draft from chat",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swConv.api.resumeDraft("new:project:proj-alpha");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swConv.pushCalls, ["/?lang=de&project=proj-alpha"], "Should switch from /c/<cid> to /?lang=de&project=proj-alpha and drop stale tab/projectId params");
+  assert.strictEqual(swConv.getText(), "Alpha draft from chat");
+
+  // 15c) Project Alpha -> Individual Chat (new:home) explicitly sets ?project=outside-of-project (Desktop Web 2.43.1 standalone mode)
+  const swHome = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  swHome.api.applyRemoteDraft({
+    scopeKey: "new:home",
+    rev: 1,
+    text: "Solo individual draft",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swHome.api.resumeDraft("new:home");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swHome.pushCalls, ["/?project=outside-of-project"], "Resuming new:home from inside a project must navigate to /?project=outside-of-project");
+  assert.strictEqual(swHome.getText(), "Solo individual draft");
+  // Resuming again while already on /?project=outside-of-project must not issue a redundant pushState
+  swHome.api.resumeDraft("new:home");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swHome.pushCalls, ["/?project=outside-of-project"], "Already on /?project=outside-of-project must not push duplicate history entry");
+
+  // 15d) session:* with unique URI (trailing slash), unique alias, ambiguous name, and Individual Chat
+  const swSess = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  await swSess.api.refreshProjectsCache(true);
+  assert.strictEqual(swSess.api.findProjectIdForMeta("file:///Users/dev/beta/", ""), "proj-beta", "Trailing slash URI must match uniquely");
+  assert.strictEqual(swSess.api.findProjectIdForMeta("", "Alpha Workspace"), "proj-alpha", "Unique alias must match");
+  assert.strictEqual(swSess.api.findProjectIdForMeta("", "app"), "", "Ambiguous duplicate workspace name must fail safe and return empty");
+
+  swSess.tab.mockLexical._emitUserEdit("Alpha WIP before session resume");
+  swSess.api.applyRemoteDraft({
+    scopeKey: "session:mob-beta-1",
+    rev: 1,
+    text: "Mobile draft for Beta",
+    workspaceUri: "file:///Users/dev/beta/",
+    workspaceName: "Beta",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swSess.api.resumeDraft("session:mob-beta-1");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swSess.pushCalls, ["/?project=proj-beta"], "session:* draft with unique project URI must switch to that project");
+  assert.strictEqual(swSess.getText(), "Mobile draft for Beta");
+  const sessCorrupted = swSess.tab.fetchCalls.find((c) => {
+    if (c.url !== "/gateway/drafts" || !c.init || c.init.method !== "PUT") return false;
+    const body = JSON.parse(c.init.body);
+    return body.scopeKey === "session:mob-beta-1" && String(body.text || "").includes("Alpha WIP");
+  });
+  assert.strictEqual(sessCorrupted, undefined, "Alpha unsaved text must NEVER be captured into session:mob-beta-1 during pushState");
+  // Verify sending while on Beta still targets session:mob-beta-1 via draftScopeKey
+  const sessWs = new swSess.tab.sandbox.WebSocket("ws://127.0.0.1:58900/connect-websocket");
+  sessWs.send(JSON.stringify({ streamId: "start-sess", type: "start", procedure: "/exa.language_server_pb.LanguageServerService/StartCascade", payload: {} }));
+  const sessCid = "10101010-2020-4303-8404-505050505050";
+  sessWs._emitMessage(JSON.stringify({ streamId: "start-sess", type: "data", payload: { cascadeId: sessCid } }));
+  sessWs.send(JSON.stringify({ streamId: "send-sess", type: "start", procedure: "/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage", payload: { cascadeId: sessCid, items: [{ text: "Mobile draft for Beta" }] } }));
+  sessWs._emitMessage(JSON.stringify({ streamId: "send-sess", type: "end", statusCode: 200 }));
+  const sessDel = swSess.tab.fetchCalls.find((c) => c.init && c.init.method === "DELETE" && String(c.url).includes("session%3Amob-beta-1") && String(c.url).includes("reason=sent"));
+  assert.ok(sessDel, "Sending resumed session:* draft after auto-switching project must tombstone session:mob-beta-1");
+
+  // 15e) Ambiguous session:* draft must NOT jump projects
+  const swAmb = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  await swAmb.api.refreshProjectsCache(true);
+  swAmb.api.applyRemoteDraft({
+    scopeKey: "session:mob-amb-1",
+    rev: 1,
+    text: "Ambiguous app draft",
+    workspaceName: "app",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swAmb.api.resumeDraft("session:mob-amb-1");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swAmb.pushCalls, [], "Ambiguous workspace name must NOT navigate to a guessed project");
+  assert.strictEqual(swAmb.getText(), "Ambiguous app draft");
+
+  // 15f) Individual Chat session:* (workspaceName='Chat') while inside Project Alpha switches to /?project=outside-of-project
+  const swSessSolo = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  swSessSolo.api.applyRemoteDraft({
+    scopeKey: "session:mob-solo-1",
+    rev: 1,
+    text: "Pure chat draft",
+    workspaceName: "Chat",
+    updatedByDeviceId: "android-other",
+    updatedByDeviceLabel: "Android",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swSessSolo.api.resumeDraft("session:mob-solo-1");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swSessSolo.pushCalls, ["/?project=outside-of-project"], "Individual Chat session:* draft must navigate out of Project Alpha to /?project=outside-of-project");
+  assert.strictEqual(swSessSolo.getText(), "Pure chat draft");
+
+  // 15g) conv:* draft resumed via Load into Composer still copies into current composer without navigating
+  const swConvCopy = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  swConvCopy.api.applyRemoteDraft({
+    scopeKey: "conv:12121212-aaaa-4bbb-8ccc-121212121212",
+    rev: 1,
+    text: "Copy me across chats",
+    updatedByDeviceId: "android-other",
+    updatedByDeviceLabel: "Android",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swConvCopy.api.resumeDraft("conv:12121212-aaaa-4bbb-8ccc-121212121212");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swConvCopy.pushCalls, [], "conv:* Load into Composer must preserve copy-into-current behavior without navigating");
+  assert.strictEqual(swConvCopy.getText(), "Copy me across chats");
+
+  // 15h) Route drift before delayed composer mount cancels pendingResumeDraft so it never leaks into another project
+  const swDrift = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  const origQS = swDrift.tab.sandbox.document.querySelector.bind(swDrift.tab.sandbox.document);
+  const origGetById = swDrift.tab.sandbox.document.getElementById.bind(swDrift.tab.sandbox.document);
+  let hideComposer = true;
+  swDrift.tab.sandbox.document.getElementById = (id) => (hideComposer && id === "antigravity.agentSidePanelInputBox" ? null : origGetById(id));
+  swDrift.tab.sandbox.document.querySelector = (sel) => (hideComposer && (sel.includes("agent-input-box") || sel.includes("chat-composer")) ? null : origQS(sel));
+  swDrift.api.applyRemoteDraft({
+    scopeKey: "new:project:proj-beta",
+    rev: 1,
+    text: "Beta pending draft",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swDrift.api.resumeDraft("new:project:proj-beta");
+  assert.deepStrictEqual(swDrift.pushCalls, ["/?project=proj-beta"]);
+  // User immediately jumps to a third project before composer mounts:
+  swDrift.tab.sandbox.history.pushState(null, "", "/?project=proj-gamma");
+  hideComposer = false;
+  swDrift.flushTimers(600);
+  await new Promise((r) => setImmediate(r));
+  assert.notStrictEqual(swDrift.getText(), "Beta pending draft", "Pending Beta draft must be cancelled on route drift and never leak into Gamma");
+
+  // 15i) Delayed composer mount hydrates pending unsaved local dirty draft after route switch completes
+  const swDelay = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha" });
+  await new Promise((r) => setImmediate(r));
+  const dOrigQS = swDelay.tab.sandbox.document.querySelector.bind(swDelay.tab.sandbox.document);
+  const dOrigGetById = swDelay.tab.sandbox.document.getElementById.bind(swDelay.tab.sandbox.document);
+  let dHideComposer = true;
+  swDelay.tab.sandbox.document.getElementById = (id) => (dHideComposer && id === "antigravity.agentSidePanelInputBox" ? null : dOrigGetById(id));
+  swDelay.tab.sandbox.document.querySelector = (sel) => (dHideComposer && (sel.includes("agent-input-box") || sel.includes("chat-composer")) ? null : dOrigQS(sel));
+  const betaDirtySt = swDelay.api.getScopeState("new:project:proj-beta");
+  betaDirtySt.text = "Dirty local Beta draft";
+  betaDirtySt.dirty = true;
+  swDelay.api.resumeDraft("new:project:proj-beta");
+  assert.deepStrictEqual(swDelay.pushCalls, ["/?project=proj-beta"]);
+  dHideComposer = false;
+  swDelay.flushTimers(60);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(swDelay.getText(), "Dirty local Beta draft", "Delayed composer mount must hydrate pending local dirty Beta draft via route timer");
+
+  // 15j) Bare "/" (where Desktop Web defaults to lastSelectedProjectId) -> new:home navigates to /?project=outside-of-project without overwriting remote draft with stale local text
+  const swBareHome = makeSwitchTab({ pathname: "/", search: "" });
+  await new Promise((r) => setImmediate(r));
+  swBareHome.tab.mockLexical._emitUserEdit("Stale bare home text");
+  swBareHome.api.applyRemoteDraft({
+    scopeKey: "new:home",
+    rev: 2,
+    text: "Remote solo home draft",
+    updatedByDeviceId: "ios-other",
+    updatedByDeviceLabel: "iPhone",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swBareHome.api.resumeDraft("new:home");
+  await new Promise((r) => setImmediate(r));
+  assert.deepStrictEqual(swBareHome.pushCalls, ["/?project=outside-of-project"], "Bare / must still navigate to /?project=outside-of-project so Desktop Web selects No Project");
+  assert.strictEqual(swBareHome.getText(), "Remote solo home draft", "Remote new:home draft must hydrate cleanly without stale bare-home overwrite");
+  assert.strictEqual(swBareHome.api.getScopeState("new:home").dirty, false, "Resuming remote new:home from bare / must not leave stale dirty flag");
+
+  // 15k) Explicit new:project:outside-of-project binds resumedScopeByLocalKey so delayed composer mount hydrates cleanly
+  const swOutsideScope = makeSwitchTab({ pathname: "/", search: "?project=proj-alpha&lang=zh" });
+  await new Promise((r) => setImmediate(r));
+  const oOrigQS = swOutsideScope.tab.sandbox.document.querySelector.bind(swOutsideScope.tab.sandbox.document);
+  const oOrigGetById = swOutsideScope.tab.sandbox.document.getElementById.bind(swOutsideScope.tab.sandbox.document);
+  let oHideComposer = true;
+  swOutsideScope.tab.sandbox.document.getElementById = (id) => (oHideComposer && id === "antigravity.agentSidePanelInputBox" ? null : oOrigGetById(id));
+  swOutsideScope.tab.sandbox.document.querySelector = (sel) => (oHideComposer && (sel.includes("agent-input-box") || sel.includes("chat-composer")) ? null : oOrigQS(sel));
+  swOutsideScope.api.applyRemoteDraft({
+    scopeKey: "new:project:outside-of-project",
+    rev: 1,
+    text: "Explicit outside-of-project draft",
+    updatedByDeviceId: "android-other",
+    updatedByDeviceLabel: "Android",
+    updatedAtMs: Date.now(),
+    deleted: false,
+  }, { silent: true });
+  swOutsideScope.api.resumeDraft("new:project:outside-of-project");
+  assert.deepStrictEqual(swOutsideScope.pushCalls, ["/?project=outside-of-project&lang=zh"], "new:project:outside-of-project must preserve ?lang=zh and set ?project=outside-of-project");
+  oHideComposer = false;
+  swOutsideScope.flushTimers(60);
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(swOutsideScope.getText(), "Explicit outside-of-project draft", "Delayed composer mount must hydrate new:project:outside-of-project via bound scope");
+
   process.stdout.write("OK");
 })().catch((err) => {
   console.error(err);
   process.exit(1);
 });
 `
-	cmd := exec.Command(nodeBin, "-e", js)
+	scriptPath := filepath.Join(t.TempDir(), "desktop_drafts_sync_behavioral.js")
+	if err := os.WriteFile(scriptPath, []byte(js), 0o600); err != nil {
+		t.Fatalf("write temp node test script: %v", err)
+	}
+	cmd := exec.Command(nodeBin, scriptPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node behavioral test failed: %v\nOutput:\n%s", err, string(out))

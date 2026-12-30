@@ -31,11 +31,18 @@ const (
 	liveActivityFailMaxBackoff         = 5 * time.Minute
 	liveActivityClientErrBaseBackoff   = 2 * time.Minute
 	liveActivityClientErrMaxBackoff    = 30 * time.Minute
-	liveActivityStaleTTL               = 30 * time.Minute
-	liveActivityEndDismissDelaySec     = 15
-	liveActivityEndMaxTransientRetries = 3
-	maxLiveActivityCoalesceWorkers     = 4
-	maxLiveActivitySendConcurrency     = 8
+	liveActivityStaleTTL                   = 30 * time.Minute
+	liveActivityEndDismissDelaySec         = 15
+	defaultLiveActivityCompletedRetention  = 60 * time.Second
+	liveActivityMaxCompletedRetention      = 5 * time.Minute
+	liveActivityRetentionStaleGrace        = 15 * time.Second
+	liveActivityReadSyncClockSkewTolerance = 2 * time.Second
+	liveActivityEndMaxTransientRetries     = 3
+	liveActivityReconcileLateTokenDelay = 2 * time.Second
+	liveActivityLateEndHubFallbackTTL   = 10 * time.Minute
+	maxLiveActivityCoalesceWorkers      = 4
+	maxLiveActivityReconcileConcurrency = 16
+	maxLiveActivitySendConcurrency      = 8
 	// MaxLiveActivityCards caps concurrent Live Activity cards (WAITING_APPROVAL > most recently active).
 	MaxLiveActivityCards  = 3
 	liveActivityMemberTTL = 90 * time.Second
@@ -58,6 +65,37 @@ func defaultLiveActivityStartDelay() time.Duration {
 		return liveActivityMaxStartDelay
 	}
 	return d
+}
+
+func defaultLiveActivityCompletedRetentionDuration() time.Duration {
+	raw := strings.TrimSpace(os.Getenv("LIVE_ACTIVITY_COMPLETED_RETENTION_SEC"))
+	if raw == "" {
+		return defaultLiveActivityCompletedRetention
+	}
+	sec, err := strconv.Atoi(raw)
+	if err != nil {
+		return defaultLiveActivityCompletedRetention
+	}
+	if sec <= 0 {
+		return 0
+	}
+	d := time.Duration(sec) * time.Second
+	if d > liveActivityMaxCompletedRetention {
+		return liveActivityMaxCompletedRetention
+	}
+	return d
+}
+
+// shouldRetainCompletedStatus reports whether a terminal status should stay `.active` on
+// Dynamic Island & Lock Screen during the completed retention window before auto-dismissing.
+// User-initiated cancellations end immediately; completed & failed runs stay glanceable.
+func shouldRetainCompletedStatus(finalStatus string) bool {
+	switch strings.ToUpper(strings.TrimSpace(finalStatus)) {
+	case "COMPLETED", "FAILED":
+		return true
+	default:
+		return false
+	}
 }
 
 // routineUpdateInterval computes the stepped routine APNs interval for a running Live Activity:
@@ -104,10 +142,22 @@ func isTerminalLiveActivityStatus(status string) bool {
 }
 
 type liveActivityMember struct {
-	pending  bool
-	lastSeen time.Time
-	title    string
-	steps    int
+	pending           bool
+	retainedCompleted bool
+	lastSeen          time.Time
+	title             string
+	steps             int
+}
+
+type liveActivityRetainedEnd struct {
+	token       uint64
+	cascadeID   string
+	title       string
+	finalStatus string
+	stepCount   int
+	completedAt time.Time
+	expiresAt   time.Time
+	timer       *time.Timer
 }
 
 // LiveActivityAttributes mirrors Swift AgentActivityAttributes static fields for push-to-start.
@@ -160,8 +210,22 @@ type liveActivityTrack struct {
 	lastPlanDone         int
 	lastPlanTotal        int
 	startedAt            map[string]time.Time // deviceID -> last push-to-start time for this cascade
+	startedSteps         map[string]int       // deviceID -> TotalSteps at last successful push-to-start
+	startedPendingKey    map[string]string    // deviceID -> approvalKey at last successful push-to-start
 	retryAfter           map[string]time.Time // deviceID -> earliest retry timestamp after push failure
 	failCount            map[string]int       // deviceID -> consecutive failure count
+}
+
+type liveActivityPendingSlot struct {
+	snap       *proxy.TrajectoryDetails
+	allowStart bool
+}
+
+type liveActivityEndedMeta struct {
+	endedAt     time.Time
+	title       string
+	finalStatus string
+	stepCount   int
 }
 
 // LiveActivityDispatcher translates Antigravity trajectory states into throttled, budget-aware APNs Live Activity pushes.
@@ -171,19 +235,26 @@ type LiveActivityDispatcher struct {
 	enabled                 bool
 	redact                  bool
 	startDelay              time.Duration
+	completedRetention      time.Duration
+	reconcileLateTokenDelay time.Duration
 	gatewayID               string
 	gatewayName             string
 	remoteHostResolver      func(cascadeID string) string
 	nowFunc                 func() time.Time
-	tracks                  map[string]*liveActivityTrack  // cascadeID -> tracking state
-	endedAt                 map[string]time.Time           // cascadeID -> recent EndSession timestamp
-	endSeq                  map[string]uint64              // cascadeID -> monotonic EndSession/eviction counter
+	afterFunc               func(d time.Duration, fn func()) *time.Timer
+	tracks                  map[string]*liveActivityTrack      // cascadeID -> tracking state
+	retainedEnds            map[string]*liveActivityRetainedEnd // cascadeID -> active completed/failed retention window
+	retainedSeq             uint64
+	retainedWG              sync.WaitGroup
+	endedAt                 map[string]time.Time             // cascadeID -> recent EndSession timestamp
+	endedMeta               map[string]liveActivityEndedMeta // cascadeID -> recent EndSession metadata for late-token reconciliation
+	endSeq                  map[string]uint64                // cascadeID -> monotonic EndSession/eviction counter
 	endRetryAfter           map[string]time.Time           // "deviceID\x00cascadeID" -> earliest retry timestamp after transient end failure
 	endFailCount            map[string]int                 // "deviceID\x00cascadeID" -> consecutive transient end failure count
 	cascadeStripes          [64]sync.Mutex                 // fixed striped locks for per-cascade send serialization
 	members                 map[string]*liveActivityMember // cascades admitted to hold a card (cap MaxLiveActivityCards)
 	coalesceMu              sync.Mutex
-	pendingLatest           map[string]*proxy.TrajectoryDetails
+	pendingLatest           map[string]liveActivityPendingSlot
 	detailsPreprocessor     func(ctx context.Context, details *proxy.TrajectoryDetails, fallbackLang string)
 	activeStreamCheck       func(deviceID, cascadeID string) bool
 	activeDeviceCheck       func(deviceID string) bool
@@ -192,6 +263,11 @@ type LiveActivityDispatcher struct {
 	desktopMuteLoggedAt     map[string]time.Time
 	coalesceInFlight        map[string]bool
 	coalesceWorkers         int
+	reconcileMu             sync.Mutex
+	reconcileCancel         map[string]context.CancelFunc // "deviceID\x00cascadeID" -> cancel pending reconcile
+	reconcileGen            map[string]uint64             // "deviceID\x00cascadeID" -> active monotonic generation
+	reconcileSeq            uint64                        // global monotonic generation counter (prevents ABA on delete)
+	reconcileSem            chan struct{}
 }
 
 // SetStartDelay overrides the Push-to-Start debounce duration for non-pending running tasks.
@@ -209,6 +285,101 @@ func (d *LiveActivityDispatcher) SetStartDelay(delay time.Duration) {
 	d.mu.Lock()
 	d.startDelay = delay
 	d.mu.Unlock()
+}
+
+// SetCompletedRetention overrides how long COMPLETED/FAILED Live Activities remain active
+// (showing the completed/error badge in Dynamic Island & Lock Screen) before auto-dismissing.
+// A zero duration disables retention and ends sessions immediately.
+func (d *LiveActivityDispatcher) SetCompletedRetention(delay time.Duration) {
+	if d == nil {
+		return
+	}
+	if delay < 0 {
+		delay = 0
+	}
+	if delay > liveActivityMaxCompletedRetention {
+		delay = liveActivityMaxCompletedRetention
+	}
+	d.mu.Lock()
+	d.completedRetention = delay
+	d.mu.Unlock()
+}
+
+// CompletedRetention returns the active retention duration for COMPLETED/FAILED Live Activities.
+func (d *LiveActivityDispatcher) CompletedRetention() time.Duration {
+	if d == nil {
+		return 0
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.completedRetention
+}
+
+// IsRetained reports whether cascadeID is currently in its completed/failed retention window.
+func (d *LiveActivityDispatcher) IsRetained(cascadeID string) bool {
+	if d == nil || strings.TrimSpace(cascadeID) == "" {
+		return false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, ok := d.retainedEnds[strings.TrimSpace(cascadeID)]
+	return ok
+}
+
+// RetainedCompletedAt returns the completion timestamp if cascadeID is currently retained.
+func (d *LiveActivityDispatcher) RetainedCompletedAt(cascadeID string) (time.Time, bool) {
+	if d == nil || strings.TrimSpace(cascadeID) == "" {
+		return time.Time{}, false
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	ret, ok := d.retainedEnds[strings.TrimSpace(cascadeID)]
+	if !ok || ret == nil {
+		return time.Time{}, false
+	}
+	return ret.completedAt, true
+}
+
+// StopRetainedTimers cancels all pending completed-retention timers cleanly (e.g. on shutdown).
+func (d *LiveActivityDispatcher) StopRetainedTimers() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	for cid, ret := range d.retainedEnds {
+		if ret != nil && ret.timer != nil {
+			ret.timer.Stop()
+		}
+		delete(d.retainedEnds, cid)
+		if m, ok := d.members[cid]; ok && m.retainedCompleted {
+			delete(d.members, cid)
+		}
+	}
+	client := d.client
+	d.mu.Unlock()
+	d.retainedWG.Wait()
+	if client != nil {
+		if st := client.Store(); st != nil {
+			st.WaitPendingWrites()
+		}
+	}
+}
+
+// cancelRetainedLocked stops and removes any active completed-retention entry for cascadeID.
+// Caller holds d.mu.
+func (d *LiveActivityDispatcher) cancelRetainedLocked(cascadeID string) *liveActivityRetainedEnd {
+	if d.retainedEnds == nil {
+		return nil
+	}
+	ret, ok := d.retainedEnds[cascadeID]
+	if !ok {
+		return nil
+	}
+	if ret != nil && ret.timer != nil {
+		ret.timer.Stop()
+	}
+	delete(d.retainedEnds, cascadeID)
+	return ret
 }
 
 // SetDesktopMuteStartChecker registers a callback reporting whether Push-to-Start Live Activities
@@ -347,31 +518,45 @@ func (d *LiveActivityDispatcher) Redact() bool {
 
 // admitLocked decides whether cascadeID may hold a card. Caller holds d.mu.
 // Returns the evicted cascade (if any) that must be ended.
+// Eviction priority (lowest evicted first):
+//  1. retainedCompleted cards (completed/failed grace window) — yield to ANY active newcomer
+//  2. non-pending running cards — yield only to WAITING_APPROVAL newcomers
 func (d *LiveActivityDispatcher) admitLocked(cascadeID string, pending bool, title string, steps int, now time.Time) (bool, string, *liveActivityMember) {
 	for cid, m := range d.members {
-		if cid != cascadeID && now.Sub(m.lastSeen) > liveActivityMemberTTL {
+		if cid != cascadeID && !m.retainedCompleted && now.Sub(m.lastSeen) > liveActivityMemberTTL {
 			delete(d.members, cid)
 		}
 	}
 	if m, ok := d.members[cascadeID]; ok {
-		m.pending, m.lastSeen, m.title, m.steps = pending, now, title, steps
+		m.pending, m.retainedCompleted, m.lastSeen, m.title, m.steps = pending, false, now, title, steps
 		return true, "", nil
 	}
-	nm := &liveActivityMember{pending: pending, lastSeen: now, title: title, steps: steps}
+	nm := &liveActivityMember{pending: pending, retainedCompleted: false, lastSeen: now, title: title, steps: steps}
 	if len(d.members) < MaxLiveActivityCards {
 		d.members[cascadeID] = nm
 		return true, "", nil
 	}
-	if !pending {
-		return false, "", nil
-	}
+	// Always evict retained completed/failed cards first so finished sessions never block active work.
 	victim := ""
 	for cid, m := range d.members {
-		if m.pending {
+		if !m.retainedCompleted {
 			continue
 		}
 		if victim == "" || m.lastSeen.Before(d.members[victim].lastSeen) {
 			victim = cid
+		}
+	}
+	if victim == "" {
+		if !pending {
+			return false, "", nil
+		}
+		for cid, m := range d.members {
+			if m.pending {
+				continue
+			}
+			if victim == "" || m.lastSeen.Before(d.members[victim].lastSeen) {
+				victim = cid
+			}
 		}
 	}
 	if victim == "" {
@@ -386,18 +571,26 @@ func (d *LiveActivityDispatcher) admitLocked(cascadeID string, pending bool, tit
 // NewLiveActivityDispatcher constructs a LiveActivityDispatcher backed by client.
 func NewLiveActivityDispatcher(client *APNsRelayClient, enabled bool) *LiveActivityDispatcher {
 	return &LiveActivityDispatcher{
-		client:           client,
-		enabled:          enabled,
-		startDelay:       defaultLiveActivityStartDelay(),
-		nowFunc:          time.Now,
-		tracks:           make(map[string]*liveActivityTrack),
-		endedAt:          make(map[string]time.Time),
-		endSeq:           make(map[string]uint64),
-		endRetryAfter:    make(map[string]time.Time),
-		endFailCount:     make(map[string]int),
-		members:          make(map[string]*liveActivityMember),
-		pendingLatest:    make(map[string]*proxy.TrajectoryDetails),
-		coalesceInFlight: make(map[string]bool),
+		client:                  client,
+		enabled:                 enabled,
+		startDelay:              defaultLiveActivityStartDelay(),
+		completedRetention:      defaultLiveActivityCompletedRetentionDuration(),
+		reconcileLateTokenDelay: liveActivityReconcileLateTokenDelay,
+		nowFunc:                 time.Now,
+		afterFunc:               time.AfterFunc,
+		tracks:                  make(map[string]*liveActivityTrack),
+		retainedEnds:            make(map[string]*liveActivityRetainedEnd),
+		endedAt:                 make(map[string]time.Time),
+		endedMeta:               make(map[string]liveActivityEndedMeta),
+		endSeq:                  make(map[string]uint64),
+		endRetryAfter:           make(map[string]time.Time),
+		endFailCount:            make(map[string]int),
+		members:                 make(map[string]*liveActivityMember),
+		pendingLatest:           make(map[string]liveActivityPendingSlot),
+		coalesceInFlight:        make(map[string]bool),
+		reconcileCancel:         make(map[string]context.CancelFunc),
+		reconcileGen:            make(map[string]uint64),
+		reconcileSem:            make(chan struct{}, maxLiveActivityReconcileConcurrency),
 	}
 }
 
@@ -438,6 +631,17 @@ func (d *LiveActivityDispatcher) lockCascade(cascadeID string) func() {
 // EnqueueLatest coalesces high-frequency trajectory updates per cascade (single-slot latest-wins)
 // and dispatches them asynchronously using a bounded, self-draining worker pool.
 func (d *LiveActivityDispatcher) EnqueueLatest(details *proxy.TrajectoryDetails) {
+	d.enqueueLatest(details, true)
+}
+
+// EnqueueExistingLatest coalesces updates for already-active Live Activities without ever
+// triggering a new Push-to-Start. If an unconsumed EnqueueLatest(allowStart=true) slot is already
+// pending for the same cascade, allowStart remains true (monotonic merge).
+func (d *LiveActivityDispatcher) EnqueueExistingLatest(details *proxy.TrajectoryDetails) {
+	d.enqueueLatest(details, false)
+}
+
+func (d *LiveActivityDispatcher) enqueueLatest(details *proxy.TrajectoryDetails, allowStart bool) {
 	if !d.IsActive() || details == nil || strings.TrimSpace(details.CascadeID) == "" {
 		return
 	}
@@ -455,12 +659,15 @@ func (d *LiveActivityDispatcher) EnqueueLatest(details *proxy.TrajectoryDetails)
 
 	d.coalesceMu.Lock()
 	if d.pendingLatest == nil {
-		d.pendingLatest = make(map[string]*proxy.TrajectoryDetails)
+		d.pendingLatest = make(map[string]liveActivityPendingSlot)
 	}
 	if d.coalesceInFlight == nil {
 		d.coalesceInFlight = make(map[string]bool)
 	}
-	d.pendingLatest[snap.CascadeID] = &snap
+	if prev, exists := d.pendingLatest[snap.CascadeID]; exists {
+		allowStart = prev.allowStart || allowStart
+	}
+	d.pendingLatest[snap.CascadeID] = liveActivityPendingSlot{snap: &snap, allowStart: allowStart}
 	if !d.coalesceInFlight[snap.CascadeID] && d.coalesceWorkers < maxLiveActivityCoalesceWorkers {
 		d.coalesceWorkers++
 		go d.runCoalesceWorker()
@@ -472,17 +679,17 @@ func (d *LiveActivityDispatcher) runCoalesceWorker() {
 	for {
 		d.coalesceMu.Lock()
 		var pickedID string
-		var pickedSnap *proxy.TrajectoryDetails
+		var pickedSlot liveActivityPendingSlot
 		for cid, s := range d.pendingLatest {
 			if !d.coalesceInFlight[cid] {
 				pickedID = cid
-				pickedSnap = s
+				pickedSlot = s
 				delete(d.pendingLatest, cid)
 				d.coalesceInFlight[cid] = true
 				break
 			}
 		}
-		if pickedSnap == nil {
+		if pickedSlot.snap == nil {
 			d.coalesceWorkers--
 			d.coalesceMu.Unlock()
 			return
@@ -490,7 +697,7 @@ func (d *LiveActivityDispatcher) runCoalesceWorker() {
 		d.coalesceMu.Unlock()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		d.SyncFromDetails(ctx, pickedSnap)
+		d.syncFromDetails(ctx, pickedSlot.snap, pickedSlot.allowStart)
 		cancel()
 
 		d.coalesceMu.Lock()
@@ -499,12 +706,30 @@ func (d *LiveActivityDispatcher) runCoalesceWorker() {
 	}
 }
 
-// HasStateForCascade reports whether any device holds a Live Activity update token or Push-to-Start marker for cascadeID.
+// HasStateForCascade reports whether any device holds a Live Activity update token,
+// Push-to-Start marker, or active in-memory track/member/pending update for cascadeID.
 func (d *LiveActivityDispatcher) HasStateForCascade(cascadeID string) bool {
-	if !d.IsActive() || strings.TrimSpace(cascadeID) == "" {
+	if d == nil || !d.enabled || d.client == nil || strings.TrimSpace(cascadeID) == "" {
 		return false
 	}
-	return d.client.Store().HasLiveActivityStateForCascade(cascadeID)
+	d.mu.Lock()
+	_, hasTrack := d.tracks[cascadeID]
+	_, hasMember := d.members[cascadeID]
+	_, hasRetained := d.retainedEnds[cascadeID]
+	d.mu.Unlock()
+	if hasTrack || hasMember || hasRetained {
+		return true
+	}
+	d.coalesceMu.Lock()
+	_, hasPending := d.pendingLatest[cascadeID]
+	d.coalesceMu.Unlock()
+	if hasPending {
+		return true
+	}
+	if store := d.client.Store(); store != nil {
+		return store.HasLiveActivityStateForCascade(cascadeID)
+	}
+	return false
 }
 
 // IsActive reports whether Live Activity pushing is enabled and at least one iOS device is subscribed.
@@ -944,6 +1169,8 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 	// reflects true run duration: short <15s runs stay debounced, while a task that already ran >15s
 	// at the desktop can Push-to-Start immediately the moment the user locks their computer.
 	d.mu.Lock()
+	delete(d.endedMeta, cascadeID)
+	d.cancelRetainedLocked(cascadeID)
 	tr, exists := d.tracks[cascadeID]
 	if !exists {
 		tr = &liveActivityTrack{
@@ -953,6 +1180,8 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 			lastSentAtByDevice:   make(map[string]time.Time),
 			deferredSyncByDevice: make(map[string]bool),
 			startedAt:            make(map[string]time.Time),
+			startedSteps:         make(map[string]int),
+			startedPendingKey:    make(map[string]string),
 			retryAfter:           make(map[string]time.Time),
 			failCount:            make(map[string]int),
 		}
@@ -972,6 +1201,12 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 		}
 		if tr.deferredSyncByDevice == nil {
 			tr.deferredSyncByDevice = make(map[string]bool)
+		}
+		if tr.startedSteps == nil {
+			tr.startedSteps = make(map[string]int)
+		}
+		if tr.startedPendingKey == nil {
+			tr.startedPendingKey = make(map[string]string)
 		}
 	}
 	startDelay := d.startDelay
@@ -1039,9 +1274,22 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 		d.mu.Unlock()
 		return
 	}
+	victimFinalStatus := "COMPLETED"
 	if victim != "" {
+		if evictedRet := d.cancelRetainedLocked(victim); evictedRet != nil && strings.TrimSpace(evictedRet.finalStatus) != "" {
+			victimFinalStatus = evictedRet.finalStatus
+		}
 		delete(d.tracks, victim)
 		d.endedAt[victim] = now
+		if d.endedMeta == nil {
+			d.endedMeta = make(map[string]liveActivityEndedMeta)
+		}
+		d.endedMeta[victim] = liveActivityEndedMeta{
+			endedAt:     now,
+			title:       vm.title,
+			finalStatus: victimFinalStatus,
+			stepCount:   vm.steps,
+		}
 		if d.endSeq == nil {
 			d.endSeq = make(map[string]uint64)
 		}
@@ -1053,7 +1301,7 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 		if victimStripe == cascadeStripe {
 			// Same stripe is already held: evict victim directly without self-deadlock.
 			d.client.Store().ClearLiveActivityStartedForCascade(victim)
-			d.sendEnd(ctx, victim, vm.title, "COMPLETED", vm.steps, "", now, true)
+			d.sendEnd(ctx, victim, vm.title, victimFinalStatus, vm.steps, "", now, true)
 		} else {
 			// Hold at most one stripe lock at a time (eliminates AB-BA stripe lock deadlocks):
 			// release cascadeID's stripe while serializing victim's eviction under victim's stripe,
@@ -1065,7 +1313,7 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 				unlockVictim := d.lockCascade(victim)
 				defer unlockVictim()
 				d.client.Store().ClearLiveActivityStartedForCascade(victim)
-				d.sendEnd(ctx, victim, vm.title, "COMPLETED", vm.steps, "", now, true)
+				d.sendEnd(ctx, victim, vm.title, victimFinalStatus, vm.steps, "", now, true)
 			}()
 
 			d.cascadeStripes[cascadeStripe].Lock()
@@ -1103,7 +1351,22 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 		planTotal = details.ActivePlan.TotalCount
 	}
 
+	// Precompute foreground status outside d.mu so external callbacks never run under d.mu.
+	var fgByDevice map[string]bool
+	if hasUpdateTarget && isForegroundDevice != nil {
+		fgByDevice = make(map[string]bool, len(eligibleTargets))
+		for _, t := range eligibleTargets {
+			if t.IsStart {
+				continue
+			}
+			if _, seen := fgByDevice[t.DeviceID]; !seen {
+				fgByDevice[t.DeviceID] = isForegroundDevice(t.DeviceID)
+			}
+		}
+	}
+
 	d.mu.Lock()
+	delete(d.endedMeta, cascadeID)
 	tr = d.tracks[cascadeID]
 	if tr == nil {
 		tr = &liveActivityTrack{
@@ -1116,12 +1379,15 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 			lastSentAtByDevice:   make(map[string]time.Time),
 			deferredSyncByDevice: make(map[string]bool),
 			startedAt:            make(map[string]time.Time),
+			startedSteps:         make(map[string]int),
+			startedPendingKey:    make(map[string]string),
 			retryAfter:           make(map[string]time.Time),
 			failCount:            make(map[string]int),
 		}
 		d.tracks[cascadeID] = tr
 	}
 
+	curPendingKey := approvalKeyForDetails(details)
 	planProgressed := tr.hasSentOnce && planTotal > 0 &&
 		(planDone > tr.lastPlanDone || (tr.lastPlanTotal == 0 && planTotal > 0))
 	runAge := now.Sub(tr.routineAnchorAt)
@@ -1145,13 +1411,23 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 			isCriticalLiveActivityStatusTransition(tr.lastStatusByDevice[t.DeviceID], baseState.Status)
 		if t.IsStart {
 			// Only remote-start once per working run (backed by both in-memory track and persisted store).
-			if lastStart, ok := tr.startedAt[t.DeviceID]; ok && now.Sub(lastStart) < liveActivityStartRunTTL {
-				continue
+			// Past liveActivityStartRunTTL (2h), keep suppressing Push-to-Start on the same unbroken
+			// track while TotalSteps and the pending approval key remain unchanged (prevents 2h zombie
+			// Dynamic Island repeats while still allowing new turns or same-step different-resource approvals).
+			if lastStart, ok := tr.startedAt[t.DeviceID]; ok {
+				if now.Sub(lastStart) < liveActivityStartRunTTL {
+					continue
+				}
+				if prevSteps, hasSteps := tr.startedSteps[t.DeviceID]; hasSteps &&
+					details.TotalSteps <= prevSteps &&
+					curPendingKey == tr.startedPendingKey[t.DeviceID] {
+					continue
+				}
 			}
 			candidates = append(candidates, candidateTarget{target: t, critical: true})
 		} else {
 			if !devCritical {
-				if isForegroundDevice(t.DeviceID) {
+				if fgByDevice[t.DeviceID] {
 					// Foreground app is already connected over WS and managing ActivityKit locally;
 					// mark deferredSync so locking the phone promptly resyncs missed progress.
 					tr.deferredSyncByDevice[t.DeviceID] = true
@@ -1329,6 +1605,8 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 			if curTr := d.tracks[cascadeID]; curTr != nil {
 				if target.IsStart {
 					delete(curTr.startedAt, target.DeviceID)
+					delete(curTr.startedSteps, target.DeviceID)
+					delete(curTr.startedPendingKey, target.DeviceID)
 				}
 				delete(curTr.lastHashByDevice, target.DeviceID)
 				delete(curTr.lastSentAtByDevice, target.DeviceID)
@@ -1371,6 +1649,16 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 		} else {
 			d.mu.Lock()
 			if curTr := d.tracks[cascadeID]; curTr != nil {
+				if target.IsStart {
+					if curTr.startedSteps == nil {
+						curTr.startedSteps = make(map[string]int)
+					}
+					if curTr.startedPendingKey == nil {
+						curTr.startedPendingKey = make(map[string]string)
+					}
+					curTr.startedSteps[target.DeviceID] = details.TotalSteps
+					curTr.startedPendingKey[target.DeviceID] = curPendingKey
+				}
 				if curTr.hasSentOnceByDevice == nil {
 					curTr.hasSentOnceByDevice = make(map[string]bool)
 				}
@@ -1417,6 +1705,17 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 			case sem <- struct{}{}:
 				defer func() { <-sem }()
 			case <-ctx.Done():
+				d.mu.Lock()
+				if curTr := d.tracks[cascadeID]; curTr != nil {
+					if it.target.IsStart && curTr.startedAt[it.target.DeviceID].Equal(now) {
+						delete(curTr.startedAt, it.target.DeviceID)
+					}
+					if curTr.lastSentAtByDevice[it.target.DeviceID].Equal(now) {
+						delete(curTr.lastHashByDevice, it.target.DeviceID)
+						delete(curTr.lastSentAtByDevice, it.target.DeviceID)
+					}
+				}
+				d.mu.Unlock()
 				return
 			}
 			sendPrepared(it)
@@ -1425,10 +1724,21 @@ func (d *LiveActivityDispatcher) syncFromDetails(ctx context.Context, details *p
 	wg.Wait()
 }
 
-// EndSession sends an APNs Live Activity "end" event for all devices holding an active update token for cascadeID.
+// EndSession transitions a finished Live Activity into its terminal state.
+// For COMPLETED and FAILED sessions when completedRetention > 0 and at least one device
+// holds an active update token, it keeps the Live Activity `.active` via a priority-10
+// `event: "update"` so Dynamic Island (including narrow vertical pills) and Lock Screen
+// display the checkmark/error state, then schedules an immediate `event: "end"` when the
+// retention window expires (cancelled early by DismissRetainedSession on cross-device read,
+// EndSessionImmediate, slot eviction, or a new turn in the same conversation).
+// CANCELLED sessions (and sessions with retention disabled) end immediately.
 func (d *LiveActivityDispatcher) EndSession(ctx context.Context, cascadeID, title, finalStatus string, stepCount int) {
-	if !d.IsActive() || strings.TrimSpace(cascadeID) == "" {
+	if d == nil || !d.enabled || d.client == nil || strings.TrimSpace(cascadeID) == "" {
 		return
+	}
+	finalStatus = strings.ToUpper(strings.TrimSpace(finalStatus))
+	if finalStatus == "" {
+		finalStatus = "COMPLETED"
 	}
 
 	d.coalesceMu.Lock()
@@ -1440,29 +1750,307 @@ func (d *LiveActivityDispatcher) EndSession(ctx context.Context, cascadeID, titl
 	now := d.nowFunc()
 
 	d.mu.Lock()
+	d.cancelRetainedLocked(cascadeID)
 	delete(d.tracks, cascadeID)
-	delete(d.members, cascadeID)
 	delete(d.desktopMuteLoggedAt, cascadeID)
 	delete(d.desktopMuteLoggedAt, "routine:"+cascadeID)
+	d.endedAt[cascadeID] = now
+	if d.endedMeta == nil {
+		d.endedMeta = make(map[string]liveActivityEndedMeta)
+	}
+	d.endedMeta[cascadeID] = liveActivityEndedMeta{
+		endedAt:     now,
+		title:       title,
+		finalStatus: finalStatus,
+		stepCount:   stepCount,
+	}
+	if d.endSeq == nil {
+		d.endSeq = make(map[string]uint64)
+	}
+	d.endSeq[cascadeID]++
+	retention := d.completedRetention
+	afterFn := d.afterFunc
+	if afterFn == nil {
+		afterFn = time.AfterFunc
+	}
+	d.mu.Unlock()
+
+	// Clear persisted Push-to-Start run markers so a future working run in this conversation can Push-to-Start cleanly.
+	store := d.client.Store()
+	if store != nil {
+		store.ClearLiveActivityStartedForCascade(cascadeID)
+	}
+
+	if retention > 0 && shouldRetainCompletedStatus(finalStatus) && store != nil {
+		targets := store.ListLiveActivityTargetsAt(cascadeID, false, now)
+		if len(targets) > 0 {
+			// Register preliminary retention state BEFORE sending Stage-1 network pushes so a
+			// concurrent cross-device read-sync (DismissRetainedSession) arriving mid-RTT sees
+			// the entry on its fast path and waits cleanly on lockCascade(cascadeID).
+			d.mu.Lock()
+			if d.retainedEnds == nil {
+				d.retainedEnds = make(map[string]*liveActivityRetainedEnd)
+			}
+			if d.members == nil {
+				d.members = make(map[string]*liveActivityMember)
+			}
+			d.members[cascadeID] = &liveActivityMember{
+				pending:           false,
+				retainedCompleted: true,
+				lastSeen:          now,
+				title:             title,
+				steps:             stepCount,
+			}
+			d.retainedSeq++
+			tok := d.retainedSeq
+			ret := &liveActivityRetainedEnd{
+				token:       tok,
+				cascadeID:   cascadeID,
+				title:       title,
+				finalStatus: finalStatus,
+				stepCount:   stepCount,
+				completedAt: now,
+				expiresAt:   now.Add(retention),
+			}
+			d.retainedEnds[cascadeID] = ret
+			d.mu.Unlock()
+
+			staleAt := now.Add(retention + liveActivityRetentionStaleGrace)
+			d.sendRetainedUpdateToTargets(ctx, targets, cascadeID, title, finalStatus, stepCount, now, staleAt)
+
+			// Only arm the retention timer if at least one active update token survived Stage 1
+			// (410 / deterministic 4xx tokens have already been evicted above).
+			if remaining := store.ListLiveActivityTargetsAt(cascadeID, false, now); len(remaining) > 0 {
+				d.mu.Lock()
+				if cur, ok := d.retainedEnds[cascadeID]; ok && cur.token == tok {
+					cur.timer = afterFn(retention, func() {
+						d.finalizeRetainedEnd(cascadeID, tok)
+					})
+				}
+				d.mu.Unlock()
+				return
+			}
+
+			d.mu.Lock()
+			if cur, ok := d.retainedEnds[cascadeID]; ok && cur.token == tok {
+				delete(d.retainedEnds, cascadeID)
+			}
+			d.mu.Unlock()
+		}
+	}
+
+	d.mu.Lock()
+	delete(d.members, cascadeID)
+	d.mu.Unlock()
+
+	if finalStatus == "CANCELLED" {
+		d.sendEndWithDismissDelay(ctx, cascadeID, title, finalStatus, stepCount, now, 0, false)
+		return
+	}
+	summary := ""
+	d.sendEnd(ctx, cascadeID, title, finalStatus, stepCount, summary, now, false)
+}
+
+// finalizeRetainedEnd fires when a completed/failed retention window expires and sends
+// an immediate APNs "end" event (dismissal_date = now) unless already superseded or read-dismissed.
+func (d *LiveActivityDispatcher) finalizeRetainedEnd(cascadeID string, token uint64) {
+	if d == nil || !d.enabled || d.client == nil {
+		return
+	}
+	d.mu.Lock()
+	initialCur, initialOK := d.retainedEnds[cascadeID]
+	if !initialOK || initialCur == nil || initialCur.token != token {
+		d.mu.Unlock()
+		return
+	}
+	d.retainedWG.Add(1)
+	d.mu.Unlock()
+	defer d.retainedWG.Done()
+
+	defer d.lockCascade(cascadeID)()
+
+	d.mu.Lock()
+	cur, ok := d.retainedEnds[cascadeID]
+	if !ok || cur == nil || cur.token != token {
+		d.mu.Unlock()
+		return
+	}
+	delete(d.retainedEnds, cascadeID)
+	if m, exists := d.members[cascadeID]; exists && m.retainedCompleted {
+		delete(d.members, cascadeID)
+	}
+	now := d.nowFunc()
 	d.endedAt[cascadeID] = now
 	if d.endSeq == nil {
 		d.endSeq = make(map[string]uint64)
 	}
 	d.endSeq[cascadeID]++
+	title := cur.title
+	finalStatus := cur.finalStatus
+	stepCount := cur.stepCount
 	d.mu.Unlock()
 
-	// Clear persisted Push-to-Start run markers so a future working run in this conversation can Push-to-Start cleanly.
-	d.client.Store().ClearLiveActivityStartedForCascade(cascadeID)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	d.sendEndWithDismissDelay(ctx, cascadeID, title, finalStatus, stepCount, now, 0, false)
+}
 
-	summary := ""
-	d.sendEnd(ctx, cascadeID, title, finalStatus, stepCount, summary, now, false)
+// DismissRetainedSession immediately terminates a retained COMPLETED/FAILED Live Activity
+// when the conversation is opened/read on another device. It is strictly a no-op if
+// cascadeID is not currently retained (e.g. still RUNNING or already ended) or if readAt
+// predates completion (preventing stale disk metadata from prematurely dismissing cards).
+func (d *LiveActivityDispatcher) DismissRetainedSession(ctx context.Context, cascadeID string, readAt time.Time) bool {
+	cascadeID = strings.TrimSpace(cascadeID)
+	if d == nil || !d.enabled || d.client == nil || cascadeID == "" {
+		return false
+	}
+
+	// Fast unlocked check before acquiring stripe lock so routine read calls on non-retained chats are near-zero cost.
+	d.mu.Lock()
+	ret, ok := d.retainedEnds[cascadeID]
+	if !ok || ret == nil {
+		d.mu.Unlock()
+		return false
+	}
+	if !readAt.IsZero() && readAt.Before(ret.completedAt.Add(-liveActivityReadSyncClockSkewTolerance)) {
+		d.mu.Unlock()
+		return false
+	}
+	d.mu.Unlock()
+
+	defer d.lockCascade(cascadeID)()
+
+	d.mu.Lock()
+	cur, ok := d.retainedEnds[cascadeID]
+	if !ok || cur == nil {
+		d.mu.Unlock()
+		return false
+	}
+	if !readAt.IsZero() && readAt.Before(cur.completedAt.Add(-liveActivityReadSyncClockSkewTolerance)) {
+		d.mu.Unlock()
+		return false
+	}
+	if cur.timer != nil {
+		cur.timer.Stop()
+	}
+	delete(d.retainedEnds, cascadeID)
+	if m, exists := d.members[cascadeID]; exists && m.retainedCompleted {
+		delete(d.members, cascadeID)
+	}
+	now := d.nowFunc()
+	d.endedAt[cascadeID] = now
+	if d.endSeq == nil {
+		d.endSeq = make(map[string]uint64)
+	}
+	d.endSeq[cascadeID]++
+	title := cur.title
+	finalStatus := cur.finalStatus
+	stepCount := cur.stepCount
+	d.mu.Unlock()
+
+	slog.Info("[APNs] Dismissing retained Live Activity on cross-device read sync",
+		"cascade_id", shortID(cascadeID),
+		"status", finalStatus,
+	)
+	d.sendEndWithDismissDelay(ctx, cascadeID, title, finalStatus, stepCount, now, 0, false)
+	return true
+}
+
+func (d *LiveActivityDispatcher) sendRetainedUpdateToTargets(
+	ctx context.Context,
+	targets []APNsLiveActivityTarget,
+	cascadeID, title, finalStatus string,
+	stepCount int,
+	now time.Time,
+	staleAt time.Time,
+) {
+	if d == nil || d.client == nil || d.client.Store() == nil || len(targets) == 0 {
+		return
+	}
+	title = SanitizePushText(title)
+	if isLiveActivityUntitledTitle(title) {
+		title = "Multigravity Agent"
+	}
+	if stepCount < 1 {
+		stepCount = 1
+	}
+
+	redact := d.Redact()
+	truncatedTitle := truncateString(title, 40)
+	collapseID := liveActivityCollapseID(cascadeID)
+
+	sendOne := func(target APNsLiveActivityTarget) {
+		convTitle := truncatedTitle
+		if redact {
+			convTitle = msgRedactedSessionTitleFor(target.Lang)
+		}
+		finalState := LiveActivityContentState{
+			ConversationTitle: convTitle,
+			Status:            finalStatus,
+			StepCount:         stepCount,
+			LatestAction:      liveActivityEndSummary(target.Lang, finalStatus, false),
+			RunningTaskCount:  0,
+			RunningTasks:      []LiveActivityTaskSnapshot{},
+			HasPendingAction:  false,
+			LastUpdated:       float64(now.Unix()),
+		}
+		req := APNsLiveActivityRequest{
+			Event:        "update",
+			Priority:     10,
+			Timestamp:    now.Unix(),
+			StaleDate:    staleAt.Unix(),
+			CollapseID:   collapseID,
+			ContentState: finalState,
+		}
+		if err := d.client.SendLiveActivity(ctx, target, req); err != nil {
+			if errors.Is(err, errAPNsTokenUnregistered) {
+				return
+			}
+			var rej *apnsRejectedError
+			if errors.As(err, &rej) && rej.IsNonRateLimitClientError() {
+				slog.Warn("[APNs] Live Activity retained completion update permanently rejected; clearing stale token",
+					"device_id", target.DeviceID,
+					"cascade_id", shortID(cascadeID),
+					"err", err,
+				)
+				d.client.Store().RemoveLiveActivityTokenIfMatch(target.DeviceID, cascadeID, target.Token)
+				return
+			}
+			slog.Warn("[APNs] Live Activity retained completion update failed; keeping token for scheduled end",
+				"device_id", target.DeviceID,
+				"cascade_id", shortID(cascadeID),
+				"err", err,
+			)
+		}
+	}
+
+	if len(targets) == 1 {
+		sendOne(targets[0])
+		return
+	}
+	sem := make(chan struct{}, maxLiveActivitySendConcurrency)
+	var wg sync.WaitGroup
+	for _, target := range targets {
+		wg.Add(1)
+		go func(t APNsLiveActivityTarget) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			sendOne(t)
+		}(target)
+	}
+	wg.Wait()
 }
 
 // EndSessionImmediate ends an active Live Activity immediately (dismissal_date = now)
 // without showing the cap-eviction message. Used when a conversation is archived or
 // its plan-proceed reminder is explicitly dismissed by the user.
 func (d *LiveActivityDispatcher) EndSessionImmediate(ctx context.Context, cascadeID, title, finalStatus string, stepCount int) {
-	if !d.IsActive() || strings.TrimSpace(cascadeID) == "" {
+	if d == nil || !d.enabled || d.client == nil || strings.TrimSpace(cascadeID) == "" {
 		return
 	}
 
@@ -1475,18 +2063,30 @@ func (d *LiveActivityDispatcher) EndSessionImmediate(ctx context.Context, cascad
 	now := d.nowFunc()
 
 	d.mu.Lock()
+	d.cancelRetainedLocked(cascadeID)
 	delete(d.tracks, cascadeID)
 	delete(d.members, cascadeID)
 	delete(d.desktopMuteLoggedAt, cascadeID)
 	delete(d.desktopMuteLoggedAt, "routine:"+cascadeID)
 	d.endedAt[cascadeID] = now
+	if d.endedMeta == nil {
+		d.endedMeta = make(map[string]liveActivityEndedMeta)
+	}
+	d.endedMeta[cascadeID] = liveActivityEndedMeta{
+		endedAt:     now,
+		title:       title,
+		finalStatus: finalStatus,
+		stepCount:   stepCount,
+	}
 	if d.endSeq == nil {
 		d.endSeq = make(map[string]uint64)
 	}
 	d.endSeq[cascadeID]++
 	d.mu.Unlock()
 
-	d.client.Store().ClearLiveActivityStartedForCascade(cascadeID)
+	if store := d.client.Store(); store != nil {
+		store.ClearLiveActivityStartedForCascade(cascadeID)
+	}
 	d.sendEndWithDismissDelay(ctx, cascadeID, title, finalStatus, stepCount, now, 0, false)
 }
 
@@ -1516,6 +2116,9 @@ func (d *LiveActivityDispatcher) sendEnd(ctx context.Context, cascadeID, title, 
 }
 
 func (d *LiveActivityDispatcher) sendEndWithDismissDelay(ctx context.Context, cascadeID, title, finalStatus string, stepCount int, now time.Time, dismissDelay time.Duration, quiet bool) {
+	if d == nil || d.client == nil || d.client.Store() == nil {
+		return
+	}
 	targets := d.client.Store().ListLiveActivityTargetsAt(cascadeID, false, now)
 	if len(targets) == 0 {
 		return
@@ -1581,7 +2184,7 @@ func (d *LiveActivityDispatcher) sendEndWithDismissDelay(ctx context.Context, ca
 					"cascade_id", shortID(cascadeID),
 					"err", err,
 				)
-				d.client.Store().RemoveLiveActivityToken(target.DeviceID, cascadeID)
+				d.client.Store().RemoveLiveActivityTokenIfMatch(target.DeviceID, cascadeID, target.Token)
 				d.mu.Lock()
 				delete(d.endRetryAfter, endKey)
 				delete(d.endFailCount, endKey)
@@ -1606,7 +2209,7 @@ func (d *LiveActivityDispatcher) sendEndWithDismissDelay(ctx context.Context, ca
 					"attempts", fc,
 					"err", err,
 				)
-				d.client.Store().RemoveLiveActivityToken(target.DeviceID, cascadeID)
+				d.client.Store().RemoveLiveActivityTokenIfMatch(target.DeviceID, cascadeID, target.Token)
 				return
 			}
 			d.endFailCount[endKey] = fc
@@ -1624,7 +2227,7 @@ func (d *LiveActivityDispatcher) sendEndWithDismissDelay(ctx context.Context, ca
 				"err", err,
 			)
 		} else {
-			d.client.Store().RemoveLiveActivityToken(target.DeviceID, cascadeID)
+			d.client.Store().RemoveLiveActivityTokenIfMatch(target.DeviceID, cascadeID, target.Token)
 			d.mu.Lock()
 			delete(d.endRetryAfter, endKey)
 			delete(d.endFailCount, endKey)
@@ -1654,13 +2257,296 @@ func (d *LiveActivityDispatcher) sendEndWithDismissDelay(ctx context.Context, ca
 	wg.Wait()
 }
 
-// CleanupStaleTracks evicts old in-memory throttle records.
+// ScheduleReconcileLateUpdateToken coalesces asynchronous late-token reconciliation per (deviceID, cascadeID)
+// under a bounded concurrency cap so repeated POST /api/v1/device/push-token bursts cannot fan out unbounded goroutines.
+func (d *LiveActivityDispatcher) ScheduleReconcileLateUpdateToken(
+	baseCtx context.Context,
+	deviceID, cascadeID, token string,
+	fetchDetails func(context.Context, string) (*proxy.TrajectoryDetails, error),
+	hasPendingImmediate func(string) bool,
+) {
+	deviceID = strings.TrimSpace(deviceID)
+	cascadeID = strings.TrimSpace(cascadeID)
+	token = strings.TrimSpace(token)
+	if !d.IsActive() || deviceID == "" || cascadeID == "" || token == "" {
+		return
+	}
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+
+	key := deviceID + "\x00" + cascadeID
+	reconcileCtx, cancel := context.WithTimeout(baseCtx, 15*time.Second)
+
+	d.reconcileMu.Lock()
+	if d.reconcileCancel == nil {
+		d.reconcileCancel = make(map[string]context.CancelFunc)
+	}
+	if d.reconcileGen == nil {
+		d.reconcileGen = make(map[string]uint64)
+	}
+	if d.reconcileSem == nil {
+		d.reconcileSem = make(chan struct{}, maxLiveActivityReconcileConcurrency)
+	}
+	if prevCancel := d.reconcileCancel[key]; prevCancel != nil {
+		prevCancel()
+	}
+	d.reconcileSeq++
+	gen := d.reconcileSeq
+	d.reconcileGen[key] = gen
+	d.reconcileCancel[key] = cancel
+	sem := d.reconcileSem
+	d.reconcileMu.Unlock()
+
+	go func() {
+		defer func() {
+			cancel()
+			d.reconcileMu.Lock()
+			if d.reconcileGen[key] == gen {
+				delete(d.reconcileCancel, key)
+				delete(d.reconcileGen, key)
+			}
+			d.reconcileMu.Unlock()
+		}()
+
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		case <-reconcileCtx.Done():
+			return
+		}
+
+		var wrappedFetch func(string) (*proxy.TrajectoryDetails, error)
+		if fetchDetails != nil {
+			wrappedFetch = func(id string) (*proxy.TrajectoryDetails, error) {
+				return fetchDetails(reconcileCtx, id)
+			}
+		}
+		d.ReconcileLateUpdateToken(reconcileCtx, deviceID, cascadeID, token, wrappedFetch, hasPendingImmediate)
+	}()
+}
+
+// ReconcileLateUpdateToken checks whether a newly registered live_activity_update token
+// belongs to a cascade that already finished (e.g. a delayed Push-to-Start token uploaded
+// after EndSession already skipped it). When confirmed terminal/idle for a non-foreground
+// device, it immediately sends an APNs "end" push to that single target and removes the stale token.
+func (d *LiveActivityDispatcher) ReconcileLateUpdateToken(
+	ctx context.Context,
+	deviceID, cascadeID, token string,
+	fetchDetails func(string) (*proxy.TrajectoryDetails, error),
+	hasPendingImmediate func(string) bool,
+) {
+	deviceID = strings.TrimSpace(deviceID)
+	cascadeID = strings.TrimSpace(cascadeID)
+	token = strings.TrimSpace(token)
+	if !d.IsActive() || deviceID == "" || cascadeID == "" || token == "" {
+		return
+	}
+
+	d.mu.Lock()
+	delay := d.reconcileLateTokenDelay
+	d.mu.Unlock()
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	} else if ctx.Err() != nil {
+		return
+	}
+
+	// Fast pre-check before touching upstream RPC or acquiring the cascade stripe lock:
+	// skip rotated/removed tokens, actively tracked cascades, foreground devices (which
+	// already reconcile Live Activities locally via syncWithConversations), and queued Turn-2 sends.
+	target, ok := d.client.Store().GetLiveActivityToken(deviceID, cascadeID)
+	if !ok || target.Token != token {
+		return
+	}
+
+	d.mu.Lock()
+	if _, active := d.tracks[cascadeID]; active {
+		d.mu.Unlock()
+		return
+	}
+	_, hasRetainedPre := d.retainedEnds[cascadeID]
+	activeDevCheck := d.activeDeviceCheck
+	d.mu.Unlock()
+
+	if activeDevCheck != nil && activeDevCheck(deviceID) {
+		return
+	}
+	if hasPendingImmediate != nil && hasPendingImmediate(cascadeID) {
+		return
+	}
+
+	// Fetch upstream trajectory details outside cascadeStripes so a slow upstream RPC
+	// never blocks SyncFromDetails / EndSession for other cascades sharing this stripe.
+	var (
+		details  *proxy.TrajectoryDetails
+		fetchErr error
+	)
+	if !hasRetainedPre && fetchDetails != nil {
+		details, fetchErr = fetchDetails(cascadeID)
+	}
+	if ctx.Err() != nil {
+		return
+	}
+
+	defer d.lockCascade(cascadeID)()
+
+	curTarget, curOK := d.client.Store().GetLiveActivityToken(deviceID, cascadeID)
+	if !curOK || curTarget.Token != token {
+		return
+	}
+
+	d.mu.Lock()
+	if _, active := d.tracks[cascadeID]; active {
+		d.mu.Unlock()
+		return
+	}
+	ret, hasRetained := d.retainedEnds[cascadeID]
+	meta, hasEndedMeta := d.endedMeta[cascadeID]
+	activeDevCheck = d.activeDeviceCheck
+	now := d.nowFunc()
+	d.mu.Unlock()
+
+	if activeDevCheck != nil && activeDevCheck(deviceID) {
+		return
+	}
+	if hasPendingImmediate != nil && hasPendingImmediate(cascadeID) {
+		return
+	}
+
+	// If this cascade is actively inside its completed/failed retention window, join the
+	// remaining window by pushing Stage-1 COMPLETED/FAILED update to this late-reporting device
+	// instead of ending it prematurely; the shared retention timer or read-sync will end it.
+	if hasRetained && ret != nil && now.Before(ret.expiresAt) {
+		staleAt := ret.expiresAt.Add(liveActivityRetentionStaleGrace)
+		d.sendRetainedUpdateToTargets(ctx, []APNsLiveActivityTarget{curTarget}, cascadeID, ret.title, ret.finalStatus, ret.stepCount, now, staleAt)
+		return
+	}
+
+	var (
+		shouldEnd   bool
+		title       string
+		finalStatus string
+		stepCount   int
+	)
+
+	if fetchErr == nil && details != nil {
+		st := BuildContentState(details, now)
+		inProg, _ := IsCascadeInProgressWithSignals(details, CascadeProgressSignals{
+			HasRunningSubagents: details.HasRunningSubagents,
+		})
+		if !isTerminalLiveActivityStatus(st.Status) || inProg {
+			return
+		}
+		shouldEnd = true
+		title = details.Title
+		finalStatus = st.Status
+		stepCount = details.TotalSteps
+	} else {
+		if hasEndedMeta &&
+			!meta.endedAt.IsZero() &&
+			now.Sub(meta.endedAt) >= 0 &&
+			now.Sub(meta.endedAt) < liveActivityLateEndHubFallbackTTL {
+			shouldEnd = true
+			title = meta.title
+			finalStatus = meta.finalStatus
+			stepCount = meta.stepCount
+		} else {
+			return
+		}
+	}
+
+	if !shouldEnd {
+		return
+	}
+
+	slog.Info("[APNs] Reconciling late Live Activity update token for completed cascade",
+		"device_id", deviceID,
+		"cascade_id", shortID(cascadeID),
+		"status", finalStatus,
+	)
+	d.sendEndToSingleTarget(ctx, curTarget, cascadeID, title, finalStatus, stepCount, now, 0, false)
+}
+
+func (d *LiveActivityDispatcher) sendEndToSingleTarget(
+	ctx context.Context,
+	target APNsLiveActivityTarget,
+	cascadeID, title, finalStatus string,
+	stepCount int,
+	now time.Time,
+	dismissDelay time.Duration,
+	quiet bool,
+) {
+	title = SanitizePushText(title)
+	if isLiveActivityUntitledTitle(title) {
+		title = "Multigravity Agent"
+	}
+	if stepCount < 1 {
+		stepCount = 1
+	}
+	if strings.TrimSpace(finalStatus) == "" {
+		finalStatus = "COMPLETED"
+	}
+
+	convTitle := truncateString(title, 40)
+	if d.Redact() {
+		convTitle = msgRedactedSessionTitleFor(target.Lang)
+	}
+	finalState := LiveActivityContentState{
+		ConversationTitle: convTitle,
+		Status:            finalStatus,
+		StepCount:         stepCount,
+		LatestAction:      liveActivityEndSummary(target.Lang, finalStatus, quiet),
+		RunningTaskCount:  0,
+		RunningTasks:      []LiveActivityTaskSnapshot{},
+		HasPendingAction:  false,
+		LastUpdated:       float64(now.Unix()),
+	}
+	req := APNsLiveActivityRequest{
+		Event:         "end",
+		Priority:      10,
+		Timestamp:     now.Unix(),
+		DismissalDate: now.Add(dismissDelay).Unix(),
+		CollapseID:    liveActivityCollapseID(cascadeID),
+		ContentState:  finalState,
+	}
+	if err := d.client.SendLiveActivity(ctx, target, req); err != nil {
+		if errors.Is(err, errAPNsTokenUnregistered) {
+			d.client.Store().RemoveLiveActivityTokenIfMatch(target.DeviceID, cascadeID, target.Token)
+			return
+		}
+		var rej *apnsRejectedError
+		if errors.As(err, &rej) && rej.IsNonRateLimitClientError() {
+			slog.Warn("[APNs] Late Live Activity end push permanently rejected; clearing stale token",
+				"device_id", target.DeviceID,
+				"cascade_id", shortID(cascadeID),
+				"err", err,
+			)
+			d.client.Store().RemoveLiveActivityTokenIfMatch(target.DeviceID, cascadeID, target.Token)
+			return
+		}
+		slog.Warn("[APNs] Late Live Activity end push failed; keeping token for later cleanup",
+			"device_id", target.DeviceID,
+			"cascade_id", shortID(cascadeID),
+			"err", err,
+		)
+		return
+	}
+	d.client.Store().RemoveLiveActivityTokenIfMatch(target.DeviceID, cascadeID, target.Token)
+}
+
+// CleanupStaleTracks evicts old in-memory throttle records and prunes expired persisted activity tokens.
 func (d *LiveActivityDispatcher) CleanupStaleTracks(maxAge time.Duration) {
 	if d == nil {
 		return
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	now := d.nowFunc()
 	for cid, tr := range d.tracks {
 		ref := tr.lastSentAt
@@ -1671,10 +2557,27 @@ func (d *LiveActivityDispatcher) CleanupStaleTracks(maxAge time.Duration) {
 			delete(d.tracks, cid)
 		}
 	}
+	for cid, ret := range d.retainedEnds {
+		if ret == nil || now.Sub(ret.expiresAt) > maxAge {
+			if ret != nil && ret.timer != nil {
+				ret.timer.Stop()
+			}
+			delete(d.retainedEnds, cid)
+			if m, exists := d.members[cid]; exists && m.retainedCompleted {
+				delete(d.members, cid)
+			}
+		}
+	}
 	for cid, ended := range d.endedAt {
 		if now.Sub(ended) > maxAge {
 			delete(d.endedAt, cid)
 			delete(d.endSeq, cid)
+			delete(d.endedMeta, cid)
+		}
+	}
+	for cid, meta := range d.endedMeta {
+		if now.Sub(meta.endedAt) > maxAge {
+			delete(d.endedMeta, cid)
 		}
 	}
 	for cid, loggedAt := range d.desktopMuteLoggedAt {
@@ -1687,6 +2590,12 @@ func (d *LiveActivityDispatcher) CleanupStaleTracks(maxAge time.Duration) {
 			delete(d.endRetryAfter, k)
 			delete(d.endFailCount, k)
 		}
+	}
+	client := d.client
+	d.mu.Unlock()
+
+	if client != nil && client.Store() != nil {
+		client.Store().PruneExpiredActivityTokens()
 	}
 }
 

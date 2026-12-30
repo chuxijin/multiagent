@@ -104,6 +104,20 @@ func TestSwarmTextNeedsTranslation(t *testing.T) {
 		{"@coordinator", "zh-Hans", false},
 		{"NotificationActionReceiver.kt", "zh-Hans", false},
 		{"git status --short", "zh-Hans", false},
+		{"swarm add monitor", "zh-Hans", false},
+		{"swarm add audit-tunnel", "zh-Hans", false},
+		{"swarm add bugs-cockpit", "zh-Hans", false},
+		{"swarm add perf-scan", "zh-Hans", false},
+		{"swarm models", "zh-Hans", false},
+		{"swarm status", "zh-Hans", false},
+		{"swarm kill worker-1", "zh-Hans", false},
+		{"verifier-core", "zh-Hans", false},
+		{"http-sec-fixer", "zh-Hans", false},
+		{"worker", "zh-Hans", false},
+		{"integrator", "zh-Hans", false},
+		{"web", "zh-Hans", false},
+		{"Swarm status overview", "zh-Hans", true},
+		{"Working", "zh-Hans", true},
 		{"Android iOS Parity & Settings UX", "en-US", false},
 		{"QA", "zh-Hans", false},
 		{"ตรวจสอบสิทธิ์ของเกตเวย์และสถานะการเชื่อมต่อ", "th", false},
@@ -193,6 +207,7 @@ func TestSwarmSnapshotTranslation_EndToEndAndETag(t *testing.T) {
 	}
 
 	p := NewProxy(inspector.NewInspector(time.Second))
+	t.Cleanup(p.Shutdown)
 	var modelCalls atomic.Int32
 	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
 		modelCalls.Add(1)
@@ -343,6 +358,7 @@ func TestSwarmSnapshotTranslation_EndToEndAndETag(t *testing.T) {
 func TestAIAssistTranslate_SwarmBoardGate(t *testing.T) {
 	t.Setenv("MULTIGRAVITY_DATA_DIR", t.TempDir())
 	p := &Proxy{}
+	t.Cleanup(p.Shutdown)
 	calls := 0
 	p.lsModelResponseHook = func(ctx context.Context, prompt, modelEnum string) (string, error) {
 		calls++

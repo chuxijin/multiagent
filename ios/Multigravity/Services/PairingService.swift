@@ -597,7 +597,10 @@ public final class PairingService: Sendable {
         case 502, 520, 521, 522, 523, 524:
             return (true, false)
         case 429:
-            return (snippet.contains("tunnel_busy"), false)
+            let isRelayBusy = snippet.contains("tunnel_busy")
+                || snippet.contains("tunnel_ip_busy")
+                || snippet.contains("tunnel_rate_limited")
+            return (isRelayBusy, false)
         default:
             return (false, false)
         }
@@ -765,6 +768,22 @@ public final class PairingService: Sendable {
             
             let decoded = try JSONDecoder().decode(PairResp.self, from: data)
             
+            // Always verify pinned QR gateway public key whenever present (both encrypted relay and LAN pairing)
+            // to prevent LAN MITM E2EE public-key substitution or silent E2EE downgrade.
+            let pinnedPub = info.e2eePubKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasPinnedPub = (pinnedPub?.isEmpty == false)
+            if hasPinnedPub {
+                guard let pinnedRaw = pinnedPub,
+                      let pinnedBytes = E2EECrypto.decodeBase64Flexible(pinnedRaw),
+                      pinnedBytes.count == 65,
+                      let respPub = decoded.e2ee_gateway_pub?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      let respBytes = E2EECrypto.decodeBase64Flexible(respPub),
+                      respBytes.count == 65,
+                      pinnedBytes == respBytes else {
+                    throw PairingError.serverRejected("E2EE gateway public key mismatch")
+                }
+            }
+
             // Derive per-device E2EE key in memory first so we store it strictly under the target profile's namespace
             // without ever overwriting another gateway profile's credentials.
             var derivedE2EEKeyB64: String? = nil
@@ -772,18 +791,10 @@ public final class PairingService: Sendable {
                let saltB64 = decoded.e2ee_salt, !saltB64.isEmpty,
                let shared = try? E2EECrypto.sharedSecret(privateKey: activePairPriv, peerPubB64: gwPub),
                let salt = E2EECrypto.decodeBase64Flexible(saltB64), !salt.isEmpty {
-                if useEncryptedPair,
-                   let pinnedPub = info.e2eePubKey?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !pinnedPub.isEmpty,
-                   let pinnedBytes = E2EECrypto.decodeBase64Flexible(pinnedPub),
-                   let respBytes = E2EECrypto.decodeBase64Flexible(gwPub),
-                   pinnedBytes != respBytes {
-                    throw PairingError.serverRejected("E2EE gateway public key mismatch")
-                }
                 let devKey = E2EECrypto.deriveDeviceKey(sharedSecret: shared, salt: salt, deviceID: decoded.device_id)
                 derivedE2EEKeyB64 = E2EECrypto.base64URLEncode(devKey)
             }
-            if useEncryptedPair && derivedE2EEKeyB64 == nil {
+            if (useEncryptedPair || hasPinnedPub) && derivedE2EEKeyB64 == nil {
                 throw PairingError.serverRejected("E2EE key derivation failed")
             }
 
@@ -791,7 +802,10 @@ public final class PairingService: Sendable {
                 .nilIfEmpty
                 ?? GatewayProfileStore.deriveGatewayId(fromE2EEPubKeyB64: decoded.e2ee_gateway_pub ?? info.e2eePubKey)
             let resolvedGatewayName = decoded.gateway_name?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
-            let resolvedPlatform = decoded.platform ?? decoded.os ?? info.platform ?? info.os
+            let resolvedPlatform = ConnectionRoutePolicy.resolvedGatewayPlatform(
+                os: decoded.os ?? info.os,
+                platform: decoded.platform ?? info.platform
+            )
             let hasE2EEKey = (derivedE2EEKeyB64 != nil)
             
             // Classify endpoints and persist profile on MainActor
@@ -917,8 +931,25 @@ public final class PairingService: Sendable {
 
                 ActivityManager.shared.startRemoteTokenObservers()
                 PushNotificationManager.shared.syncAllTokensIfPaired(force: true)
+                let pairEpoch = GatewayRuntimeState.shared.epoch
                 Task {
+                    // Let the newly mounted root NavigationStack settle past its initial layout pass
+                    // before presenting the system notification permission prompt (whose scene
+                    // deactivation can collide with SwiftUI's NavigationRequestObserver).
+                    try? await Task.sleep(nanoseconds: 550_000_000)
+                    guard !Task.isCancelled,
+                          GatewayRuntimeState.shared.epoch == pairEpoch,
+                          AppSettings.shared.isPaired,
+                          !AppSettings.shared.isDemoMode else {
+                        return
+                    }
                     await PushNotificationManager.shared.refreshAuthorizationStatus()
+                    guard !Task.isCancelled,
+                          GatewayRuntimeState.shared.epoch == pairEpoch,
+                          AppSettings.shared.isPaired,
+                          !AppSettings.shared.isDemoMode else {
+                        return
+                    }
                     if PushNotificationManager.shared.authorizationStatus == .notDetermined {
                         _ = await PushNotificationManager.shared.requestAuthorizationAndRegister()
                     }

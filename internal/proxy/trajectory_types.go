@@ -560,6 +560,7 @@ type CascadeMessagesResponse struct {
 	Messages           []CascadeMessageItem   `json:"messages"`
 	TurnOutline        []TurnOutlineItem      `json:"turnOutline,omitempty"`
 	QueuedMessages      []QueuedMessageItem    `json:"queuedMessages"`
+	ScheduledMessages   []ScheduledPromptItem  `json:"scheduledMessages,omitempty"`
 	QueueMode           string                 `json:"queueMode,omitempty"`
 	ManagedQueueEnabled bool                   `json:"managedQueueEnabled"`
 	DeliveryStrategy    string                 `json:"deliveryStrategy,omitempty"`
@@ -883,6 +884,18 @@ type TrajectoryDiffStats struct {
 	Deletions int `json:"deletions,omitempty"`
 }
 
+type TrajectoryStepRenderAgentRef struct {
+	ConversationID string `json:"conversationId,omitempty"`
+	Title          string `json:"title,omitempty"`
+	Subtitle       string `json:"subtitle,omitempty"`
+	LogURI         string `json:"logUri,omitempty"`
+}
+
+type TrajectoryStepRenderStepBlock struct {
+	RenderInfo *TrajectoryStepRenderInfo `json:"renderInfo,omitempty"`
+	Status     string                    `json:"status,omitempty"`
+}
+
 type TrajectoryTitlePart struct {
 	Text string `json:"text,omitempty"`
 	File *struct {
@@ -899,11 +912,7 @@ type TrajectoryTitlePart struct {
 		Label   string `json:"label,omitempty"`
 		Tooltip string `json:"tooltip,omitempty"`
 	} `json:"badge,omitempty"`
-	Agent *struct {
-		ConversationID string `json:"conversationId,omitempty"`
-		Title          string `json:"title,omitempty"`
-		Subtitle       string `json:"subtitle,omitempty"`
-	} `json:"agent,omitempty"`
+	Agent *TrajectoryStepRenderAgentRef `json:"agent,omitempty"`
 }
 
 type TrajectoryContentBlock struct {
@@ -915,6 +924,8 @@ type TrajectoryContentBlock struct {
 		Output        string `json:"output,omitempty"`
 		NumLinesAbove int    `json:"numLinesAbove,omitempty"`
 	} `json:"terminal,omitempty"`
+	Agent *TrajectoryStepRenderAgentRef  `json:"agent,omitempty"`
+	Step  *TrajectoryStepRenderStepBlock `json:"step,omitempty"`
 }
 
 type TrajectoryStepRenderInfo struct {
@@ -1382,6 +1393,7 @@ type TrajectoryDetails struct {
 	AllMessages             []CascadeMessageItem   `json:"allMessages"`
 	TurnOutline             []TurnOutlineItem      `json:"-"`
 	QueuedMessages          []QueuedMessageItem    `json:"queuedMessages"`
+	ScheduledMessages       []ScheduledPromptItem  `json:"scheduledMessages,omitempty"`
 	RunningTasks            []RunningTaskItem      `json:"runningTasks,omitempty"`
 	Subagents               []SubagentItem         `json:"subagents,omitempty"`
 	HasRunningSubagents     bool                   `json:"hasRunningSubagents,omitempty"`
@@ -1389,6 +1401,7 @@ type TrajectoryDetails struct {
 	SubagentRole            string                 `json:"subagentRole,omitempty"`
 	SubagentModel           string                 `json:"subagentModel,omitempty"`
 	BranchOrigin            *SideQuestionOrigin    `json:"branchOrigin,omitempty"`
+	StandalonePromoted      bool                   `json:"-"`
 	SideQuestions           []SideQuestionCardItem `json:"sideQuestions,omitempty"`
 	ActiveModel             string                 `json:"activeModel,omitempty"`
 	ActiveModelName         string                 `json:"activeModelName,omitempty"`

@@ -6,6 +6,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -120,6 +121,7 @@ import com.antigravity.mobile.ui.viewmodel.StatusQuickFilter
 import com.antigravity.mobile.ui.viewmodel.WorkspaceFilter
 import com.antigravity.mobile.ui.viewmodel.WorkspaceFilterOption
 import com.antigravity.mobile.ui.viewmodel.WorkspaceSection
+import com.antigravity.mobile.ui.viewmodel.formatConversationDeleteConfirmBody
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 
@@ -134,6 +136,8 @@ internal fun ArchivedConversationsModalDialog(
     val haptic = rememberHaptic()
     var activeTab by remember { mutableIntStateOf(0) } // 0 = 会话, 1 = 项目
     var archivedSearchQuery by remember { mutableStateOf("") }
+    var pendingDeleteItem by remember { mutableStateOf<ConversationItem?>(null) }
+    val archivedSwipeCoordinator = remember { SwipedConversationCoordinator() }
     val archivedConversations by viewModel.archivedConversations.collectAsStateWithLifecycle()
     val archivedProjects by viewModel.archivedProjects.collectAsStateWithLifecycle()
     val isLoadingArchivedProjects by viewModel.isLoadingArchivedProjects.collectAsStateWithLifecycle()
@@ -144,6 +148,10 @@ internal fun ArchivedConversationsModalDialog(
 
     LaunchedEffect(Unit) {
         viewModel.loadArchivedProjects()
+    }
+
+    LaunchedEffect(activeTab, archivedSearchQuery) {
+        archivedSwipeCoordinator.closeAll()
     }
 
     LaunchedEffect(archivedSearchQuery, usesServerArchivedPagination) {
@@ -192,7 +200,12 @@ internal fun ArchivedConversationsModalDialog(
                     },
                     color = colors.textPrimary,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
+                    fontSize = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 8.dp)
                 )
                 IconButton(
                     onClick = onDismiss,
@@ -233,7 +246,7 @@ internal fun ArchivedConversationsModalDialog(
                                     activeTab = idx
                                     if (idx == 1) viewModel.loadArchivedProjects()
                                 }
-                                .padding(vertical = 6.dp),
+                                .padding(horizontal = 6.dp, vertical = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -326,6 +339,8 @@ internal fun ArchivedConversationsModalDialog(
                                             color = colors.textPrimary.copy(alpha = 0.82f),
                                             fontSize = 11.5.sp,
                                             fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier
                                                 .clip(CircleShape)
                                                 .background(colors.surfaceVariant)
@@ -362,64 +377,29 @@ internal fun ArchivedConversationsModalDialog(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(filteredArchived, key = { it.id }, contentType = { "archived_row" }) { item ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(colors.background)
-                                        .border(0.6.dp, colors.border, RoundedCornerShape(10.dp))
-                                        .clickable {
-                                            onDismiss()
-                                            onSelectConversation(
-                                                item.id,
-                                                item.displayTitle,
-                                                false,
-                                                false,
-                                                item.status,
-                                                item.lastModifiedTime
-                                            )
-                                        }
-                                        .padding(horizontal = 11.dp, vertical = 9.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                        Text(
-                                            text = item.displayTitle,
-                                            color = colors.textPrimary,
-                                            fontSize = 13.5.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                SwipeableArchivedConversationRow(
+                                    item = item,
+                                    swipeCoordinator = archivedSwipeCoordinator,
+                                    onOpen = {
+                                        onDismiss()
+                                        onSelectConversation(
+                                            item.id,
+                                            item.displayTitle,
+                                            false,
+                                            false,
+                                            item.status,
+                                            item.lastModifiedTime
                                         )
-                                        val meta = buildString {
-                                            append(if (item.isPureChat) "独立会话".loc else item.workspaceName)
-                                            val rel = item.relativeTimeString
-                                            if (rel.isNotBlank()) append(" · $rel")
-                                        }
-                                        Text(
-                                            text = meta,
-                                            color = colors.textSecondary,
-                                            fontSize = 11.5.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                    },
+                                    onUnarchive = {
+                                        haptic.light()
+                                        archivedSwipeCoordinator.closeAll()
+                                        viewModel.toggleArchiveConversation(item.id)
+                                    },
+                                    onRequestDelete = {
+                                        pendingDeleteItem = item
                                     }
-                                    Text(
-                                        text = "取消归档".loc,
-                                        color = colors.textPrimary.copy(alpha = 0.82f),
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        modifier = Modifier
-                                            .clip(CircleShape)
-                                            .background(colors.surfaceVariant)
-                                            .clickable {
-                                                haptic.light()
-                                                viewModel.toggleArchiveConversation(item.id)
-                                            }
-                                            .padding(horizontal = 9.dp, vertical = 4.5.dp)
-                                    )
-                                }
+                                )
                             }
                             if (archivedHasMore || isLoadingArchivedPage) {
                                 item(key = "archived_modal_load_more") {
@@ -453,6 +433,324 @@ internal fun ArchivedConversationsModalDialog(
             }
         }
     )
+
+    pendingDeleteItem?.let { target ->
+        val deleteImpact = viewModel.deleteCascadeImpact(target.id)
+        val deleteMessage = formatConversationDeleteConfirmBody(deleteImpact)
+        AlertDialog(
+            onDismissRequest = { pendingDeleteItem = null },
+            title = { Text("确认删除此会话吗？".loc, color = colors.textPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    deleteMessage,
+                    color = if (deleteImpact.hasSideBranches) colors.textPrimary else colors.textSecondary
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        viewModel.deleteConversation(target.id)
+                        pendingDeleteItem = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = colors.accentRed)
+                ) {
+                    Text("删除".loc)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteItem = null }) {
+                    Text("取消".loc, color = colors.textSecondary)
+                }
+            },
+            containerColor = colors.surface
+        )
+    }
+}
+
+private class ArchivedSwipeAnimHolder {
+    var animJob: kotlinx.coroutines.Job? = null
+    var activeTarget: Float? = null
+}
+
+@Composable
+private fun SwipeableArchivedConversationRow(
+    item: ConversationItem,
+    swipeCoordinator: SwipedConversationCoordinator,
+    onOpen: () -> Unit,
+    onUnarchive: () -> Unit,
+    onRequestDelete: () -> Unit
+) {
+    val colors = AntigravityTheme.colors
+    val density = LocalDensity.current
+    val coroutineScope = rememberCoroutineScope()
+    val haptic = rememberHaptic()
+    val rowShape = RoundedCornerShape(10.dp)
+    val trailingWidthDp = 64.dp
+    val actionCircleSize = 36.dp
+    val actionIconSize = 18.dp
+    val maxRightRevealPx = with(density) { trailingWidthDp.toPx() }
+    val offsetPxState = remember { mutableFloatStateOf(0f) }
+    val animHolder = remember { ArchivedSwipeAnimHolder() }
+
+    fun animateOffsetTo(target: Float) {
+        if (animHolder.activeTarget == target && animHolder.animJob?.isActive == true) {
+            return
+        }
+        animHolder.animJob?.cancel()
+        animHolder.activeTarget = target
+        animHolder.animJob = coroutineScope.launch {
+            try {
+                animate(
+                    initialValue = offsetPxState.floatValue,
+                    targetValue = target,
+                    animationSpec = spring(stiffness = Spring.StiffnessMediumLow)
+                ) { value, _ ->
+                    offsetPxState.floatValue = value
+                }
+            } finally {
+                if (animHolder.activeTarget == target) {
+                    animHolder.activeTarget = null
+                }
+            }
+        }
+    }
+
+    LaunchedEffect(swipeCoordinator, item.id) {
+        snapshotFlow { swipeCoordinator.openConversationId == item.id }
+            .distinctUntilChanged()
+            .collect { isOpen ->
+                if (!isOpen && offsetPxState.floatValue != 0f) {
+                    animateOffsetTo(0f)
+                }
+            }
+    }
+
+    val showDeleteAction by remember {
+        derivedStateOf { offsetPxState.floatValue < -0.5f }
+    }
+    val swipeIsRtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val swipeDirSign = if (swipeIsRtl) -1f else 1f
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(rowShape),
+        contentAlignment = Alignment.Center
+    ) {
+        if (showDeleteAction) {
+            Box(
+                modifier = Modifier.matchParentSize(),
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(trailingWidthDp)
+                        .fillMaxHeight(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(actionCircleSize)
+                            .clip(CircleShape)
+                            .background(colors.accentRed)
+                            .clickable {
+                                haptic.medium()
+                                swipeCoordinator.closeIfMatching(item.id)
+                                animateOffsetTo(0f)
+                                onRequestDelete()
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Delete,
+                            contentDescription = "删除".loc,
+                            tint = Color.White,
+                            modifier = Modifier.size(actionIconSize)
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    translationX = offsetPxState.floatValue * swipeDirSign
+                }
+                .pointerInput(item.id, maxRightRevealPx, swipeIsRtl) {
+                    fun PointerInputChange.containerPosition(): Offset =
+                        Offset(position.x + offsetPxState.floatValue * swipeDirSign, position.y)
+
+                    val horizontalSlopPx = computeSwipeHorizontalSlopPx(viewConfiguration.touchSlop, density.density)
+                    val verticalSlopPx = viewConfiguration.touchSlop
+
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        val downPos = down.containerPosition()
+                        val startOffsetPx = offsetPxState.floatValue
+                        val (minOffsetPx, maxOffsetPx) = resolveConversationSwipeDragBounds(
+                            startOffsetPx = startOffsetPx,
+                            canPin = false,
+                            maxLeftRevealPx = 0f,
+                            maxRightRevealPx = maxRightRevealPx
+                        )
+                        val velocityTracker = VelocityTracker()
+                        velocityTracker.addPosition(down.uptimeMillis, downPos)
+
+                        var locked = false
+                        var lockOriginX = downPos.x
+                        var initialClamped = startOffsetPx
+
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                            if (!change.pressed || change.isConsumed) {
+                                return@awaitEachGesture
+                            }
+                            val curPos = change.containerPosition()
+                            velocityTracker.addPosition(change.uptimeMillis, curPos)
+                            val totalDx = (curPos.x - downPos.x) * swipeDirSign
+                            val totalDy = curPos.y - downPos.y
+                            when (
+                                classifySwipeDirectionLock(
+                                    totalDx = totalDx,
+                                    totalDy = totalDy,
+                                    horizontalSlopPx = horizontalSlopPx,
+                                    verticalSlopPx = verticalSlopPx,
+                                    canSwipeRight = maxOffsetPx > startOffsetPx + 0.5f,
+                                    canSwipeLeft = minOffsetPx < startOffsetPx - 0.5f
+                                )
+                            ) {
+                                SwipeDirectionLock.LOCK_HORIZONTAL -> {
+                                    locked = true
+                                    val rawDx = curPos.x - downPos.x
+                                    lockOriginX = downPos.x + sign(rawDx) * horizontalSlopPx
+                                    initialClamped = (startOffsetPx + (curPos.x - lockOriginX) * swipeDirSign)
+                                        .coerceIn(minOffsetPx, maxOffsetPx)
+                                    change.consume()
+                                    break
+                                }
+                                SwipeDirectionLock.YIELD_VERTICAL -> return@awaitEachGesture
+                                SwipeDirectionLock.UNDECIDED -> Unit
+                            }
+                        }
+
+                        if (!locked) return@awaitEachGesture
+
+                        animHolder.animJob?.cancel()
+                        animHolder.activeTarget = null
+                        swipeCoordinator.closeOtherThan(item.id)
+                        var latestTargetOffset = initialClamped
+                        offsetPxState.floatValue = initialClamped
+
+                        var cancelled = false
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                if (change == null) {
+                                    cancelled = true
+                                    break
+                                }
+                                if (!change.pressed) {
+                                    change.consume()
+                                    break
+                                }
+                                val curPos = change.containerPosition()
+                                velocityTracker.addPosition(change.uptimeMillis, curPos)
+                                val clamped = (startOffsetPx + (curPos.x - lockOriginX) * swipeDirSign)
+                                    .coerceIn(minOffsetPx, maxOffsetPx)
+                                latestTargetOffset = clamped
+                                change.consume()
+                                offsetPxState.floatValue = clamped
+                            }
+                        } catch (e: CancellationException) {
+                            cancelled = true
+                            throw e
+                        } finally {
+                            val velocityX = if (cancelled) 0f else velocityTracker.calculateVelocity().x * swipeDirSign
+                            val targetOffset = resolveConversationSwipeTargetOffset(
+                                startOffsetPx = startOffsetPx,
+                                currentOffsetPx = latestTargetOffset,
+                                velocityPxPerSec = velocityX,
+                                canPin = false,
+                                maxLeftRevealPx = 0f,
+                                maxRightRevealPx = maxRightRevealPx,
+                                density = density.density
+                            )
+                            val wasClosed = abs(startOffsetPx) <= 1f
+                            if (targetOffset != 0f) {
+                                if (wasClosed) {
+                                    haptic.light()
+                                }
+                                swipeCoordinator.setOpen(item.id)
+                            } else {
+                                swipeCoordinator.closeIfMatching(item.id)
+                            }
+                            animateOffsetTo(targetOffset)
+                        }
+                    }
+                }
+                .clip(rowShape)
+                .background(colors.background)
+                .border(0.6.dp, colors.border, rowShape)
+                .clickable {
+                    if (offsetPxState.floatValue != 0f) {
+                        swipeCoordinator.closeIfMatching(item.id)
+                        animateOffsetTo(0f)
+                    } else {
+                        onOpen()
+                    }
+                }
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    text = item.displayTitle,
+                    color = colors.textPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val meta = buildString {
+                    append(if (item.isPureChat) "独立会话".loc else item.workspaceName)
+                    val rel = item.relativeTimeString
+                    if (rel.isNotBlank()) append(" · $rel")
+                }
+                Text(
+                    text = meta,
+                    color = colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                text = "取消归档".loc,
+                color = colors.textPrimary.copy(alpha = 0.82f),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(colors.surfaceVariant)
+                    .clickable {
+                        if (offsetPxState.floatValue != 0f) {
+                            swipeCoordinator.closeIfMatching(item.id)
+                            animateOffsetTo(0f)
+                        } else {
+                            onUnarchive()
+                        }
+                    }
+                    .padding(horizontal = 9.dp, vertical = 4.5.dp)
+            )
+        }
+    }
 }
 
 @Composable
@@ -480,22 +778,20 @@ internal fun ConversationListQuotaHeaderSlot(
     selectedQuotaBucketFlow: kotlinx.coroutines.flow.StateFlow<com.antigravity.mobile.data.model.QuotaBucketKind>,
     showWeeklyPaceCursorFlow: kotlinx.coroutines.flow.StateFlow<Boolean>,
     linkSnapshot: com.antigravity.mobile.data.service.LinkSnapshot?,
-    showHomeStatusFilterBar: Boolean,
-    groupConversationsByWorkspace: Boolean,
-    showConversationBranchBadge: Boolean,
+    showActiveHostAsHomeTitle: Boolean,
     onQuotaTap: () -> Unit,
-    onToggleStatusFilterBar: () -> Unit,
-    onToggleGrouping: () -> Unit,
-    onToggleBranchBadge: () -> Unit
+    onToggleShowActiveHostAsHomeTitle: () -> Unit,
+    onToggleWeeklyPaceCursor: () -> Unit
 ) {
     val quotaData by quotaDataFlow.collectAsStateWithLifecycle()
     val selectedQuotaBucket by selectedQuotaBucketFlow.collectAsStateWithLifecycle()
     val showWeeklyPaceCursor by showWeeklyPaceCursorFlow.collectAsStateWithLifecycle()
     val acc = quotaData?.currentAccount ?: return
     if (acc.resolvedQuotaDisplay(selectedQuotaBucket) == null) return
+
     val colors = AntigravityTheme.colors
     val haptic = rememberHaptic()
-    var quickFilterMenuExpanded by remember { mutableStateOf(false) }
+    var quickSettingsMenuExpanded by remember { mutableStateOf(false) }
 
     Box(modifier = Modifier.fillMaxWidth()) {
         QuotaStatusBar(
@@ -503,7 +799,7 @@ internal fun ConversationListQuotaHeaderSlot(
             onTap = onQuotaTap,
             onLongPress = {
                 haptic.medium()
-                quickFilterMenuExpanded = true
+                quickSettingsMenuExpanded = true
             },
             selectedBucket = selectedQuotaBucket,
             showPaceCursor = showWeeklyPaceCursor,
@@ -512,16 +808,124 @@ internal fun ConversationListQuotaHeaderSlot(
                 .fillMaxWidth()
                 .padding(top = 6.dp)
         )
+
         DropdownMenu(
-            expanded = quickFilterMenuExpanded,
-            onDismissRequest = { quickFilterMenuExpanded = false },
+            expanded = quickSettingsMenuExpanded,
+            onDismissRequest = { quickSettingsMenuExpanded = false },
             containerColor = colors.surface,
             shape = RoundedCornerShape(12.dp)
         ) {
             DropdownMenuItem(
                 text = {
                     Text(
-                        text = "列表分组".loc,
+                        text = "首页大标题显示当前主机名".loc,
+                        color = if (showActiveHostAsHomeTitle) colors.accentIndigo else colors.textPrimary,
+                        fontWeight = if (showActiveHostAsHomeTitle) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 14.sp
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (showActiveHostAsHomeTitle) Icons.Default.Check else Icons.Default.WebAsset,
+                        contentDescription = null,
+                        tint = if (showActiveHostAsHomeTitle) colors.accentIndigo else colors.textSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                },
+                onClick = {
+                    quickSettingsMenuExpanded = false
+                    onToggleShowActiveHostAsHomeTitle()
+                }
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "配额条匀速刻度针".loc,
+                        color = if (showWeeklyPaceCursor) colors.accentIndigo else colors.textPrimary,
+                        fontWeight = if (showWeeklyPaceCursor) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 14.sp
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (showWeeklyPaceCursor) Icons.Default.Check else Icons.Default.Speed,
+                        contentDescription = null,
+                        tint = if (showWeeklyPaceCursor) colors.accentIndigo else colors.textSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                },
+                onClick = {
+                    quickSettingsMenuExpanded = false
+                    onToggleWeeklyPaceCursor()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+internal fun HomeQuickViewMenuButton(
+    groupConversationsByWorkspace: Boolean,
+    conversationGroupBy: com.antigravity.mobile.data.service.ConversationGroupBy = if (groupConversationsByWorkspace) com.antigravity.mobile.data.service.ConversationGroupBy.PROJECT else com.antigravity.mobile.data.service.ConversationGroupBy.NONE,
+    showHomeStatusFilterBar: Boolean,
+    showConversationBranchBadge: Boolean,
+    cardIconWorkspaceFilterEnabled: Boolean,
+    showFloatingQuickNewChatButton: Boolean,
+    archivedCount: Int,
+    onToggleGrouping: () -> Unit,
+    onToggleStatusFilterBar: () -> Unit,
+    onToggleBranchBadge: () -> Unit,
+    onToggleCardIconWorkspaceFilter: () -> Unit,
+    onToggleFloatingQuickNewChat: () -> Unit,
+    onOpenArchived: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = AntigravityTheme.colors
+    val haptic = rememberHaptic()
+    var menuExpanded by remember { mutableStateOf(false) }
+    val hasActiveOption = groupConversationsByWorkspace || showHomeStatusFilterBar || showConversationBranchBadge || showFloatingQuickNewChatButton
+    val archivedLabel = if (archivedCount > 0) "${"已归档".loc} ($archivedCount)" else "已归档".loc
+
+    Box(modifier = modifier) {
+        Box(
+            modifier = Modifier
+                .size(48.dp)
+                .clip(CircleShape)
+                .background(colors.surface)
+                .border(
+                    width = 0.8.dp,
+                    color = if (hasActiveOption) colors.accentIndigo.copy(alpha = 0.35f) else colors.border,
+                    shape = CircleShape
+                )
+                .clickable {
+                    haptic.light()
+                    menuExpanded = true
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Default.FilterList,
+                contentDescription = "列表展示".loc,
+                tint = if (hasActiveOption) colors.accentIndigo else colors.textSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        DropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false },
+            containerColor = colors.surface,
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            DropdownMenuItem(
+                text = {
+                    val label = if (groupConversationsByWorkspace && conversationGroupBy != com.antigravity.mobile.data.service.ConversationGroupBy.PROJECT) {
+                        "${"列表分组".loc} · ${conversationGroupBy.displayName}"
+                    } else {
+                        "列表分组".loc
+                    }
+                    Text(
+                        text = label,
                         color = if (groupConversationsByWorkspace) colors.accentIndigo else colors.textPrimary,
                         fontWeight = if (groupConversationsByWorkspace) FontWeight.SemiBold else FontWeight.Normal,
                         fontSize = 14.sp
@@ -536,7 +940,7 @@ internal fun ConversationListQuotaHeaderSlot(
                     )
                 },
                 onClick = {
-                    quickFilterMenuExpanded = false
+                    menuExpanded = false
                     onToggleGrouping()
                 }
             )
@@ -558,7 +962,7 @@ internal fun ConversationListQuotaHeaderSlot(
                     )
                 },
                 onClick = {
-                    quickFilterMenuExpanded = false
+                    menuExpanded = false
                     onToggleStatusFilterBar()
                 }
             )
@@ -580,8 +984,84 @@ internal fun ConversationListQuotaHeaderSlot(
                     )
                 },
                 onClick = {
-                    quickFilterMenuExpanded = false
+                    menuExpanded = false
                     onToggleBranchBadge()
+                }
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "项目聚合".loc,
+                        color = if (cardIconWorkspaceFilterEnabled) colors.accentIndigo else colors.textPrimary,
+                        fontWeight = if (cardIconWorkspaceFilterEnabled) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 14.sp
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (cardIconWorkspaceFilterEnabled) Icons.Default.Check else Icons.Default.FolderSpecial,
+                        contentDescription = null,
+                        tint = if (cardIconWorkspaceFilterEnabled) colors.accentIndigo else colors.textSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onToggleCardIconWorkspaceFilter()
+                }
+            )
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border,
+                modifier = Modifier.padding(vertical = 2.dp)
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = "快捷新建按钮".loc,
+                        color = if (showFloatingQuickNewChatButton) colors.accentIndigo else colors.textPrimary,
+                        fontWeight = if (showFloatingQuickNewChatButton) FontWeight.SemiBold else FontWeight.Normal,
+                        fontSize = 14.sp
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (showFloatingQuickNewChatButton) Icons.Default.Check else Icons.Default.AddCircleOutline,
+                        contentDescription = null,
+                        tint = if (showFloatingQuickNewChatButton) colors.accentIndigo else colors.textSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onToggleFloatingQuickNewChat()
+                }
+            )
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = colors.border,
+                modifier = Modifier.padding(vertical = 2.dp)
+            )
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        text = archivedLabel,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.Normal,
+                        fontSize = 14.sp
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Inventory2,
+                        contentDescription = null,
+                        tint = colors.textSecondary,
+                        modifier = Modifier.size(17.dp)
+                    )
+                },
+                onClick = {
+                    menuExpanded = false
+                    onOpenArchived()
                 }
             )
         }

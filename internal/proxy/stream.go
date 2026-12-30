@@ -60,6 +60,7 @@ type StreamUpdatePayload struct {
 	Messages                []CascadeMessageItem   `json:"messages,omitempty"`
 	TurnOutline             []TurnOutlineItem      `json:"turnOutline,omitempty"`
 	QueuedMessages          []QueuedMessageItem    `json:"queuedMessages"`
+	ScheduledMessages       []ScheduledPromptItem  `json:"scheduledMessages,omitempty"`
 	QueueMode               string                 `json:"queueMode,omitempty"`
 	ManagedQueueEnabled     bool                   `json:"managedQueueEnabled"`
 	DeliveryStrategy        string                 `json:"deliveryStrategy,omitempty"`
@@ -294,6 +295,21 @@ func (p *StreamUpdatePayload) FingerprintWithStepLightHashes(stepLightHashes []u
 		b = append(b, ':')
 		b = strconv.AppendInt(b, int64(len(qm.Media)), 10)
 	}
+	b = append(b, "|sched:"...)
+	b = strconv.AppendInt(b, int64(len(p.ScheduledMessages)), 10)
+	for i := range p.ScheduledMessages {
+		sm := &p.ScheduledMessages[i]
+		b = append(b, ';')
+		b = append(b, sm.ID...)
+		b = append(b, ':')
+		b = append(b, sm.Status...)
+		b = append(b, ':')
+		b = strconv.AppendInt(b, sm.DeliverAtMs, 10)
+		b = append(b, ':')
+		b = strconv.AppendInt(b, sm.UpdatedAtMs, 10)
+		b = append(b, ':')
+		b = append(b, sm.ErrorCode...)
+	}
 
 	// tasksKey
 	b = append(b, ':')
@@ -466,6 +482,8 @@ func (p *StreamUpdatePayload) FingerprintWithStepLightHashes(stepLightHashes []u
 		b = strconv.AppendInt(b, int64(p.GuestShare.GuestTurnCount), 10)
 		b = append(b, ':')
 		b = strconv.AppendInt(b, int64(p.GuestShare.ActiveConns), 10)
+		b = append(b, ':')
+		b = append(b, p.GuestShare.ExpiresAt...)
 	}
 	if len(p.CIRuns) > 0 {
 		b = append(b, "|ci:"...)
@@ -646,12 +664,28 @@ func hashStepLight(s *TrajectoryStep) uint64 {
 		h.num(len(ri.Title))
 		h.num(len(ri.Markdown))
 		h.num(len(ri.TitleParts))
+		for j := range ri.TitleParts {
+			if tp := &ri.TitleParts[j]; tp.Agent != nil {
+				h.str(tp.Agent.ConversationID)
+				h.str(tp.Agent.Title)
+			}
+		}
 		h.num(len(ri.ContentBlocks))
 		for j := range ri.ContentBlocks {
 			cb := &ri.ContentBlocks[j]
 			if cb.Terminal != nil {
 				h.num(len(cb.Terminal.Output))
 				h.num(len(cb.Terminal.Command))
+			}
+			if cb.Agent != nil {
+				h.str(cb.Agent.ConversationID)
+				h.str(cb.Agent.Title)
+			}
+			if cb.Step != nil {
+				h.str(cb.Step.Status)
+				if cb.Step.RenderInfo != nil {
+					h.num(len(cb.Step.RenderInfo.ContentBlocks))
+				}
 			}
 			h.num(len(cb.Markdown))
 		}
@@ -667,6 +701,58 @@ func hashStepLight(s *TrajectoryStep) uint64 {
 	if s.InvokeSubagent != nil {
 		h.num(len(s.InvokeSubagent.Subagents))
 		h.num(len(s.InvokeSubagent.Results))
+	}
+	if s.McpTool != nil {
+		h.u8(1)
+		h.str(s.McpTool.ServerName)
+		h.str(s.McpTool.ToolName)
+		h.num(len(s.McpTool.ResultString))
+		if s.McpTool.AppView != nil {
+			h.str(s.McpTool.AppView.ResourceURI)
+			h.num(len(s.McpTool.AppView.CallToolResultJSON))
+		}
+	}
+	if s.TaskBoundary != nil {
+		h.u8(1)
+		h.str(s.TaskBoundary.TaskName)
+		h.str(s.TaskBoundary.TaskStatus)
+		h.num(len(s.TaskBoundary.TaskSummary))
+		h.str(s.TaskBoundary.Mode)
+	}
+	if s.CaptureBrowserScreenshot != nil {
+		h.u8(1)
+		h.str(s.CaptureBrowserScreenshot.ScreenshotURI)
+		h.num(len(s.CaptureBrowserScreenshot.ImageBase64))
+		h.str(s.CaptureBrowserScreenshot.URL)
+	}
+	if s.AskQuestion != nil {
+		h.u8(1)
+		h.num(len(s.AskQuestion.Questions))
+		for i := range s.AskQuestion.Questions {
+			h.num(len(s.AskQuestion.Questions[i].SelectedOptionIDs))
+			h.num(len(s.AskQuestion.Questions[i].WriteInResponse))
+		}
+	}
+	if len(s.CompletedInteractions) > 0 {
+		h.num(len(s.CompletedInteractions))
+		for i := range s.CompletedInteractions {
+			ci := &s.CompletedInteractions[i]
+			if ci.Response != nil {
+				h.num(ci.Response.StepIndex)
+				if ci.Response.AskQuestion != nil {
+					h.num(len(ci.Response.AskQuestion.Responses))
+				}
+			}
+		}
+	}
+	if s.Checkpoint != nil {
+		h.u8(1)
+		h.num(len(s.Checkpoint.SessionSummary))
+		h.num(len(s.Checkpoint.CodeChangeSummary))
+		h.flag(s.Checkpoint.ModelSummarizationFailed)
+	}
+	if s.SuggestedResponses != nil {
+		h.num(len(s.SuggestedResponses.Suggestions))
 	}
 	return uint64(h)
 }
@@ -954,6 +1040,9 @@ func (p *Proxy) HandleCascadeStream(w http.ResponseWriter, r *http.Request) {
 	deltaState := streamDeltaState{deltaVersion: deltaVersion}
 
 	streamDeviceID := p.resolveDeviceID(r)
+	if isGuest && guestShare != nil && streamDeviceID == "" {
+		streamDeviceID = guestShare.GuestDeviceID
+	}
 	sanitizeWebSocketHeaders(r)
 
 	clientConn, err := streamUpgrader.Upgrade(w, r, nil)
@@ -1156,6 +1245,12 @@ func (p *Proxy) HandleCascadeStream(w http.ResponseWriter, r *http.Request) {
 						})
 					default:
 						if firstFetchErrCount == 1 {
+							initDesktopModel := snap.desktopModel
+							initDesktopModelName := snap.desktopModelName
+							if isGuest {
+								initDesktopModel = ""
+								initDesktopModelName = ""
+							}
 							emitErr = emitJSON(StreamUpdatePayload{
 								Type:                   "init",
 								Rev:                    connStreamRev,
@@ -1163,8 +1258,8 @@ func (p *Proxy) HandleCascadeStream(w http.ResponseWriter, r *http.Request) {
 								Title:                  streamTitle,
 								Status:                 "CASCADE_RUN_STATUS_IDLE",
 								Error:                  safeErr,
-								DesktopActiveModel:     snap.desktopModel,
-								DesktopActiveModelName: snap.desktopModelName,
+								DesktopActiveModel:     initDesktopModel,
+								DesktopActiveModelName: initDesktopModelName,
 							})
 						}
 					}
@@ -1219,6 +1314,7 @@ func (p *Proxy) HandleCascadeStream(w http.ResponseWriter, r *http.Request) {
 			Messages:                slicedMessages,
 			TurnOutline:             details.TurnOutline,
 			QueuedMessages:          details.QueuedMessages,
+			ScheduledMessages:       details.ScheduledMessages,
 			QueueMode:               snap.queueMode,
 			ManagedQueueEnabled:     snap.managedQueueEnabled,
 			DeliveryStrategy:        snap.deliveryStrategy,
@@ -1354,6 +1450,10 @@ func (p *Proxy) HandleCascadeStream(w http.ResponseWriter, r *http.Request) {
 
 		if (firstPush && !resumedFromRev) || stepsOffsetShifted {
 			payload.Type = "init"
+		}
+
+		if len(payload.Messages) > 0 {
+			payload.Messages = compactMessagesForMobileWire(payload.Messages, defaultMobileWireBudgetBytes)
 		}
 
 		fp := payload.FingerprintWithStepLightHashes(stepLightHashesWindow)

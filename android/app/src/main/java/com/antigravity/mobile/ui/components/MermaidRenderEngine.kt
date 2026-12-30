@@ -30,6 +30,8 @@ import com.antigravity.mobile.ui.util.WebViewSafety
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -75,6 +77,8 @@ object MermaidRenderEngine {
     private const val MIN_ENTRY_BYTES = 1024
     private const val MAX_BITMAP_SIDE_PX = 2048
     private const val MAX_BITMAP_BYTES = 12 * 1024 * 1024
+    private const val VISUAL_STATE_FALLBACK_MS = 220L
+    internal const val WEBVIEW_IDLE_RELEASE_MS = 25_000L
 
     private data class CacheEntry(
         val sourceCode: String,
@@ -98,6 +102,9 @@ object MermaidRenderEngine {
 
     private val inFlight = ConcurrentHashMap<String, CompletableDeferred<MermaidRenderOutcome>>()
     private val renderMutex = Mutex()
+    private val idleReleaseLock = Any()
+    @Volatile
+    private var idleReleaseJob: Job? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val requestSeq = AtomicLong(1L)
 
@@ -119,6 +126,7 @@ object MermaidRenderEngine {
     )
 
     private val pendingRenders = ConcurrentHashMap<Long, CompletableDeferred<JsRenderResult>>()
+    private val pendingBitmapCaptures = ConcurrentHashMap<Long, CompletableDeferred<Bitmap?>>()
 
     internal fun bucketWidthDp(widthDp: Float): Int =
         ((widthDp.coerceIn(220f, 960f) / 32f).roundToInt() * 32).coerceAtLeast(224)
@@ -161,15 +169,46 @@ object MermaidRenderEngine {
         }
     }
 
+    internal fun canReleaseIdleWebView(
+        hasWebView: Boolean,
+        inFlightCount: Int,
+        pendingRenderCount: Int
+    ): Boolean = hasWebView && inFlightCount == 0 && pendingRenderCount == 0
+
+    private fun cancelIdleWebViewRelease() {
+        synchronized(idleReleaseLock) {
+            idleReleaseJob?.cancel()
+            idleReleaseJob = null
+        }
+    }
+
+    private fun scheduleIdleWebViewReleaseIfNeeded() {
+        if (webView == null) return
+        synchronized(idleReleaseLock) {
+            idleReleaseJob?.cancel()
+            idleReleaseJob = MultigravityApplication.appScope.launch(Dispatchers.Default) {
+                delay(WEBVIEW_IDLE_RELEASE_MS)
+                releaseIdleWebViewIfUnused()
+            }
+        }
+    }
+
     private fun releaseIdleWebViewAsync() {
+        cancelIdleWebViewRelease()
         if (webView == null) return
         MultigravityApplication.appScope.launch(Dispatchers.Default) {
-            renderMutex.withLock {
-                if (webView == null || inFlight.isNotEmpty() || pendingRenders.isNotEmpty()) return@withLock
-                withContext(Dispatchers.Main) {
-                    if (webView != null && inFlight.isEmpty() && pendingRenders.isEmpty()) {
-                        resetRendererOnMain()
-                    }
+            releaseIdleWebViewIfUnused()
+        }
+    }
+
+    private suspend fun releaseIdleWebViewIfUnused() {
+        renderMutex.withLock {
+            if (!canReleaseIdleWebView(webView != null, inFlight.size, pendingRenders.size)) {
+                return@withLock
+            }
+            withContext(Dispatchers.Main) {
+                if (canReleaseIdleWebView(webView != null, inFlight.size, pendingRenders.size)) {
+                    resetRendererOnMain()
                 }
             }
         }
@@ -189,41 +228,46 @@ object MermaidRenderEngine {
         cachedOutcome(code, isDark, bucketW)?.let { return it }
 
         val key = cacheKey(code, isDark, bucketW)
-        return KaTeXRenderEngine.runSingleFlight(
-            inFlight = inFlight,
-            key = key,
-            fallbackOnCancel = MermaidRenderOutcome.FallbackToInlineWebView
-        ) {
-            try {
-                renderMutex.withLock {
-                    cachedOutcome(code, isDark, bucketW)?.let { return@withLock it }
-                    val crashGenBefore = rendererCrashGen.get()
-                    renderSingleDiagram(
-                        context = context,
-                        code = code,
-                        isDark = isDark,
-                        widthDp = bucketW,
-                        density = density.coerceIn(1f, 3.5f)
-                    ).also { res ->
-                        if (rendererCrashGen.get() == crashGenBefore) {
-                            when (res) {
-                                is MermaidRenderOutcome.Success -> {
-                                    cache.put(key, CacheEntry(code, res.diagram, null))
+        cancelIdleWebViewRelease()
+        return try {
+            KaTeXRenderEngine.runSingleFlight(
+                inFlight = inFlight,
+                key = key,
+                fallbackOnCancel = MermaidRenderOutcome.FallbackToInlineWebView
+            ) {
+                try {
+                    renderMutex.withLock {
+                        cachedOutcome(code, isDark, bucketW)?.let { return@withLock it }
+                        val crashGenBefore = rendererCrashGen.get()
+                        renderSingleDiagram(
+                            context = context,
+                            code = code,
+                            isDark = isDark,
+                            widthDp = bucketW,
+                            density = density.coerceIn(1f, 3.5f)
+                        ).also { res ->
+                            if (rendererCrashGen.get() == crashGenBefore) {
+                                when (res) {
+                                    is MermaidRenderOutcome.Success -> {
+                                        cache.put(key, CacheEntry(code, res.diagram, null))
+                                    }
+                                    is MermaidRenderOutcome.SyntaxError -> {
+                                        cache.put(key, CacheEntry(code, null, res.message))
+                                    }
+                                    MermaidRenderOutcome.FallbackToInlineWebView -> Unit
                                 }
-                                is MermaidRenderOutcome.SyntaxError -> {
-                                    cache.put(key, CacheEntry(code, null, res.message))
-                                }
-                                MermaidRenderOutcome.FallbackToInlineWebView -> Unit
                             }
                         }
                     }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (t: Throwable) {
+                    DiagnosticLogStore.recordError(TAG, "Offscreen Mermaid render failed", t)
+                    MermaidRenderOutcome.FallbackToInlineWebView
                 }
-            } catch (ce: CancellationException) {
-                throw ce
-            } catch (t: Throwable) {
-                DiagnosticLogStore.recordError(TAG, "Offscreen Mermaid render failed", t)
-                MermaidRenderOutcome.FallbackToInlineWebView
             }
+        } finally {
+            scheduleIdleWebViewReleaseIfNeeded()
         }
     }
 
@@ -253,6 +297,7 @@ object MermaidRenderEngine {
     }
 
     private fun resetRendererOnMain() {
+        cancelIdleWebViewRelease()
         rendererCrashGen.incrementAndGet()
         val oldWebView = webView
         val oldContainer = hostContainer
@@ -267,6 +312,11 @@ object MermaidRenderEngine {
         pendingRenders.clear()
         for (deferred in pendingSnapshot) {
             deferred.complete(JsRenderResult(false, 0f, 0f, null))
+        }
+        val pendingCaptures = pendingBitmapCaptures.values.toList()
+        pendingBitmapCaptures.clear()
+        for (capture in pendingCaptures) {
+            capture.complete(null)
         }
 
         if (oldWebView != null) {
@@ -392,7 +442,11 @@ object MermaidRenderEngine {
                                 "Offscreen Mermaid WebView render process gone (didCrash=${detail?.didCrash()})",
                                 null
                             )
-                            resetRendererOnMain()
+                            if (view == null || view === webView) {
+                                resetRendererOnMain()
+                            } else {
+                                WebViewSafety.releaseSafeWebView(view, listOf("AndroidBridge"), clearTouchListener = false)
+                            }
                             return true
                         }
                     }
@@ -400,7 +454,7 @@ object MermaidRenderEngine {
 
                 val decor = runCatching { hostActivity?.window?.decorView as? ViewGroup }.getOrNull()
                 if (decor != null) {
-                    val container = FrameLayout(hostActivity!!).apply {
+                    val container = FrameLayout(appCtx).apply {
                         alpha = 0f
                         isClickable = false
                         isFocusable = false
@@ -498,40 +552,50 @@ object MermaidRenderEngine {
         }
 
         val bitmapDeferred = CompletableDeferred<Bitmap?>()
-        withContext(Dispatchers.Main) {
-            if (wv !== webView) {
-                bitmapDeferred.complete(null)
-                return@withContext
-            }
-            resizeOffscreenHostOnMain(wv, targetPxW, targetPxH)
-            val captureAction = Runnable {
+        pendingBitmapCaptures[reqId] = bitmapDeferred
+        val captureOnce = java.util.concurrent.atomic.AtomicBoolean(false)
+        var captureAction: Runnable? = null
+        val rawBitmap = try {
+            withContext(Dispatchers.Main) {
                 if (wv !== webView) {
                     bitmapDeferred.complete(null)
-                    return@Runnable
+                    return@withContext
                 }
-                try {
-                    val bmp = Bitmap.createBitmap(targetPxW, targetPxH, Bitmap.Config.ARGB_8888)
-                    val canvas = Canvas(bmp)
-                    wv.scrollTo(0, 0)
-                    wv.draw(canvas)
-                    bitmapDeferred.complete(bmp)
-                } catch (_: Throwable) {
-                    bitmapDeferred.complete(null)
-                }
-            }
-            try {
-                wv.postVisualStateCallback(reqId, object : WebView.VisualStateCallback() {
-                    override fun onComplete(requestId: Long) {
-                        mainHandler.postDelayed(captureAction, 24L)
+                resizeOffscreenHostOnMain(wv, targetPxW, targetPxH)
+                val action = Runnable {
+                    if (!captureOnce.compareAndSet(false, true)) return@Runnable
+                    if (wv !== webView) {
+                        bitmapDeferred.complete(null)
+                        return@Runnable
                     }
-                })
-            } catch (_: Throwable) {
-                mainHandler.postDelayed(captureAction, 48L)
+                    try {
+                        val bmp = Bitmap.createBitmap(targetPxW, targetPxH, Bitmap.Config.ARGB_8888)
+                        val canvas = Canvas(bmp)
+                        wv.scrollTo(0, 0)
+                        wv.draw(canvas)
+                        bitmapDeferred.complete(bmp)
+                    } catch (_: Throwable) {
+                        bitmapDeferred.complete(null)
+                    }
+                }
+                captureAction = action
+                mainHandler.postDelayed(action, VISUAL_STATE_FALLBACK_MS)
+                try {
+                    wv.postVisualStateCallback(reqId, object : WebView.VisualStateCallback() {
+                        override fun onComplete(requestId: Long) {
+                            mainHandler.postDelayed(action, 24L)
+                        }
+                    })
+                } catch (_: Throwable) {
+                    mainHandler.postDelayed(action, 48L)
+                }
             }
-        }
 
-        val rawBitmap = withTimeoutOrNull(3000L) { bitmapDeferred.await() }
-            ?: return MermaidRenderOutcome.FallbackToInlineWebView
+            withTimeoutOrNull(3000L) { bitmapDeferred.await() }
+        } finally {
+            pendingBitmapCaptures.remove(reqId)
+            captureAction?.let { mainHandler.removeCallbacks(it) }
+        } ?: return MermaidRenderOutcome.FallbackToInlineWebView
 
         val hasVisiblePixels = withContext(Dispatchers.Default) {
             hasNonTransparentPixels(rawBitmap)

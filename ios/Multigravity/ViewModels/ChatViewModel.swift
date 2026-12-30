@@ -453,7 +453,7 @@ public final class ChatViewModel {
             return incoming
         }
         return incoming.filter { msg in
-            if let idx = msg.effectiveStepIndex ?? extractStepIndex(from: msg.id) {
+            if let idx = msg.effectiveStepIndex ?? extractStepIndex(from: msg.id) ?? msg.stepPlan?.anchorStepIndex {
                 return idx < floor
             }
             return true
@@ -922,6 +922,7 @@ public final class ChatViewModel {
     public var pendingInteraction: PendingInteraction? = nil
     public var isSubmittingInteraction: Bool = false
     public var queuedMessages: [QueuedMessageItem] = []
+    public var scheduledMessages: [ScheduledPromptItem] = []
     public var queueDeliveryMode: String = "merge"
     public var serverManagedQueueEnabled: Bool? = nil
     public var serverMessageDeliveryStrategy: String? = nil
@@ -1030,6 +1031,11 @@ public final class ChatViewModel {
     public var isLoadingMentions: Bool = false
     public var showMentionPicker: Bool = false
     public var mentionQuery: String = ""
+    /// 外接键盘在 `/` 或 `@` 浮层中的当前高亮行（默认 nil 保持纯触屏零视觉噪音，按方向键出现淡靛蓝高亮；直接按 Tab/Return 默认确认索引 0）
+    public var slashHighlightedIndex: Int? = nil
+    public var mentionHighlightedIndex: Int? = nil
+    /// 硬件键盘发送快捷键（`UIKeyCommand` / `pressesBegan`）共享去重时间戳，防双发
+    @ObservationIgnored public var lastHardwareSendTriggerTime: TimeInterval = 0
     /// 通过长按 `+` 手动打开的 @ 引用浮窗，输入光标或文本变化不应意外关闭。
     @ObservationIgnored public var isMentionPickerManual: Bool = false
     /// 用户主动点关闭后，对当前正在编辑的 `@xxx` 片段保持静音，避免继续敲字时反复弹回。
@@ -1219,6 +1225,26 @@ public final class ChatViewModel {
     
     public var isUnreadOnEntry: Bool = false
     public var initialConversationStatus: ConversationItem.ConversationStatus? = nil
+    /// True when local cached messages are known from the list summary to be behind the server
+    /// (newer `stepCount` or conversation just finished running) until the first live WS/HTTP frame lands.
+    public var isEntryCacheKnownStale: Bool = false
+    /// Incremented immediately after the first live WS or HTTP snapshot finishes updating `messages`.
+    public var liveSyncCompletedTick: Int = 0
+    @ObservationIgnored var hasDeliveredFirstLiveSyncTick: Bool = false
+    @ObservationIgnored var expectedStepCountOnEntry: Int = 0
+
+    func recordEntrySnapshot(isLagging: Bool, isForegroundFetch: Bool) {
+        if isLagging {
+            isEntryCacheKnownStale = true
+            return
+        }
+        if isEntryCacheKnownStale { isEntryCacheKnownStale = false }
+        if !hasDeliveredFirstLiveSyncTick || isForegroundFetch {
+            hasDeliveredFirstLiveSyncTick = true
+            liveSyncCompletedTick &+= 1
+        }
+    }
+
     /// True while showing cached messages before the first live server snapshot confirms freshness.
     public var isShowingCachedMessages: Bool = false
     /// True while fetching live updates on top of cached messages (drives subtle animated sync pill).
@@ -1737,6 +1763,7 @@ public final class ChatViewModel {
         cacheManager: CacheManager? = nil,
         isUnread: Bool = false,
         conversationStatus: ConversationItem.ConversationStatus? = nil,
+        expectedStepCount: Int = 0,
         initialBranchOrigin: SideQuestionOrigin? = nil
     ) {
         self.cascadeId = cascadeId
@@ -1747,6 +1774,7 @@ public final class ChatViewModel {
         self.isNewConversation = isNewConversation
         self.isUnreadOnEntry = isUnread
         self.initialConversationStatus = conversationStatus
+        self.expectedStepCountOnEntry = expectedStepCount
         self.branchOrigin = initialBranchOrigin
         let resolvedApiClient = apiClient ?? .shared
         let resolvedSettings = settings ?? .shared
@@ -1843,7 +1871,7 @@ public final class ChatViewModel {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard let coldCached = await resolvedCacheManager.loadSessionAsync(for: cascadeId) else { return }
-                guard self.cascadeId == cascadeId,
+                guard self.cascadeId == cascadeId, !self.hasDeliveredFirstLiveSyncTick,
                       self.messages.allSatisfy({ $0.id.hasPrefix("optimistic-") }) else { return }
                 self.applyCachedSessionSnapshot(coldCached, cascadeId: cascadeId, resolvedCacheManager: resolvedCacheManager)
                 if !self.hasUserManuallySelectedModel, !self.hasResolvedSessionModel, let cfg = coldCached.cascadeConfigRaw {

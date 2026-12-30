@@ -61,6 +61,12 @@ func (p *Proxy) handleEngineLaunch(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	if engine == "codex" && engineConnected(engine) {
+		writeJSONResponse(w, http.StatusOK, engineLaunchResponse{
+			Engine: engine, Connected: true, Message: "Codex app-server is already connected",
+		})
+		return
+	}
 	if err := launchDesktopEngine(engine); err != nil {
 		writeJSONResponse(w, http.StatusBadGateway, engineLaunchResponse{Engine: engine, Error: err.Error()})
 		return

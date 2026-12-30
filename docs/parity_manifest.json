@@ -90,6 +90,22 @@
       "ios": "supported",
       "android": "supported"
     },
+    "/api/v1/cockpit/quota-warmup": {
+      "category": "cockpit",
+      "desktop_web": "supported",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Opt-in 5h rolling quota auto-warmup config and status (default disabled)."
+    },
+    "/api/v1/cockpit/quota-warmup/trigger": {
+      "category": "cockpit",
+      "desktop_web": "supported",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Manual on-demand 5h quota warmup test trigger."
+    },
     "/api/v1/cockpit/claim-banked-reset": {
       "category": "cockpit",
       "desktop_web": "native_upstream",
@@ -1180,6 +1196,14 @@
       "ios": "exempt",
       "android": "exempt",
       "note": "WebSocket Connect-RPC multiplexer injected exclusively into Desktop Web to multiplex Subscribe*/Watch*/*Stream RPCs over one connection."
+    },
+    "/gateway/scheduled-prompts": {
+      "category": "composer",
+      "desktop_web": "exempt",
+      "web_pwa": "supported",
+      "ios": "supported",
+      "android": "supported",
+      "note": "Gateway-persisted one-shot scheduled prompts inside existing conversations (CRUD, send-now, 20m host-sleep grace window, and Errors triage integration) across Web PWA, iOS, and Android; Desktop Web schedules via Web PWA or native upstream automations."
     },
     "/gateway/search/code": {
       "category": "search",

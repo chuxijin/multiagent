@@ -39,7 +39,18 @@ type contextKey string
 const (
 	// DeviceContextKey is the context key for the authenticated PairedDevice.
 	DeviceContextKey contextKey = "auth_device"
+	// TokenSourceContextKey records which credential channel authenticated the request.
+	TokenSourceContextKey contextKey = "auth_token_source"
 )
+
+// TokenSourceFromContext returns the TokenSource that authenticated the request, if any.
+func TokenSourceFromContext(ctx context.Context) TokenSource {
+	if ctx == nil {
+		return TokenSourceNone
+	}
+	src, _ := ctx.Value(TokenSourceContextKey).(TokenSource)
+	return src
+}
 
 // TokenSource identifies where an authentication token was extracted from.
 type TokenSource int
@@ -341,27 +352,7 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 
 		e2eeDevID := e2ee.DecryptedDeviceID(r.Context())
 		// Never grant implicit localhost/LAN admin trust when a scoped guest credential or guest route is used.
-		explicitGuestReq := strings.HasPrefix(e2eeDevID, GuestDevicePrefix) ||
-			strings.HasPrefix(BearerToken(r), GuestTokenPrefix) ||
-			strings.HasPrefix(r.URL.Path, "/gateway/guest/")
-		if !explicitGuestReq {
-			if c, err := r.Cookie(DeviceCookieName); err == nil && strings.HasPrefix(strings.TrimSpace(c.Value), GuestTokenPrefix) {
-				explicitGuestReq = true
-			}
-		}
-		if !explicitGuestReq && r.URL != nil {
-			if tok := strings.TrimSpace(r.URL.Query().Get("auth_token")); strings.HasPrefix(tok, GuestTokenPrefix) {
-				explicitGuestReq = true
-			} else if tok := strings.TrimSpace(r.URL.Query().Get("token")); strings.HasPrefix(tok, GuestTokenPrefix) {
-				explicitGuestReq = true
-			} else if tick := strings.TrimSpace(r.URL.Query().Get("ticket")); tick != "" {
-				if strings.HasPrefix(tick, GuestWSTicketPrefix) {
-					explicitGuestReq = true
-				} else if td, ok := store.PeekWSTicketDevice(tick); ok && strings.HasPrefix(td, GuestDevicePrefix) {
-					explicitGuestReq = true
-				}
-			}
-		}
+		explicitGuestReq := isExplicitGuestRequest(r, store)
 		// 1. Genuine Localhost access (no pairing required)
 		// Implicit (address-based) trust is only granted when Host/Origin look legitimate AND no
 		// reverse-proxy forwarding headers or E2EE outer envelope are present (CRIT-01, HIGH-01).
@@ -403,6 +394,7 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 		var device *PairedDevice
 		var guestShare *GuestShare
 		var guestStatusReason string
+		var authTokenSource TokenSource
 		var ok bool
 
 		// Hub inter-node token authentication (validated in constant time via Hub/NodeAgent callback).
@@ -512,6 +504,7 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 
 		if !ok || device == nil {
 			token, source := ExtractTokenWithSource(r)
+			authTokenSource = source
 			if token == "" {
 				auditWarn("AUTH_FAILURE", "reason", "missing_token", "ip", ExtractClientIP(r), "path", r.URL.Path)
 				writeAuthJSONError(w, r, http.StatusUnauthorized, "missing_token", "api.err.missing_token")
@@ -620,6 +613,9 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 				return
 			}
 			ctx := context.WithValue(r.Context(), DeviceContextKey, device)
+			if authTokenSource != TokenSourceNone {
+				ctx = context.WithValue(ctx, TokenSourceContextKey, authTokenSource)
+			}
 			ctx = context.WithValue(ctx, GuestShareContextKey, guestShare)
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
@@ -630,6 +626,9 @@ func AuthMiddlewareWithPolicy(store *AuthStore, next http.Handler, policy AuthPo
 
 		// Attach authenticated device to request context
 		ctx := context.WithValue(r.Context(), DeviceContextKey, device)
+		if authTokenSource != TokenSourceNone {
+			ctx = context.WithValue(ctx, TokenSourceContextKey, authTokenSource)
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
@@ -831,13 +830,25 @@ func MaxBytesMiddlewareFunc(limitForRequest func(*http.Request) int64, next http
 	})
 }
 
+func hasWebSocketUpgradeHeader(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	for _, v := range r.Header.Values("Upgrade") {
+		if strings.Contains(strings.ToLower(v), "websocket") {
+			return true
+		}
+	}
+	return false
+}
+
 // isWebSocketSignal reports whether r looks like a WebSocket upgrade request or targets a
 // gateway WebSocket route. Used ONLY for restrictive CSWSH Origin checks on cookie auth.
 func isWebSocketSignal(r *http.Request) bool {
 	if r == nil || r.URL == nil {
 		return false
 	}
-	return strings.Contains(strings.ToLower(r.Header.Get("Upgrade")), "websocket") ||
+	return hasWebSocketUpgradeHeader(r) ||
 		isWebSocketPath(r.URL.Path)
 }
 
@@ -856,7 +867,7 @@ func isWebSocketQueryAuthAllowed(r *http.Request) bool {
 		return true
 	}
 	return (strings.HasPrefix(path, "/gateway/sidecar-ui/") || isDevPreviewProxyPath(path)) &&
-		strings.Contains(strings.ToLower(r.Header.Get("Upgrade")), "websocket")
+		hasWebSocketUpgradeHeader(r)
 }
 
 // isRawFileQueryAuthAllowed reports whether r is a canonical GET/HEAD request to the raw file or
@@ -888,6 +899,55 @@ func isWebSocketPath(path string) bool {
 		path == "/gateway/terminal/stream" ||
 		path == "/gateway/audio/dictate" ||
 		path == "/gateway/cascade/stream"
+}
+
+// isExplicitGuestRequest reports whether r carries any scoped guest share context,
+// credential (Bearer, Cookie, query token, or WS ticket), or targets /gateway/guest/.
+// Used to prevent scoped guest credentials from ever falling back to implicit localhost/LAN admin trust.
+func isExplicitGuestRequest(r *http.Request, store *AuthStore) bool {
+	if r == nil {
+		return false
+	}
+	if _, isGuest := GuestShareFromContext(r.Context()); isGuest {
+		return true
+	}
+	if dev, ok := DeviceFromContext(r.Context()); ok && dev != nil {
+		if dev.Platform == "guest" || strings.HasPrefix(dev.DeviceID, GuestDevicePrefix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(e2ee.DecryptedDeviceID(r.Context()), GuestDevicePrefix) {
+		return true
+	}
+	if strings.HasPrefix(BearerToken(r), GuestTokenPrefix) {
+		return true
+	}
+	if r.URL != nil && strings.HasPrefix(r.URL.Path, "/gateway/guest/") {
+		return true
+	}
+	if c, err := r.Cookie(DeviceCookieName); err == nil && strings.HasPrefix(strings.TrimSpace(c.Value), GuestTokenPrefix) {
+		return true
+	}
+	if r.URL != nil && r.URL.RawQuery != "" {
+		q := r.URL.Query()
+		if tok := strings.TrimSpace(q.Get("auth_token")); strings.HasPrefix(tok, GuestTokenPrefix) {
+			return true
+		}
+		if tok := strings.TrimSpace(q.Get("token")); strings.HasPrefix(tok, GuestTokenPrefix) {
+			return true
+		}
+		if tick := strings.TrimSpace(q.Get("ticket")); tick != "" {
+			if strings.HasPrefix(tick, GuestWSTicketPrefix) {
+				return true
+			}
+			if store != nil {
+				if td, ok := store.PeekWSTicketDevice(tick); ok && strings.HasPrefix(td, GuestDevicePrefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // isGuestShareAllowedRequest enforces the hard endpoint + cascade_id allowlist for scoped guest share tokens.

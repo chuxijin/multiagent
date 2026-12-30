@@ -38,6 +38,7 @@ type ThreadStatus struct {
 // ThreadSummary is an entry returned by thread/list or thread/read.
 type ThreadSummary struct {
 	ID              string       `json:"id"`
+	Source          string       `json:"mgySource,omitempty"`
 	Preview         string       `json:"preview"`
 	Name            string       `json:"name"`
 	ProjectID       string       `json:"projectId,omitempty"`
@@ -217,7 +218,8 @@ type ModelInfo struct {
 
 // NotificationEvent is broadcast to subscribers whenever Codex emits a ServerNotification or ServerRequest.
 type NotificationEvent struct {
-	Method   string
-	ThreadID string
-	Params   json.RawMessage
+	Method   string          `json:"method"`
+	ThreadID string          `json:"threadId,omitempty"`
+	Source   string          `json:"source,omitempty"`
+	Params   json.RawMessage `json:"params,omitempty"`
 }

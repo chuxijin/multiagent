@@ -67,6 +67,10 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.text.*
 import androidx.compose.ui.text.font.FontFamily
@@ -87,12 +91,28 @@ internal val LocalAddQuoteFromEmbed = compositionLocalOf<((String) -> Unit)?> { 
 internal val LocalKnowledgeModeEnabled = compositionLocalOf { false }
 internal val LocalMarkdownSelectable = compositionLocalOf { true }
 internal val LocalMarkdownLongPress = compositionLocalOf<(() -> Unit)?> { null }
+internal val LocalMarkdownMessageMenuAction = compositionLocalOf<(() -> Unit)?> { null }
 internal val LocalInsideSelectionContainer = compositionLocalOf { false }
 internal val LocalMarkdownStreamingTail = compositionLocalOf { false }
-internal val LocalMarkdownAvailableWidthDp = compositionLocalOf<Float?> { null }
+internal val LocalMarkdownAvailableWidthDp = compositionLocalOf<() -> Float?> { { null } }
 internal val LocalMarkdownDetailsOwnerId = compositionLocalOf<String?> { null }
 internal val LocalMarkdownDetailsScopePath = compositionLocalOf { "" }
 internal val LocalMarkdownDetailsNestingDepth = compositionLocalOf { 0 }
+
+@Composable
+internal fun Modifier.markdownMessageMenuSemantics(): Modifier {
+    val action = LocalMarkdownMessageMenuAction.current ?: return this
+    if (LocalShareExport.current) return this
+    val menuLabel = "更多操作".loc
+    return this.semantics {
+        customActions = listOf(
+            CustomAccessibilityAction(menuLabel) {
+                action()
+                true
+            }
+        )
+    }
+}
 
 /**
  * Bounded in-memory LRU persistence for `<details>` disclosure state so user toggles survive
@@ -147,7 +167,8 @@ internal fun HeadingBlockView(
             colors = colors,
             baseFontSize = fontSize,
             baseFontWeight = FontWeight.Bold,
-            onPlanClick = onPlanClick
+            onPlanClick = onPlanClick,
+            isHeading = true
         )
     }
 }
@@ -204,7 +225,8 @@ internal fun CodeBlockView(
                     color = fileType.color,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.markdownMessageMenuSemantics()
                 )
             }
 
@@ -321,7 +343,9 @@ internal fun CodeBlockView(
                     fontSize = (12.5f * codeScale).sp,
                     fontFamily = FontFamily.Monospace,
                     lineHeight = (18f * codeScale).sp,
-                    modifier = Modifier.registerTextHit(codeLayoutRef),
+                    modifier = Modifier
+                        .registerTextHit(codeLayoutRef)
+                        .markdownMessageMenuSemantics(),
                     onTextLayout = { codeLayoutRef.value = it }
                 )
             }
@@ -565,7 +589,7 @@ internal fun BulletListBlockView(
     indents: List<Int> = emptyList()
 ) {
     val bodyScale = if (LocalShareExport.current) 1.0f else LocalMarkdownBodyScale.current
-    val parentAvailW = LocalMarkdownAvailableWidthDp.current
+    val parentAvailWProvider = LocalMarkdownAvailableWidthDp.current
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         items.forEachIndexed { idx, item ->
             val level = indents.getOrElse(idx) { 0 }.coerceIn(0, 4)
@@ -576,7 +600,9 @@ internal fun BulletListBlockView(
                 else -> "▪"
             }
             val startPadDp = level * 14f * bodyScale
-            val itemAvailW = parentAvailW?.let { (it - startPadDp - 22f).coerceAtLeast(120f) }
+            val itemAvailWProvider = remember(parentAvailWProvider, startPadDp) {
+                { parentAvailWProvider()?.let { (it - startPadDp - 22f).coerceAtLeast(120f) } }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -594,7 +620,7 @@ internal fun BulletListBlockView(
                     )
                 }
                 Box(modifier = Modifier.weight(1f)) {
-                    CompositionLocalProvider(LocalMarkdownAvailableWidthDp provides itemAvailW) {
+                    CompositionLocalProvider(LocalMarkdownAvailableWidthDp provides itemAvailWProvider) {
                         ParagraphBlockView(
                             text = parsed.content,
                             colors = colors,
@@ -615,8 +641,10 @@ internal fun OrderedListBlockView(
     onPlanClick: ((String, String) -> Unit)?
 ) {
     val bodyScale = if (LocalShareExport.current) 1.0f else LocalMarkdownBodyScale.current
-    val parentAvailW = LocalMarkdownAvailableWidthDp.current
-    val itemAvailW = parentAvailW?.let { (it - 28f).coerceAtLeast(120f) }
+    val parentAvailWProvider = LocalMarkdownAvailableWidthDp.current
+    val itemAvailWProvider = remember(parentAvailWProvider) {
+        { parentAvailWProvider()?.let { (it - 28f).coerceAtLeast(120f) } }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         items.forEachIndexed { idx, item ->
             val parsed = parseTaskListItem(item)
@@ -637,7 +665,7 @@ internal fun OrderedListBlockView(
                     )
                 }
                 Box(modifier = Modifier.weight(1f)) {
-                    CompositionLocalProvider(LocalMarkdownAvailableWidthDp provides itemAvailW) {
+                    CompositionLocalProvider(LocalMarkdownAvailableWidthDp provides itemAvailWProvider) {
                         ParagraphBlockView(
                             text = displayContent,
                             colors = colors,
@@ -715,7 +743,8 @@ internal fun AlertBlockView(
                         text = type.title,
                         color = accentColor,
                         fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.markdownMessageMenuSemantics()
                     )
                 }
             }
@@ -796,7 +825,7 @@ internal fun DetailsBlockView(
 ) {
     val isExport = LocalShareExport.current
     val bodyScale = if (isExport) 1.0f else LocalMarkdownBodyScale.current
-    val parentAvailW = LocalMarkdownAvailableWidthDp.current
+    val parentAvailWProvider = LocalMarkdownAvailableWidthDp.current
     val ownerId = LocalMarkdownDetailsOwnerId.current.orEmpty()
     val parentScope = LocalMarkdownDetailsScopePath.current
     val nestingDepth = LocalMarkdownDetailsNestingDepth.current
@@ -835,7 +864,9 @@ internal fun DetailsBlockView(
     )
 
     val shape = RoundedCornerShape(8.dp)
-    val childAvailW = parentAvailW?.let { (it - 24f).coerceAtLeast(140f) }
+    val childAvailWProvider = remember(parentAvailWProvider) {
+        { parentAvailWProvider()?.let { (it - 24f).coerceAtLeast(140f) } }
+    }
 
     Column(
         modifier = modifier
@@ -848,9 +879,10 @@ internal fun DetailsBlockView(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .markdownMessageMenuSemantics()
                     .then(
                         if (isExport) Modifier
-                        else Modifier.clickable {
+                        else Modifier.clickable(role = Role.Button) {
                             val next = !expanded
                             expanded = next
                             MarkdownDetailsStateStore.setState(stateKey, next)
@@ -871,14 +903,16 @@ internal fun DetailsBlockView(
                         .rotate(if (isExport) targetRotation else chevronRotation)
                 )
                 Box(modifier = Modifier.weight(1f)) {
-                    RichTextRenderer(
-                        text = displaySummary,
-                        colors = colors,
-                        baseFontSize = (14.5f * bodyScale).sp,
-                        baseFontWeight = FontWeight.SemiBold,
-                        onPlanClick = null,
-                        interactive = false
-                    )
+                    CompositionLocalProvider(LocalMarkdownMessageMenuAction provides null) {
+                        RichTextRenderer(
+                            text = displaySummary,
+                            colors = colors,
+                            baseFontSize = (14.5f * bodyScale).sp,
+                            baseFontWeight = FontWeight.SemiBold,
+                            onPlanClick = null,
+                            interactive = false
+                        )
+                    }
                 }
             }
         }
@@ -898,7 +932,7 @@ internal fun DetailsBlockView(
                     ) {
                         if (nestingDepth < MAX_DETAILS_NESTING_DEPTH) {
                             CompositionLocalProvider(
-                                LocalMarkdownAvailableWidthDp provides childAvailW,
+                                LocalMarkdownAvailableWidthDp provides childAvailWProvider,
                                 LocalMarkdownDetailsScopePath provides childScope,
                                 LocalMarkdownDetailsNestingDepth provides (nestingDepth + 1)
                             ) {
@@ -996,7 +1030,8 @@ internal fun CarouselBlockView(
                     text = "照片轮播".loc,
                     color = colors.textPrimary,
                     fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.markdownMessageMenuSemantics()
                 )
                 Box(
                     modifier = Modifier
@@ -1436,7 +1471,8 @@ internal fun PluginCardBlockView(
                     text = "推荐插件：%s".loc(pluginId),
                     color = colors.textPrimary,
                     fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.markdownMessageMenuSemantics()
                 )
             }
 
@@ -1596,7 +1632,8 @@ internal fun PluginCardBlockView(
         Text(
             text = errorMsg ?: defaultSubtitle,
             color = if (errorMsg != null) Color(0xFFEF4444) else colors.textSecondary,
-            fontSize = 11.5.sp
+            fontSize = 11.5.sp,
+            modifier = Modifier.markdownMessageMenuSemantics()
         )
     }
     }
@@ -1760,7 +1797,8 @@ internal fun AutomationCardBlockView(
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.markdownMessageMenuSemantics()
                     )
                 }
 
@@ -1834,7 +1872,8 @@ internal fun AutomationCardBlockView(
                 color = if (errorMsg != null) Color(0xFFEF4444) else colors.textSecondary,
                 fontSize = 11.5.sp,
                 maxLines = 2,
-                overflow = TextOverflow.Ellipsis
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.markdownMessageMenuSemantics()
             )
 
             if (item != null) {

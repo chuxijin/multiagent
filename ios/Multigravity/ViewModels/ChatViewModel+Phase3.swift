@@ -185,6 +185,7 @@ extension ChatViewModel {
     public func openMentionPicker(query: String = "", manual: Bool = false) {
         isMentionPickerManual = manual
         isMentionPickerDismissedForCurrentAt = false
+        mentionHighlightedIndex = nil
         showMentionPicker = true
         mentionQuery = query
         scheduleMentionSearch(query: query)
@@ -194,6 +195,7 @@ extension ChatViewModel {
     public func closeMentionPicker(userDismissed: Bool = false) {
         showMentionPicker = false
         isMentionPickerManual = false
+        mentionHighlightedIndex = nil
         if userDismissed {
             isMentionPickerDismissedForCurrentAt = true
         }
@@ -225,14 +227,20 @@ extension ChatViewModel {
                 baseURL: url
             )
             mentionCandidates = items
+            mentionHighlightedIndex = PickerKeyboardNavigator.clampAfterListChange(
+                current: mentionHighlightedIndex,
+                itemCount: items.count
+            )
         } catch {
             mentionCandidates = []
+            mentionHighlightedIndex = nil
         }
     }
 
     @MainActor
     public func selectMentionItem(_ item: ContextMentionItem) {
         markDraftMutated()
+        mentionHighlightedIndex = nil
         if !selectedContextItems.contains(where: { $0.id == item.id && $0.label == item.label }) {
             selectedContextItems.append(item)
         }
@@ -391,18 +399,48 @@ extension ChatViewModel {
             let requestedModel = (explicitModel?.isEmpty == false)
                 ? explicitModel!
                 : (activeModel.isEmpty ? activeModelEnum : activeModel)
-            let res = try await apiClient.startBtwSideQuestion(
-                parentCascadeId: cascadeId,
-                question: trimmedQ,
-                quote: (trimmedQuote?.isEmpty == false) ? trimmedQuote : nil,
-                stepIndex: stepIndex,
-                model: requestedModel,
-                images: rpcImages.isEmpty ? nil : rpcImages,
-                attachmentIds: resolvedAttachmentIds.isEmpty ? nil : resolvedAttachmentIds,
-                mediaAttachmentIds: mediaAttachmentIds.isEmpty ? nil : mediaAttachmentIds,
-                contextItems: contextItems.isEmpty ? nil : contextItems,
-                baseURL: url
-            )
+            let res: BtwStartResponse
+            do {
+                res = try await apiClient.startBtwSideQuestion(
+                    parentCascadeId: cascadeId,
+                    question: trimmedQ,
+                    quote: (trimmedQuote?.isEmpty == false) ? trimmedQuote : nil,
+                    stepIndex: stepIndex,
+                    model: requestedModel,
+                    images: rpcImages.isEmpty ? nil : rpcImages,
+                    attachmentIds: resolvedAttachmentIds.isEmpty ? nil : resolvedAttachmentIds,
+                    mediaAttachmentIds: mediaAttachmentIds.isEmpty ? nil : mediaAttachmentIds,
+                    contextItems: contextItems.isEmpty ? nil : contextItems,
+                    baseURL: url
+                )
+            } catch {
+                guard !mediaAttachmentIds.isEmpty,
+                      !images.isEmpty,
+                      APIClient.isMissingInboxAttachmentError(error) else {
+                    throw error
+                }
+                let staleIds = ImageAttachmentRecoveryPolicy
+                    .extractMissingAttachmentIDs(from: error.localizedDescription)
+                    .union(mediaAttachmentIds)
+                let localHashes = Set(images.map(RoamingDraftSyncManager.sha256Hex))
+                RoamingDraftSyncManager.shared.evictStaleAttachmentIds(
+                    staleIds,
+                    localHashes: localHashes,
+                    scopeKey: RoamingDraftSyncManager.scopeKey(forLocalKey: self.draftKey)
+                )
+                res = try await apiClient.startBtwSideQuestion(
+                    parentCascadeId: cascadeId,
+                    question: trimmedQ,
+                    quote: (trimmedQuote?.isEmpty == false) ? trimmedQuote : nil,
+                    stepIndex: stepIndex,
+                    model: requestedModel,
+                    images: images,
+                    attachmentIds: resolvedAttachmentIds.isEmpty ? nil : resolvedAttachmentIds,
+                    mediaAttachmentIds: nil,
+                    contextItems: contextItems.isEmpty ? nil : contextItems,
+                    baseURL: url
+                )
+            }
             let fallbackBaseTitle: String = {
                 if !trimmedQ.isEmpty { return trimmedQ }
                 if let q = trimmedQuote, !q.isEmpty { return q }

@@ -14,13 +14,13 @@ extension ConversationListView {
         peerIndex: Int,
         peerCount: Int
     ) -> some View {
-        let canManualMove = !item.isSideQuestion && !item.isDraft && viewModel.canReorderConversations && peerCount >= 2
+        let canManualMove = !item.isSideQuestion && !item.isDraft && viewModel.canReorderConversation(item) && peerCount >= 2
         let card = conversationCard(for: item, isInWorkspaceFolder: isInWorkspaceFolder, precomputedHasDraft: hasDraft)
             .modifier(FirstCardPeekOffsetModifier(state: firstCardPeekState, isEnabled: isFirstPeekCard))
             .contentShape(Rectangle())
             .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 14, style: .continuous))
             .onTapGesture {
-                swipedBranchChildId = nil
+                branchSwipeCoordinator.closeAll()
                 openConversation(item)
             }
             .modifier(RowActions(
@@ -62,7 +62,10 @@ extension ConversationListView {
                     copyConversationId(item.id)
                 },
                 onDelete: {
-                    presentRowConfirmation(.delete(item))
+                    let impact = viewModel.deleteCascadeImpact(for: item)
+                    presentRowConfirmation(
+                        .delete(item, sideBranchCount: impact.totalCount, runningSideBranchCount: impact.runningCount)
+                    )
                 }
             ))
         let canDrag = viewModel.canDragReorderConversations && !item.isDraft && peerCount >= 2
@@ -84,10 +87,13 @@ extension ConversationListView {
         showSettings
             || showAccountQuota
             || showBackgroundTasksSheet
+            || showDuoNotificationCenter
             || showSyncWarningTroubleshootSheet
             || showNewConversation
             || showQRScanner
             || showManualInput
+            || showAddHostOnboardingSheet
+            || showDemoDesktopSetupSheet
             || shareInbox.showSheet
             || showEasterEgg
     }
@@ -121,11 +127,16 @@ extension ConversationListView {
     }
 
     @discardableResult
-    func dismissAllModals(excludingQuota: Bool = false, excludingNewConversation: Bool = false) -> Bool {
+    func dismissAllModals(
+        excludingQuota: Bool = false,
+        excludingNewConversation: Bool = false,
+        excludingNotificationCenter: Bool = false
+    ) -> Bool {
         var hadModal = false
         if showSettings { showSettings = false; hadModal = true }
         if !excludingQuota && showAccountQuota { showAccountQuota = false; hadModal = true }
         if showBackgroundTasksSheet { showBackgroundTasksSheet = false; hadModal = true }
+        if !excludingNotificationCenter && showDuoNotificationCenter { showDuoNotificationCenter = false; hadModal = true }
         if showSyncWarningTroubleshootSheet {
             pendingOpenSettingsAfterSyncTroubleshoot = false
             syncWarningTroubleshootError = nil
@@ -139,6 +150,13 @@ extension ConversationListView {
         }
         if showQRScanner { showQRScanner = false; hadModal = true }
         if showManualInput { showManualInput = false; hadModal = true }
+        if showAddHostOnboardingSheet {
+            pendingAddHostSheetAction = nil
+            showAddHostOnboardingSheet = false
+            hadModal = true
+        }
+        if showDemoDesktopSetupSheet { showDemoDesktopSetupSheet = false; hadModal = true }
+        showExitDemoAlert = false
         if shareInbox.showSheet {
             pendingShareItem = nil
             shareInbox.showSheet = false
@@ -202,9 +220,52 @@ extension ConversationListView {
         case .quota(let gatewayId):
             switchGatewayIfNeeded(gatewayId: gatewayId)
             openAccountQuotaSheet()
+        case .notificationCenter:
+            openDuoNotificationCenter(filter: .all)
         case .deepLink(let url):
             handleDeepLink(url)
         }
+    }
+
+    func openDuoNotificationCenter(
+        filter: DuoNotificationFilter = .all,
+        hostGatewayId: String? = nil
+    ) {
+        guard settings.isPaired else { return }
+        dismissHomeDiscoveryTooltips()
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        let cleanGw = ControlDeepLinkPolicy.normalizeGatewayId(hostGatewayId)
+        duoNotificationInitialFilter = filter
+        duoNotificationInitialHostGatewayId = cleanGw
+        duoNotificationInitialHostLabel = cleanGw.flatMap {
+            GatewayProfileStore.shared.profile(matchingGatewayId: $0)?.resolvedDisplayName
+        }
+        duoNotificationPresentationToken = UUID()
+        DuoNotificationStore.shared.reconcileConversations(viewModel.conversations)
+        DuoNotificationStore.shared.syncDeliveredSystemNotifications()
+        if showDuoNotificationCenter {
+            return
+        }
+        let hadOtherModal = dismissAllModals(excludingNotificationCenter: true)
+        if hadOtherModal {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.32) {
+                guard settings.isPaired else { return }
+                showDuoNotificationCenter = true
+            }
+        } else {
+            showDuoNotificationCenter = true
+        }
+    }
+
+    func handleDuoNotificationSelection(_ item: DuoNotificationEntry) {
+        if item.category == .quota {
+            switchGatewayIfNeeded(gatewayId: item.gatewayId)
+            openAccountQuotaSheet()
+            return
+        }
+        guard let cid = item.cascadeId, !cid.isEmpty else { return }
+        switchGatewayIfNeeded(gatewayId: item.gatewayId, fallbackCascadeId: cid)
+        openConversationById(cid)
     }
 
     func openAccountQuotaSheet(initialTab: Int = 0) {
@@ -261,6 +322,12 @@ extension ConversationListView {
     }
 
     func openConversation(_ item: ConversationItem, includeSideQuestionParent: Bool = false) {
+        let openedConversationId = item.id
+        DispatchQueue.main.async {
+            if AppSettings.shared.isPaired {
+                DuoNotificationStore.shared.markCascadeRead(openedConversationId)
+            }
+        }
         if lastReturnedConversationID != nil {
             lastReturnedConversationID = nil
         }
@@ -275,11 +342,19 @@ extension ConversationListView {
         } else if includeSideQuestionParent,
                   let parentItem = resolveParentConversationItem(for: item),
                   navigationPath.last?.id != parentItem.id {
+            DiagnosticLogStore.shared.record(
+                tag: "Nav",
+                message: "push chat depth=\(navigationPath.count)->2 split=false sideQuestion=true"
+            )
             navigationPath = [parentItem, item]
         } else {
             if navigationPath.last?.id == item.id {
                 return
             }
+            DiagnosticLogStore.shared.record(
+                tag: "Nav",
+                message: "push chat depth=\(navigationPath.count)->\(navigationPath.count + 1) split=false"
+            )
             navigationPath.append(item)
         }
     }
@@ -302,6 +377,8 @@ extension ConversationListView {
     }
 
     func handleDidSwitchGatewayProfile() {
+        pendingControlDeepLinkTask?.cancel()
+        pendingControlDeepLinkTask = nil
         dismissAllModals()
         conversationDragState.reset()
         if !navigationPath.isEmpty { suppressNextReturnedHighlight = true }
@@ -402,7 +479,11 @@ extension ConversationListView {
     func selectConversationSortOrder(_ order: AppSettings.ConversationSortOrder) {
         dismissHomeDiscoveryTooltips()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        settings.conversationSortOrder = order
+        guard settings.conversationSortOrder != order else { return }
+        withAnimation(.snappy(duration: 0.26, extraBounce: 0)) {
+            settings.conversationSortOrder = order
+        }
+        viewModel.handleLocalOrderModeChanged()
     }
 
     func dismissHomeDiscoveryTooltips() {
@@ -900,6 +981,8 @@ extension ConversationListView {
                 viewModel.startAutoRefresh()
             }
             handleShareExtensionHandoff()
+            DuoNotificationStore.shared.reconcileConversations(viewModel.conversations)
+            DuoNotificationStore.shared.syncDeliveredSystemNotifications()
             Task {
                 await viewModel.resumeActive()
                 PushNotificationManager.shared.syncAllTokensIfPaired()
@@ -918,6 +1001,8 @@ extension ConversationListView {
         ActivityManager.shared.reconcileActiveActivities()
         handleShareExtensionHandoff()
         if AppSettings.shared.isPaired {
+            DuoNotificationStore.shared.reconcileConversations(viewModel.conversations)
+            DuoNotificationStore.shared.syncDeliveredSystemNotifications()
             ConnectionManager.shared.ensureStarted()
             if shouldKeepListAutoRefreshActive {
                 viewModel.startAutoRefresh()
@@ -945,12 +1030,15 @@ extension ConversationListView {
     }
 
     func handleAllGatewaysCleared() {
+        pendingControlDeepLinkTask?.cancel()
+        pendingControlDeepLinkTask = nil
         isPairingInProgress = false
         navTitleState.isCollapsed = false
         navTitleState.isPressed = false
         workbenchChromePinState.reset()
         viewModel.stopAutoRefresh()
         viewModel.conversations.removeAll()
+        DuoNotificationStore.shared.clearAllForUnpair()
         viewModel.clearWorkspaceFolderPreferencesInMemory()
         viewModel.resetBranchExpansionState()
         viewModel.selectedWorkspaceFilter = nil
@@ -978,6 +1066,11 @@ extension ConversationListView {
     }
     
     func openAddGatewayFlow() {
+        pendingAddHostSheetAction = nil
+        showAddHostOnboardingSheet = true
+    }
+
+    func openAddGatewayScannerOrManual() {
         if AVCaptureDevice.authorizationStatus(for: .video) == .restricted {
             showManualInput = true
         } else {
@@ -1000,6 +1093,8 @@ extension ConversationListView {
         let hadExistingGateway = settings.isPaired && !wasDemoMode && GatewayProfileStore.shared.activeProfile != nil
         showQRScanner = false
         showManualInput = false
+        showAddHostOnboardingSheet = false
+        pendingAddHostSheetAction = nil
         pendingPairing = nil
         viewModel.errorMessage = nil
         isPairingInProgress = true
@@ -1094,12 +1189,12 @@ extension ConversationListView {
 
     func handleDeepLink(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(),
-              scheme == "multiagent" || scheme == "agy" || scheme == "antigravity" || scheme == "multigravity" else { return }
+              scheme == "antigravity" || scheme == "agy" || scheme == "multigravity" else { return }
         let normalizedHost = url.host?.lowercased()
         let urlComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
         let gwParam = urlComponents?.queryItems?.first(where: { $0.name == "gw" || $0.name == "gatewayId" })?.value
 
-        // Handle multiagent://share?batch=... handoff from ShareExtension
+        // Handle multigravity://share?batch=... handoff from ShareExtension
         if normalizedHost == ShareExtensionHandoff.deepLinkHost.lowercased() {
             let batchId = urlComponents?.queryItems?.first(where: { $0.name == "batch" })?.value
             handleShareExtensionHandoff(preferredBatchId: batchId)
@@ -1121,20 +1216,47 @@ extension ConversationListView {
             return
         }
 
-        // Handle multiagent://quota deep link (from Lock Screen / Home Screen / CarPlay Quota Widget / Quota Alert)
+        // Handle antigravity://quota deep link (from Lock Screen / Home Screen / CarPlay Quota Widget / Control Center / Quota Alert)
         if normalizedHost == "quota" {
+            guard !isPairingInProgress else { return }
+            guard settings.isPaired else {
+                presentQuickActionUnpairedAlertIfNeeded()
+                return
+            }
             switchGatewayIfNeeded(gatewayId: gwParam)
             openAccountQuotaSheet()
             return
         }
 
-        // Handle Home Screen Quick Actions & Shortcuts URLs (new-chat / new-workspace / camera / scan)
+        // Handle semantic iOS Control Center / Lock Screen deep links (pending-approval / active-session / notification-center)
+        if let controlRoute = ControlDeepLinkPolicy.parseControlRoute(from: url) {
+            switch controlRoute {
+            case .pendingApproval(let routeGw):
+                handlePendingApprovalDeepLink(gatewayId: routeGw)
+            case .activeSession(let routeGw):
+                handleActiveSessionDeepLink(gatewayId: routeGw)
+            case .notificationCenter(let routeGw):
+                handleNotificationCenterDeepLink(gatewayId: routeGw)
+            }
+            return
+        }
+
+        // Handle Home Screen Quick Actions, Control Center New Chat & Shortcuts URLs (new-chat / new-workspace / camera / scan)
         if let host = normalizedHost, let quickAction = HomeScreenQuickAction(urlHost: host) {
-            handleQuickAction(quickAction)
+            guard !isPairingInProgress else { return }
+            guard settings.isPaired else {
+                presentQuickActionUnpairedAlertIfNeeded()
+                return
+            }
+            switchGatewayIfNeeded(gatewayId: gwParam)
+            handleQuickAction(
+                quickAction,
+                newChatTarget: quickAction == .newChat ? ControlDeepLinkPolicy.parseNewChatTarget(from: url) : nil
+            )
             return
         }
         
-        // Handle multiagent://conversations or multiagent://home deep link (from Agent Status Widget)
+        // Handle antigravity://conversations or antigravity://home deep link (from Agent Status Widget)
         if normalizedHost == "conversations" || normalizedHost == "home" {
             switchGatewayIfNeeded(gatewayId: gwParam)
             dismissAllModals()
@@ -1181,27 +1303,239 @@ extension ConversationListView {
         openConversationById(cascadeId)
     }
 
-    func handleQuickAction(_ action: HomeScreenQuickAction) {
-        guard !isPairingInProgress else { return }
-        guard settings.isPaired else {
-            if showQRScanner { return }
-            let hadOtherModal = dismissAllModals()
-            if hadOtherModal {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
-                    guard !settings.isPaired, !isPairingInProgress else { return }
-                    showQuickActionUnpairedAlert = true
-                }
-            } else {
+    func presentQuickActionUnpairedAlertIfNeeded() {
+        if showQRScanner || showAddHostOnboardingSheet { return }
+        let hadOtherModal = dismissAllModals()
+        if hadOtherModal {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.38) {
+                guard !settings.isPaired, !isPairingInProgress else { return }
                 showQuickActionUnpairedAlert = true
             }
+        } else {
+            showQuickActionUnpairedAlert = true
+        }
+    }
+
+    private func controlSessionCandidates(from items: [ConversationItem]) -> [ControlSessionCandidate] {
+        items.map { item in
+            ControlSessionCandidate(
+                id: item.id,
+                needsAction: item.status.needsAction,
+                isWorking: item.isWorking,
+                isArchived: item.isArchived,
+                isSubagent: item.isSubagent,
+                isSideQuestion: item.isSideQuestion,
+                isDraft: item.isDraft,
+                lastModified: item.lastModified
+            )
+        }
+    }
+
+    private func currentControlSessionCandidates() -> [ControlSessionCandidate] {
+        let source = viewModel.conversations.isEmpty
+            ? CacheManager.shared.loadConversations()
+            : viewModel.conversations
+        return controlSessionCandidates(from: source)
+    }
+
+    private func widgetSnapshotControlCandidates(matchingActiveGateway: Bool) -> [ControlSessionCandidate] {
+        guard matchingActiveGateway,
+              let snap = QuotaWidgetStore.shared.loadConversationsSnapshot(),
+              Date().timeIntervalSince(snap.syncedAt) < 120 else {
+            return []
+        }
+        let activeGw = GatewayRuntimeState.shared.activeGatewayId ?? GatewayRuntimeState.shared.activeProfileId
+        if let snapGw = snap.gatewayId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !snapGw.isEmpty,
+           let activeGw,
+           !activeGw.isEmpty,
+           snapGw != activeGw {
+            return []
+        }
+        return snap.items.map { item in
+            ControlSessionCandidate(
+                id: item.id,
+                needsAction: item.needsAction,
+                isWorking: item.isWorking,
+                isArchived: false,
+                isSubagent: false,
+                isSideQuestion: false,
+                isDraft: false,
+                lastModified: item.lastModified
+            )
+        }
+    }
+
+    func handleNotificationCenterDeepLink(gatewayId: String?) {
+        guard !isPairingInProgress else { return }
+        guard settings.isPaired else {
+            presentQuickActionUnpairedAlertIfNeeded()
+            return
+        }
+        let cleanGw = ControlDeepLinkPolicy.normalizeGatewayId(gatewayId)
+        if let cleanGw {
+            switchGatewayIfNeeded(gatewayId: cleanGw)
+        }
+        openDuoNotificationCenter(filter: .all, hostGatewayId: cleanGw)
+    }
+
+    func handlePendingApprovalDeepLink(gatewayId: String?) {
+        guard !isPairingInProgress else { return }
+        guard settings.isPaired else {
+            presentQuickActionUnpairedAlertIfNeeded()
+            return
+        }
+        pendingControlDeepLinkTask?.cancel()
+        pendingControlDeepLinkTask = nil
+
+        let cleanGw = ControlDeepLinkPolicy.normalizeGatewayId(gatewayId)
+        switchGatewayIfNeeded(gatewayId: cleanGw)
+
+        let localCandidates = currentControlSessionCandidates()
+        let localKnownIDs = Set(localCandidates.map(\.id))
+        if let targetId = ControlDeepLinkPolicy.selectNextPendingApprovalId(from: localCandidates) {
+            openConversationById(targetId)
+            return
+        }
+
+        let unseenWidgetCandidates = widgetSnapshotControlCandidates(matchingActiveGateway: true)
+            .filter { !localKnownIDs.contains($0.id) }
+        if let widgetTargetId = ControlDeepLinkPolicy.selectNextPendingApprovalId(from: unseenWidgetCandidates) {
+            openConversationById(widgetTargetId)
+            return
+        }
+
+        // If no explicit host was requested and another paired host currently reports pending approvals, switch there.
+        if cleanGw == nil, GatewayProfileStore.shared.hasMultipleGateways {
+            let store = GatewayProfileStore.shared
+            let activeId = store.activeProfileId
+            let pendingOtherProfileId = store.summaries
+                .filter { $0.key != activeId && $0.value.actionCount > 0 }
+                .sorted { lhs, rhs in
+                    if lhs.value.actionCount != rhs.value.actionCount {
+                        return lhs.value.actionCount > rhs.value.actionCount
+                    }
+                    return lhs.value.updatedAt > rhs.value.updatedAt
+                }
+                .first?
+                .key
+            if let otherProfileId = pendingOtherProfileId,
+               GatewaySwitcher.shared.switchTo(
+                   profileId: otherProfileId,
+                   currentConversations: viewModel.conversations,
+                   showToast: true
+               ) {
+                let switchedCandidates = currentControlSessionCandidates()
+                if let switchedTarget = ControlDeepLinkPolicy.selectNextPendingApprovalId(from: switchedCandidates) {
+                    openConversationById(switchedTarget)
+                    return
+                }
+            }
+        }
+
+        dismissAllModals()
+        clearNavigationPathSafely()
+        let epoch = GatewayRuntimeState.shared.epoch
+        pendingControlDeepLinkTask = Task { @MainActor in
+            await viewModel.fetchConversations(isBackgroundPoll: false, bypassETag: true)
+            guard !Task.isCancelled,
+                  GatewayRuntimeState.shared.epoch == epoch,
+                  navigationPath.isEmpty,
+                  !hasBlockingModalPresented else {
+                return
+            }
+            pendingControlDeepLinkTask = nil
+            let refreshedCandidates = currentControlSessionCandidates()
+            if let targetId = ControlDeepLinkPolicy.selectNextPendingApprovalId(from: refreshedCandidates) {
+                openConversationById(targetId)
+                return
+            }
+            if settings.showHomeStatusFilterBar,
+               viewModel.conversations.contains(where: {
+                   ConversationListViewModel.StatusQuickFilter.needsAction.matches($0, hasLocalDraft: false)
+               }) {
+                viewModel.selectedStatusFilter = .needsAction
+            }
+            showCopyToast(String(localized: "当前暂无待审批操作"), isWarning: false, durationNs: 2_000_000_000)
+        }
+    }
+
+    func handleActiveSessionDeepLink(gatewayId: String?) {
+        guard !isPairingInProgress else { return }
+        guard settings.isPaired else {
+            presentQuickActionUnpairedAlertIfNeeded()
+            return
+        }
+        pendingControlDeepLinkTask?.cancel()
+        pendingControlDeepLinkTask = nil
+
+        let cleanGw = ControlDeepLinkPolicy.normalizeGatewayId(gatewayId)
+        switchGatewayIfNeeded(gatewayId: cleanGw)
+
+        let localCandidates = currentControlSessionCandidates()
+        let localKnownIDs = Set(localCandidates.map(\.id))
+        if ControlDeepLinkPolicy.hasLiveActiveSession(in: localCandidates),
+           let liveId = ControlDeepLinkPolicy.selectActiveSessionId(from: localCandidates) {
+            openConversationById(liveId)
+            return
+        }
+
+        let unseenWidgetCandidates = widgetSnapshotControlCandidates(matchingActiveGateway: true)
+            .filter { !localKnownIDs.contains($0.id) }
+        if ControlDeepLinkPolicy.hasLiveActiveSession(in: unseenWidgetCandidates),
+           let widgetLiveId = ControlDeepLinkPolicy.selectActiveSessionId(from: unseenWidgetCandidates) {
+            openConversationById(widgetLiveId)
+            return
+        }
+
+        if let recentId = ControlDeepLinkPolicy.selectActiveSessionId(from: localCandidates) {
+            openConversationById(recentId)
+            return
+        }
+
+        dismissAllModals()
+        clearNavigationPathSafely()
+        let epoch = GatewayRuntimeState.shared.epoch
+        pendingControlDeepLinkTask = Task { @MainActor in
+            await viewModel.fetchConversations(isBackgroundPoll: false, bypassETag: true)
+            guard !Task.isCancelled,
+                  GatewayRuntimeState.shared.epoch == epoch,
+                  navigationPath.isEmpty,
+                  !hasBlockingModalPresented else {
+                return
+            }
+            pendingControlDeepLinkTask = nil
+            let refreshedCandidates = currentControlSessionCandidates()
+            if let targetId = ControlDeepLinkPolicy.selectActiveSessionId(from: refreshedCandidates) {
+                openConversationById(targetId)
+                return
+            }
+            showCopyToast(String(localized: "当前暂无活跃会话"), isWarning: false, durationNs: 2_000_000_000)
+        }
+    }
+
+    func handleQuickAction(_ action: HomeScreenQuickAction, newChatTarget: ControlNewChatTarget? = nil) {
+        guard !isPairingInProgress else { return }
+        guard settings.isPaired else {
+            presentQuickActionUnpairedAlertIfNeeded()
             return
         }
 
         switch action {
         case .newChat:
-            dismissAllModals()
-            let session = CacheManager.shared.createLocalDraftSession(project: .pureChat)
-            navigationPath = [session.toConversationItem()]
+            switch newChatTarget {
+            case .picker:
+                handleQuickAction(.newWorkspace)
+            case .defaultWorkspace:
+                dismissAllModals()
+                let projects = availableQuickNewChatProjects()
+                let resolved = settings.resolveQuickNewChatProject(from: projects) ?? .pureChat
+                openQuickNewConversation(for: resolved, replaceStack: true)
+            case .pureChat, .none:
+                dismissAllModals()
+                let session = CacheManager.shared.createLocalDraftSession(project: .pureChat)
+                navigationPath = [session.toConversationItem()]
+            }
 
         case .newWorkspace:
             let hadOtherModal = dismissAllModals(excludingNewConversation: true)
@@ -1276,9 +1610,9 @@ extension ConversationListView {
         let epoch = GatewayRuntimeState.shared.epoch
         switch rows[fromIndex] {
         case .workspaceHeader(let draggedSection, _):
-            guard viewModel.canDragReorderFolders else { return }
+            guard viewModel.canDragReorderFolders, draggedSection.supportsProjectActions else { return }
             let peerHeaders: [(rowIdx: Int, section: ConversationListViewModel.WorkspaceSection)] = rows.enumerated().compactMap { idx, row in
-                if case .workspaceHeader(let sec, _) = row, sec.isPinned == draggedSection.isPinned {
+                if case .workspaceHeader(let sec, _) = row, sec.supportsProjectActions, sec.isPinned == draggedSection.isPinned {
                     return (idx, sec)
                 }
                 return nil
@@ -1317,8 +1651,8 @@ extension ConversationListView {
             let peerConvs: [(rowIdx: Int, item: ConversationItem)] = rows.enumerated().compactMap { idx, row in
                 if case .conversation(let item, _, _, _, _, _) = row,
                    !item.isDraft,
-                   item.manualFolderID == draggedItem.manualFolderID,
-                   item.isPinned == draggedItem.isPinned {
+                   item.isPinned == draggedItem.isPinned,
+                   (draggedItem.isPinned || item.manualFolderID == draggedItem.manualFolderID) {
                     return (idx, item)
                 }
                 return nil

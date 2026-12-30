@@ -26,6 +26,8 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.semantics.Role
 import com.antigravity.mobile.data.model.GatewayProfile
 import com.antigravity.mobile.data.service.GatewayProfileStore
 import com.antigravity.mobile.data.service.GatewaySwitcher
@@ -76,6 +78,8 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -86,15 +90,19 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalTextToolbar
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -137,10 +145,13 @@ fun ConversationListScreen(
     onConsumeOpenNewWorkspace: () -> Unit = {},
     onSelectSideQuestionFromSearch: ((parentId: String, sideId: String, sideTitle: String, lastModifiedTime: String?) -> Unit)? = null,
     onAddGateway: () -> Unit = {},
+    onDirectScan: () -> Unit = onAddGateway,
+    onManualPair: () -> Unit = {},
     isInSplitLayout: Boolean = false,
     selectedConversationId: String? = null,
     externalListState: LazyListState? = null,
-    onOpenSettingsExternal: ((openHostUpdates: Boolean, targetProfileId: String?) -> Unit)? = null
+    onOpenSettingsExternal: ((openHostUpdates: Boolean, targetProfileId: String?) -> Unit)? = null,
+    focusSearchSignal: Int = 0
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val searchQuery by viewModel.searchQuery.collectAsStateWithLifecycle()
@@ -173,8 +184,18 @@ fun ConversationListScreen(
     )
     val conversationSortOrder by viewModel.prefs.conversationSortOrderFlow.collectAsStateWithLifecycle()
     val groupConversationsByWorkspace by viewModel.prefs.groupConversationsByWorkspaceFlow.collectAsStateWithLifecycle()
+    val conversationGroupBy by viewModel.prefs.conversationGroupByFlow.collectAsStateWithLifecycle()
+    val sortProjectFoldersByRecentActivity by viewModel.prefs.sortProjectFoldersByRecentActivityFlow.collectAsStateWithLifecycle()
     val showHomeStatusFilterBar by viewModel.prefs.showHomeStatusFilterBarFlow.collectAsStateWithLifecycle()
     val showConversationBranchBadge by viewModel.prefs.showConversationBranchBadgeFlow.collectAsStateWithLifecycle()
+    val cardIconWorkspaceFilterEnabled by viewModel.prefs.cardIconWorkspaceFilterEnabledFlow.collectAsStateWithLifecycle()
+    val showActiveHostAsHomeTitle by viewModel.prefs.showActiveHostAsHomeTitleFlow.collectAsStateWithLifecycle()
+    val showFloatingQuickNewChatButton by viewModel.prefs.showFloatingQuickNewChatButtonFlow.collectAsStateWithLifecycle()
+    val floatingQuickNewChatVerticalRatio by viewModel.prefs.floatingQuickNewChatVerticalRatioFlow.collectAsStateWithLifecycle()
+    val floatingQuickNewChatOnLeadingEdge by viewModel.prefs.floatingQuickNewChatOnLeadingEdgeFlow.collectAsStateWithLifecycle()
+    val quickNewChatTargetVersion by viewModel.prefs.quickNewChatTargetVersionFlow.collectAsStateWithLifecycle()
+    val cachedAndLoadedProjects by viewModel.projects.collectAsStateWithLifecycle()
+    val quickNewChatPickerState = remember { QuickNewChatSlidePickerState() }
     val isDemoMode by viewModel.prefs.isDemoModeFlow.collectAsStateWithLifecycle()
     val selectedStatusFilter by viewModel.selectedStatusFilter.collectAsStateWithLifecycle()
     val statusFilterCounts by viewModel.statusFilterCounts.collectAsStateWithLifecycle()
@@ -185,7 +206,9 @@ fun ConversationListScreen(
     val syncWarningMessage by viewModel.syncWarningMessage.collectAsStateWithLifecycle()
     val syncWarningLaunchState by viewModel.syncWarningLaunchState.collectAsStateWithLifecycle()
     val textToolbar = LocalTextToolbar.current
+    val homeFocusManager = LocalFocusManager.current
     val screenContext = LocalContext.current
+    var isSearchFieldFocused by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         com.antigravity.mobile.data.service.DiagnosticLogStore.setCurrentScreen("ConversationList")
         textToolbar.hide()
@@ -199,6 +222,8 @@ fun ConversationListScreen(
 
     val showQuotaSheetState = remember { mutableStateOf(false) }
     var showQuotaSheet by showQuotaSheetState
+    var showDemoSetupSheet by remember { mutableStateOf(false) }
+    var showExitDemoAlert by remember { mutableStateOf(false) }
     val showBackgroundTasksSheetState = remember { mutableStateOf(false) }
     var showBackgroundTasksSheet by showBackgroundTasksSheetState
     val showNewConvSheetState = remember { mutableStateOf(false) }
@@ -269,7 +294,7 @@ fun ConversationListScreen(
     var longPressedItem by longPressedItemState
     val showArchivedModalState = remember { mutableStateOf(false) }
     var showArchivedModal by showArchivedModalState
-    var swipedConversationId by remember { mutableStateOf<String?>(null) }
+    val swipeCoordinator = remember { SwipedConversationCoordinator() }
     val editingAliasProjectState = remember { mutableStateOf<ProjectItem?>(null) }
     var editingAliasProject by editingAliasProjectState
     val aliasInputTextState = remember { mutableStateOf("") }
@@ -314,6 +339,23 @@ fun ConversationListScreen(
         gatewayProfiles.firstOrNull { it.id == activeGatewayId } ?: gatewayProfiles.firstOrNull()
     }
     val hasMultipleGateways = gatewayProfiles.size > 1
+    val resolvedHomeLargeTitle = remember(
+        showActiveHostAsHomeTitle,
+        isDemoMode,
+        activeGateway?.resolvedDisplayName
+    ) {
+        if (showActiveHostAsHomeTitle && !isDemoMode && viewModel.prefs.isPaired()) {
+            activeGateway?.resolvedDisplayName?.trim()?.takeIf { it.isNotEmpty() } ?: "MultiAgent"
+        } else {
+            "MultiAgent"
+        }
+    }
+    val hasInactivePendingAction = remember(gatewayProfiles, activeGatewayId, gatewaySummaries) {
+        val aid = activeGateway?.id
+        gatewayProfiles.size > 1 && gatewaySummaries.any { (pid, snap) ->
+            pid != aid && snap.actionCount > 0
+        }
+    }
     val resetEasterEggTapStreak: () -> Unit = {
         easterEggTapCount = 0
         lastEasterEggTapTime = 0L
@@ -331,7 +373,7 @@ fun ConversationListScreen(
 
     val handleHorizontalCycleGateway: (Int) -> Unit = { step ->
         resetEasterEggTapStreak()
-        swipedConversationId = null
+        swipeCoordinator.closeAll()
         val convs = (uiState as? ConversationListUiState.Success)?.conversations
         GatewaySwitcher.cycle(
             step = step,
@@ -341,7 +383,7 @@ fun ConversationListScreen(
     }
 
     val refreshGatewaySummariesForPicker: () -> Unit = {
-        swipedConversationId = null
+        swipeCoordinator.closeAll()
         val convs = (uiState as? ConversationListUiState.Success)?.conversations
         if (convs != null) {
             gwStore?.updateActiveSummary(convs)
@@ -454,6 +496,8 @@ fun ConversationListScreen(
         showWorkspaceDrawer ||
         showNewConvSheet ||
         showQuotaSheet ||
+        showDemoSetupSheet ||
+        showExitDemoAlert ||
         showBackgroundTasksSheet ||
         showEasterEgg ||
         gatewayPickerState.isPresented ||
@@ -463,6 +507,56 @@ fun ConversationListScreen(
         archivingItem != null ||
         longPressedItem != null ||
         longPressedFolderSection != null
+    val keyboardCoordinator = com.antigravity.mobile.ui.util.LocalHardwareKeyboardCoordinator.current
+    val latestHomeBlocking by rememberUpdatedState(
+        hasBlockingHomeOverlay || quickNewChatPickerState.isPresented || showArchivedModal
+    )
+    val latestShowWorkspaceDrawerForEsc by rememberUpdatedState(showWorkspaceDrawer)
+    val latestIsSearchFocusedForEsc by rememberUpdatedState(isSearchFieldFocused)
+    val latestSearchQueryForEsc by rememberUpdatedState(searchQuery)
+    DisposableEffect(keyboardCoordinator) {
+        if (keyboardCoordinator == null) {
+            onDispose {}
+        } else {
+            val blockingProvider: () -> Boolean = { latestHomeBlocking }
+            val escapeHandler: () -> Boolean = {
+                when {
+                    gatewayPickerState.isPresented -> {
+                        gatewayPickerState.dismiss()
+                        true
+                    }
+                    quickNewChatPickerState.isPresented -> {
+                        quickNewChatPickerState.dismiss()
+                        true
+                    }
+                    latestShowWorkspaceDrawerForEsc -> {
+                        showWorkspaceDrawer = false
+                        true
+                    }
+                    latestIsSearchFocusedForEsc -> {
+                        if (latestSearchQueryForEsc.isNotEmpty()) {
+                            swipeCoordinator.closeAll()
+                            viewModel.onSearchQueryChanged("")
+                        } else {
+                            homeFocusManager.clearFocus()
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+            keyboardCoordinator.homeOverlayBlockingProvider = blockingProvider
+            keyboardCoordinator.homeEscapeHandler = escapeHandler
+            onDispose {
+                if (keyboardCoordinator.homeOverlayBlockingProvider === blockingProvider) {
+                    keyboardCoordinator.homeOverlayBlockingProvider = null
+                }
+                if (keyboardCoordinator.homeEscapeHandler === escapeHandler) {
+                    keyboardCoordinator.homeEscapeHandler = null
+                }
+            }
+        }
+    }
     val successConversationCount = (uiState as? ConversationListUiState.Success)?.conversations?.size ?: 0
     DisposableEffect(hasBlockingHomeOverlay) {
         com.antigravity.mobile.data.service.GatewayVersionGuard.canPresentAlertProvider = { !hasBlockingHomeOverlay }
@@ -473,9 +567,10 @@ fun ConversationListScreen(
         searchQuery.isEmpty(),
         selectedWorkspaceFilter == null,
         hasBlockingHomeOverlay,
+        cardIconWorkspaceFilterEnabled,
         firstCardWorkspaceIconBoundsInRoot.width > 0f
     ) {
-        if (hasBlockingHomeOverlay || searchQuery.isNotEmpty() || selectedWorkspaceFilter != null) {
+        if (hasBlockingHomeOverlay || !cardIconWorkspaceFilterEnabled || searchQuery.isNotEmpty() || selectedWorkspaceFilter != null) {
             dismissHomeDiscoveryTooltips()
             return@LaunchedEffect
         }
@@ -510,6 +605,8 @@ fun ConversationListScreen(
             renamingGateway = null
             removingGateway = null
             showQuotaSheet = false
+            showDemoSetupSheet = false
+            showExitDemoAlert = false
             showBackgroundTasksSheet = false
             showNewConvSheet = false
             showSettingsSheet = false
@@ -551,6 +648,8 @@ fun ConversationListScreen(
             renamingGateway = null
             removingGateway = null
             showQuotaSheet = false
+            showDemoSetupSheet = false
+            showExitDemoAlert = false
             showBackgroundTasksSheet = false
             showSettingsSheet = false
             showWorkspaceDrawer = false
@@ -579,7 +678,7 @@ fun ConversationListScreen(
 
     // 仅在搜索词真正发生变化时回到顶部，避免从详情页返回重建组合后把已恢复的列表滚动位置重置回 0
     LaunchedEffect(searchQuery) {
-        swipedConversationId = null
+        swipeCoordinator.closeAll()
         if (searchQuery != previousSearchQuery) {
             previousSearchQuery = searchQuery
             if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
@@ -589,7 +688,7 @@ fun ConversationListScreen(
     }
 
     LaunchedEffect(selectedWorkspaceFilter) {
-        swipedConversationId = null
+        swipeCoordinator.closeAll()
         val currentKey = selectedWorkspaceFilter?.let { when { it.isPureChat -> "__chat__"; it.isStarred -> "__starred__"; it.isArchived -> "__archived__"; else -> "ws:${it.displayName}" } }
         if (currentKey != previousFilterKey) {
             previousFilterKey = currentKey
@@ -600,7 +699,7 @@ fun ConversationListScreen(
     }
 
     LaunchedEffect(uiState) {
-        swipedConversationId = null
+        swipeCoordinator.closeAll()
     }
 
     LaunchedEffect(highlightedFolderId) {
@@ -615,7 +714,7 @@ fun ConversationListScreen(
 
     val startNewConversationInSection: (WorkspaceSection) -> Unit = { section ->
         dismissHomeDiscoveryTooltips()
-        swipedConversationId = null
+        swipeCoordinator.closeAll()
         showWorkspaceDrawer = false
         haptic.light()
         val project = viewModel.resolveProjectForSection(section)
@@ -633,7 +732,7 @@ fun ConversationListScreen(
 
     val jumpToWorkspaceFolder: (WorkspaceSection) -> Unit = { section ->
         dismissHomeDiscoveryTooltips()
-        swipedConversationId = null
+        swipeCoordinator.closeAll()
         haptic.medium()
         if (selectedWorkspaceFilter != null) {
             viewModel.clearWorkspaceFilter()
@@ -773,7 +872,246 @@ fun ConversationListScreen(
             topBarHeight = topBarHeight,
             isDark = colors.isDark,
             listScrollOffsetPxProvider = listScrollOffsetPxProvider,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize(),
+            topBarOverlay = {
+                // 2. Sticky iOS-Style Top Bar (Header) — hosted below the Rainbow M canvas so
+                // scrolled list cards hide cleanly behind the Top Bar while the lifting brand M
+                // floats freely upward without getting sliced off by the Top Bar's opaque background.
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        // The header is layered over the scrolling list. Its background alone does not
+                        // participate in pointer hit testing, so blank areas can otherwise click a row
+                        // that has scrolled underneath it.
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = {}
+                        )
+                        .background(colors.background)
+                        .statusBarsPadding()
+                        .heightIn(min = 52.dp)
+                ) {
+                    // Settings Button (Left — tap opens Settings, long-press copies field diagnostic logs)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 12.dp)
+                            .size(44.dp)
+                            .combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button,
+                                onLongClickLabel = "导出诊断报告 (.md)".loc,
+                                onClick = {
+                                    dismissHomeDiscoveryTooltips()
+                                    swipeCoordinator.closeAll()
+                                    openSettings(false, null)
+                                },
+                                onLongClick = {
+                                    dismissHomeDiscoveryTooltips()
+                                    swipeCoordinator.closeAll()
+                                    haptic.light()
+                                    android.widget.Toast.makeText(
+                                        screenContext,
+                                        "正在生成诊断报告...".loc,
+                                        android.widget.Toast.LENGTH_SHORT
+                                    ).show()
+                                    p3Scope.launch {
+                                        val res = viewModel.exportFieldDiagnosticMarkdown(screenContext)
+                                        haptic.success()
+                                        com.antigravity.mobile.data.service.DiagnosticLogStore.shareDiagnosticMarkdownFile(
+                                            context = screenContext,
+                                            file = res.file,
+                                            chooserTitle = "导出诊断报告 (.md)".loc
+                                        )
+                                    }
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(colors.surface)
+                                .border(0.8.dp, colors.border, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Settings,
+                                contentDescription = "设置".loc,
+                                tint = colors.accentIndigo,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        AppUpdateBadgeDot(
+                            modifier = Modifier.align(Alignment.TopEnd)
+                        )
+                    }
+
+                    if (cardIconWorkspaceFilterEnabled && showWorkspaceFilterTip && firstCardWorkspaceIconBoundsInRoot.width > 0f && firstCardWorkspaceIconBoundsInRoot.top > 120f) {
+                        com.antigravity.mobile.ui.components.DiscoveryTooltipBubble(
+                            anchorBoundsInRoot = firstCardWorkspaceIconBoundsInRoot,
+                            icon = Icons.Default.Folder,
+                            text = "轻点图标按项目筛选".loc,
+                            arrowEdge = com.antigravity.mobile.ui.components.TooltipArrowEdge.BOTTOM,
+                            onDismiss = dismissHomeDiscoveryTooltips
+                        )
+                    }
+
+                    // Centered segmented switcher: host selection and engine selection share one capsule.
+                    if (activeGateway != null && !viewModel.prefs.isDemoMode) {
+                        Surface(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .clip(RoundedCornerShape(999.dp))
+                                .border(0.8.dp, colors.border, RoundedCornerShape(999.dp)),
+                            color = colors.surface,
+                            contentColor = colors.textPrimary
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Row(
+                                    modifier = Modifier
+                                        .onGloballyPositioned { hostPickerBounds = it.boundsInRoot() }
+                                        .clip(RoundedCornerShape(topStart = 999.dp, bottomStart = 999.dp))
+                                        .clickable(
+                                            enabled = hasMultipleGateways && viewModel.prefs.isPaired(),
+                                            role = Role.Button,
+                                            onClick = openGatewayPickerFromHeader
+                                        )
+                                        .semantics {
+                                            role = Role.Button
+                                            contentDescription = "切换主机，当前为 ${activeGateway.resolvedDisplayName}"
+                                        }
+                                        .padding(start = 9.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Computer,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp),
+                                        tint = colors.textSecondary
+                                    )
+                                    Text(
+                                        text = activeGateway.resolvedDisplayName,
+                                        modifier = Modifier.widthIn(max = 112.dp),
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (hasInactivePendingAction) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(5.5.dp)
+                                                .clip(CircleShape)
+                                                .background(colors.accentOrange)
+                                        )
+                                    }
+                                    if (hasMultipleGateways && viewModel.prefs.isPaired()) {
+                                        Icon(
+                                            imageVector = Icons.Default.KeyboardArrowDown,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
+                                            tint = colors.textSecondary
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .padding(vertical = 7.dp)
+                                        .width(1.dp)
+                                        .height(17.dp)
+                                        .background(colors.border)
+                                )
+                                EnginePicker(activeGateway, joinedCapsule = true)
+                            }
+                        }
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(horizontal = 66.dp)
+                                .padding(horizontal = 8.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = resolvedHomeLargeTitle,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 18.sp,
+                                color = colors.textPrimary,
+                                textAlign = TextAlign.Center,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    // New Conversation Button (Right): tap = workspace picker/active filter; long-press = direct Pure Chat + auto-keyboard
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 12.dp)
+                            .size(44.dp)
+                            .combinedClickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                role = Role.Button,
+                                onLongClickLabel = "新对话 · 不关联任何工作区".loc,
+                                onClick = {
+                                    swipeCoordinator.closeAll()
+                                    val activeFilter = selectedWorkspaceFilter
+                                    val directProject = activeFilter?.let { viewModel.resolveProjectForFilter(it) }
+                                    if (directProject != null) {
+                                        haptic.light()
+                                        viewModel.prefs.recordLastUsedQuickNewWorkspace(directProject)
+                                        val draftSession = viewModel.createLocalDraftSession(directProject)
+                                        val title = if (directProject.isPureChat) "新对话".loc else directProject.displayName
+                                        onSelectConversation(draftSession.id, title, true, false, com.antigravity.mobile.data.model.ConversationStatus.IDLE, null)
+                                    } else {
+                                        viewModel.loadProjects()
+                                        showNewConvSheet = true
+                                    }
+                                },
+                                onLongClick = {
+                                    swipeCoordinator.closeAll()
+                                    haptic.medium()
+                                    val draftSession = viewModel.createLocalDraftSession(ProjectItem.PURE_CHAT)
+                                    onSelectConversation(draftSession.id, "新对话".loc, true, false, com.antigravity.mobile.data.model.ConversationStatus.IDLE, null)
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(colors.surface)
+                                .border(0.8.dp, colors.border, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "新建会话".loc,
+                                tint = colors.accentIndigo,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    // Bottom hairline border when scrolled (pure draw-phase alpha via graphicsLayer)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(0.6.dp)
+                            .align(Alignment.BottomCenter)
+                            .graphicsLayer { alpha = topBarDividerAlphaProvider() }
+                            .background(colors.border)
+                    )
+                }
+            }
         ) {
             when (val state = uiState) {
                 is ConversationListUiState.Loading -> {
@@ -847,7 +1185,7 @@ fun ConversationListScreen(
                             searchCollapsedBranchParentIds = searchCollapsedBranchParentIds,
                             manuallyCollapsedActionBranchParentIds = manuallyCollapsedActionBranchParentIds,
                             onToggleBranchGroup = { parentId, hasAction ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.toggleBranchGroup(parentId, hasAction)
                             },
@@ -869,14 +1207,14 @@ fun ConversationListScreen(
                             onWorkspaceTagTap = { item ->
                                 dismissHomeDiscoveryTooltips()
                                 com.antigravity.mobile.data.service.DiscoveryTooltipManager.markWorkspaceFilterTipSeen(screenContext)
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.toggleWorkspaceFilter(item)
                             },
                             onSelectWorkspaceFilter = { filter ->
                                 dismissHomeDiscoveryTooltips()
                                 com.antigravity.mobile.data.service.DiscoveryTooltipManager.markWorkspaceFilterTipSeen(screenContext)
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 if (filter == WorkspaceFilter.Archived) {
                                     showArchivedModal = true
@@ -886,7 +1224,7 @@ fun ConversationListScreen(
                             },
                             onClearWorkspaceFilter = {
                                 dismissHomeDiscoveryTooltips()
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.clearWorkspaceFilter()
                             },
@@ -895,7 +1233,7 @@ fun ConversationListScreen(
                             groupConversationsByWorkspace = groupConversationsByWorkspace,
                             onToggleGrouping = {
                                 dismissHomeDiscoveryTooltips()
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 val nextGrouped = !groupConversationsByWorkspace
                                 if (nextGrouped && selectedWorkspaceFilter != null && selectedWorkspaceFilter != WorkspaceFilter.Archived) {
@@ -903,30 +1241,52 @@ fun ConversationListScreen(
                                 }
                                 viewModel.prefs.groupConversationsByWorkspace = nextGrouped
                             },
-                            showHomeStatusFilterBar = showHomeStatusFilterBar,
-                            onToggleStatusFilterBar = {
+                            conversationGroupBy = conversationGroupBy,
+                            sortProjectFoldersByRecentActivity = sortProjectFoldersByRecentActivity,
+                            onSelectGroupBy = { mode ->
                                 dismissHomeDiscoveryTooltips()
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
-                                viewModel.prefs.showHomeStatusFilterBar = !showHomeStatusFilterBar
+                                if (mode != com.antigravity.mobile.data.service.ConversationGroupBy.NONE &&
+                                    selectedWorkspaceFilter != null &&
+                                    selectedWorkspaceFilter != WorkspaceFilter.Archived
+                                ) {
+                                    viewModel.clearWorkspaceFilter()
+                                }
+                                viewModel.prefs.conversationGroupBy = mode
                             },
-                            showConversationBranchBadge = showConversationBranchBadge,
-                            onToggleBranchBadge = {
+                            onToggleSortProjectsByRecentActivity = {
                                 dismissHomeDiscoveryTooltips()
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
-                                viewModel.prefs.showConversationBranchBadge = !showConversationBranchBadge
+                                viewModel.prefs.sortProjectFoldersByRecentActivity = !sortProjectFoldersByRecentActivity
+                            },
+                            showHomeStatusFilterBar = showHomeStatusFilterBar,
+                            showConversationBranchBadge = showConversationBranchBadge,
+                            cardIconWorkspaceFilterEnabled = cardIconWorkspaceFilterEnabled,
+                            showActiveHostAsHomeTitle = showActiveHostAsHomeTitle,
+                            onToggleShowActiveHostAsHomeTitle = {
+                                dismissHomeDiscoveryTooltips()
+                                swipeCoordinator.closeAll()
+                                haptic.light()
+                                viewModel.prefs.showActiveHostAsHomeTitle = !showActiveHostAsHomeTitle
+                            },
+                            onToggleWeeklyPaceCursor = {
+                                dismissHomeDiscoveryTooltips()
+                                swipeCoordinator.closeAll()
+                                haptic.light()
+                                viewModel.prefs.weeklyPaceCursorEnabled = !viewModel.prefs.weeklyPaceCursorEnabled
                             },
                             selectedStatusFilter = selectedStatusFilter,
                             statusFilterCounts = statusFilterCounts,
                             onSelectStatusFilter = { filter ->
                                 dismissHomeDiscoveryTooltips()
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.selectStatusFilter(filter)
                             },
                             onClearStatusFilter = {
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.clearStatusFilter()
                             },
@@ -940,28 +1300,28 @@ fun ConversationListScreen(
                             onConsumePendingScrollToFolder = { pendingScrollToFolderId = null },
                             onOpenWorkspaceDrawer = {
                                 dismissHomeDiscoveryTooltips()
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 showWorkspaceDrawer = true
                             },
                             onToggleAllFoldersCollapse = { sections ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.toggleAllFoldersCollapse(sections)
                             },
                             onToggleFolderCollapse = { folderId ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.toggleFolderCollapse(folderId)
                             },
                             onLongPressFolder = { section ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.longPress()
                                 longPressedFolderSection = section
                             },
                             onNewConversationInFolder = startNewConversationInSection,
                             onToggleFolderOverflow = { folderId ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 haptic.light()
                                 viewModel.toggleFolderOverflow(folderId)
                             },
@@ -975,7 +1335,9 @@ fun ConversationListScreen(
                                     firstCardWorkspaceIconBoundsInRoot = rect
                                 }
                             },
-                            contentResults = run {
+                            contentResults = if (contentResults.isEmpty()) {
+                                emptyList()
+                            } else {
                                 val visibleIds = state.conversations.mapTo(HashSet(state.conversations.size)) { it.id }
                                 val seenHitIds = HashSet<String>(contentResults.size)
                                 contentResults.filter { hit ->
@@ -1028,13 +1390,18 @@ fun ConversationListScreen(
                             onHeroLongPressOpened = handleHeroLongPressOpened,
                             onSelectGatewayProfile = handleSelectGatewayProfile,
                             onAddGateway = onAddGateway,
+                            isDemoMode = isDemoMode,
+                            onDemoConnectScan = onDirectScan,
+                            onDemoOpenSetupGuide = { showDemoSetupSheet = true },
+                            onDemoManualPair = onManualPair,
+                            onDemoExit = { showExitDemoAlert = true },
                             onQuotaTap = {
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 showQuotaSheet = true
                                 viewModel.loadQuotas()
                             },
                             onBackgroundTasksTap = {
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 showBackgroundTasksSheet = true
                             },
                             onRefresh = { viewModel.loadConversations() },
@@ -1044,29 +1411,28 @@ fun ConversationListScreen(
                             },
                             onSelect = onSelectConversation,
                             onRename = { item ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 if (!item.isDraft) {
                                     longPressedItem = item
                                 }
                             },
                             onDelete = { item ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 deletingItem = item
                             },
                             onPin = { item ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 if (!item.isSideQuestion) {
                                     pinningItem = item
                                 }
                             },
                             onArchive = { item ->
-                                swipedConversationId = null
+                                swipeCoordinator.closeAll()
                                 if (!item.isDraft && !item.isSideQuestion) {
                                     archivingItem = item
                                 }
                             },
-                            swipedConversationId = swipedConversationId,
-                            onSwipedConversationIdChange = { swipedConversationId = it }
+                            swipeCoordinator = swipeCoordinator
                         )
                     }
                 }
@@ -1081,288 +1447,197 @@ fun ConversationListScreen(
             // iOS-Style Floating Bottom Search Bar (as specified in session_list.jpg)
             // In tablet split mode, only lift with the software keyboard when the sidebar search
             // field itself holds focus so typing in the right-pane chat keeps this bar anchored.
-            var isSearchFieldFocused by remember { mutableStateOf(false) }
+            val searchFocusRequester = remember { FocusRequester() }
+            var searchFieldValue by remember { mutableStateOf(TextFieldValue(searchQuery, selection = TextRange(searchQuery.length))) }
+            var wasHomeSearchComposing by remember { mutableStateOf(false) }
+            var lastHomeSearchCompEndMs by remember { mutableLongStateOf(0L) }
+            LaunchedEffect(searchQuery) {
+                if (searchFieldValue.text != searchQuery) {
+                    searchFieldValue = TextFieldValue(searchQuery, selection = TextRange(searchQuery.length))
+                    wasHomeSearchComposing = false
+                }
+            }
+            LaunchedEffect(focusSearchSignal) {
+                if (focusSearchSignal > 0) {
+                    runCatching { searchFocusRequester.requestFocus() }
+                }
+            }
             val searchBarInsets = if (isInSplitLayout && !isSearchFieldFocused) {
                 WindowInsets.navigationBars
             } else {
                 WindowInsets.navigationBars.union(WindowInsets.ime)
             }
-            Box(
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .windowInsetsPadding(searchBarInsets)
-                    .padding(horizontal = if (isInSplitLayout) 14.dp else 24.dp, vertical = 14.dp)
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(colors.surface)
-                    .border(0.8.dp, colors.border, RoundedCornerShape(26.dp))
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .padding(horizontal = if (isInSplitLayout) 14.dp else 20.dp, vertical = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                HomeQuickViewMenuButton(
+                    groupConversationsByWorkspace = groupConversationsByWorkspace,
+                    conversationGroupBy = conversationGroupBy,
+                    showHomeStatusFilterBar = showHomeStatusFilterBar,
+                    showConversationBranchBadge = showConversationBranchBadge,
+                    cardIconWorkspaceFilterEnabled = cardIconWorkspaceFilterEnabled,
+                    showFloatingQuickNewChatButton = showFloatingQuickNewChatButton,
+                    archivedCount = archivedCount,
+                    onToggleGrouping = {
+                        dismissHomeDiscoveryTooltips()
+                        swipeCoordinator.closeAll()
+                        haptic.light()
+                        val nextGrouped = !groupConversationsByWorkspace
+                        if (nextGrouped && selectedWorkspaceFilter != null && selectedWorkspaceFilter != WorkspaceFilter.Archived) {
+                            viewModel.clearWorkspaceFilter()
+                        }
+                        viewModel.prefs.groupConversationsByWorkspace = nextGrouped
+                    },
+                    onToggleStatusFilterBar = {
+                        dismissHomeDiscoveryTooltips()
+                        swipeCoordinator.closeAll()
+                        haptic.light()
+                        viewModel.prefs.showHomeStatusFilterBar = !showHomeStatusFilterBar
+                    },
+                    onToggleBranchBadge = {
+                        dismissHomeDiscoveryTooltips()
+                        swipeCoordinator.closeAll()
+                        haptic.light()
+                        viewModel.prefs.showConversationBranchBadge = !showConversationBranchBadge
+                    },
+                    onToggleCardIconWorkspaceFilter = {
+                        dismissHomeDiscoveryTooltips()
+                        swipeCoordinator.closeAll()
+                        haptic.light()
+                        viewModel.prefs.cardIconWorkspaceFilterEnabled = !cardIconWorkspaceFilterEnabled
+                    },
+                    onToggleFloatingQuickNewChat = {
+                        dismissHomeDiscoveryTooltips()
+                        swipeCoordinator.closeAll()
+                        haptic.light()
+                        val next = !showFloatingQuickNewChatButton
+                        viewModel.prefs.showFloatingQuickNewChatButton = next
+                        if (next && cachedAndLoadedProjects.isEmpty()) {
+                            viewModel.loadProjects()
+                        }
+                        if (!next && quickNewChatPickerState.isPresented) {
+                            quickNewChatPickerState.dismiss()
+                        }
+                    },
+                    onOpenArchived = {
+                        dismissHomeDiscoveryTooltips()
+                        swipeCoordinator.closeAll()
+                        haptic.light()
+                        showArchivedModal = true
+                    }
+                )
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .clip(RoundedCornerShape(26.dp))
+                        .background(colors.surface)
+                        .border(0.8.dp, colors.border, RoundedCornerShape(26.dp))
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = "搜索".loc,
-                        tint = colors.textSecondary,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = {
-                            swipedConversationId = null
-                            viewModel.onSearchQueryChanged(it)
-                        },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = colors.textPrimary,
-                            fontSize = 15.sp
-                        ),
-                        cursorBrush = SolidColor(colors.accentIndigo),
-                        decorationBox = { innerTextField ->
-                            if (searchQuery.isEmpty()) {
-                                val placeholderText = selectedWorkspaceFilter?.let {
-                                    "在「%s」中搜索...".loc(it.displayName)
-                                } ?: "搜索会话或工作区...".loc
-                                Text(
-                                    text = placeholderText,
-                                    color = colors.textSecondary,
-                                    fontSize = 15.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            innerTextField()
-                        },
-                        modifier = Modifier
-                            .weight(1f)
-                            .onFocusChanged { state ->
-                                isSearchFieldFocused = state.isFocused
-                            }
-                    )
-                    if (searchQuery.isNotEmpty()) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "清除".loc,
-                            tint = colors.textMuted,
-                            modifier = Modifier
-                                .size(18.dp)
-                                .clip(CircleShape)
-                                .combinedClickable(onClick = {
-                                    swipedConversationId = null
-                                    viewModel.onSearchQueryChanged("")
-                                })
+                            imageVector = Icons.Default.Search,
+                            contentDescription = "搜索".loc,
+                            tint = colors.textSecondary,
+                            modifier = Modifier.size(18.dp)
                         )
-                    }
-                }
-            }
-        }
-
-        // 2. Sticky iOS-Style Top Bar (Header)
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .fillMaxWidth()
-                // The header is layered over the scrolling list. Its background alone does not
-                // participate in pointer hit testing, so blank areas can otherwise click a row
-                // that has scrolled underneath it.
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = {}
-                )
-                .background(colors.background)
-                .statusBarsPadding()
-                .heightIn(min = 52.dp)
-        ) {
-            // Settings Button (Left — tap opens Settings, long-press copies field diagnostic logs)
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 12.dp)
-                    .size(44.dp)
-                    .combinedClickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {
-                            dismissHomeDiscoveryTooltips()
-                            swipedConversationId = null
-                            openSettings(false, null)
-                        },
-                        onLongClick = {
-                            dismissHomeDiscoveryTooltips()
-                            swipedConversationId = null
-                            haptic.light()
-                            android.widget.Toast.makeText(
-                                screenContext,
-                                "正在生成诊断报告...".loc,
-                                android.widget.Toast.LENGTH_SHORT
-                            ).show()
-                            p3Scope.launch {
-                                val res = viewModel.exportFieldDiagnosticMarkdown(screenContext)
-                                haptic.success()
-                                com.antigravity.mobile.data.service.DiagnosticLogStore.shareDiagnosticMarkdownFile(
-                                    context = screenContext,
-                                    file = res.file,
-                                    chooserTitle = "导出诊断报告 (.md)".loc
-                                )
-                            }
-                        }
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(colors.surface)
-                        .border(0.8.dp, colors.border, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = "设置".loc,
-                        tint = colors.accentIndigo,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                AppUpdateBadgeDot(
-                    modifier = Modifier.align(Alignment.TopEnd)
-                )
-            }
-
-            if (showWorkspaceFilterTip && firstCardWorkspaceIconBoundsInRoot.width > 0f && firstCardWorkspaceIconBoundsInRoot.top > 120f) {
-                com.antigravity.mobile.ui.components.DiscoveryTooltipBubble(
-                    anchorBoundsInRoot = firstCardWorkspaceIconBoundsInRoot,
-                    icon = Icons.Default.Folder,
-                    text = "轻点图标按项目筛选".loc,
-                    arrowEdge = com.antigravity.mobile.ui.components.TooltipArrowEdge.BOTTOM,
-                    onDismiss = dismissHomeDiscoveryTooltips
-                )
-            }
-
-            // Centered segmented switcher: host selection and engine selection share one capsule.
-            if (activeGateway != null && !viewModel.prefs.isDemoMode) {
-                Surface(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .clip(RoundedCornerShape(999.dp))
-                        .border(0.8.dp, colors.border, RoundedCornerShape(999.dp)),
-                    color = colors.surface,
-                    contentColor = colors.textPrimary
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Row(
-                            modifier = Modifier
-                                .onGloballyPositioned { hostPickerBounds = it.boundsInRoot() }
-                                .clip(RoundedCornerShape(topStart = 999.dp, bottomStart = 999.dp))
-                                .clickable(
-                                    enabled = hasMultipleGateways && viewModel.prefs.isPaired(),
-                                    role = androidx.compose.ui.semantics.Role.Button,
-                                    onClick = openGatewayPickerFromHeader
-                                )
-                                .semantics {
-                                    role = androidx.compose.ui.semantics.Role.Button
-                                    contentDescription = "切换主机，当前为 ${activeGateway.resolvedDisplayName}"
+                        BasicTextField(
+                            value = searchFieldValue,
+                            onValueChange = { next ->
+                                val nowComposing = next.composition != null
+                                if (wasHomeSearchComposing && !nowComposing) {
+                                    lastHomeSearchCompEndMs = android.os.SystemClock.uptimeMillis()
                                 }
-                                .padding(start = 9.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Computer,
-                                contentDescription = null,
-                                modifier = Modifier.size(15.dp),
-                                tint = colors.textSecondary
-                            )
-                            Text(
-                                text = activeGateway.resolvedDisplayName,
-                                modifier = Modifier.widthIn(max = 112.dp),
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (hasMultipleGateways && viewModel.prefs.isPaired()) {
-                                Icon(
-                                    imageVector = Icons.Default.KeyboardArrowDown,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp),
-                                    tint = colors.textSecondary
-                                )
-                            }
-                        }
-                        Box(
+                                wasHomeSearchComposing = nowComposing
+                                searchFieldValue = next
+                                if (next.text != searchQuery) {
+                                    swipeCoordinator.closeAll()
+                                    viewModel.onSearchQueryChanged(next.text)
+                                }
+                            },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = colors.textPrimary,
+                                fontSize = 15.sp
+                            ),
+                            cursorBrush = SolidColor(colors.accentIndigo),
+                            decorationBox = { innerTextField ->
+                                if (searchQuery.isEmpty()) {
+                                    val placeholderText = selectedWorkspaceFilter?.let {
+                                        "在「%s」中搜索...".loc(it.displayName)
+                                    } ?: "搜索会话或工作区...".loc
+                                    Text(
+                                        text = placeholderText,
+                                        color = colors.textSecondary,
+                                        fontSize = 15.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                innerTextField()
+                            },
                             modifier = Modifier
-                                .padding(vertical = 7.dp)
-                                .width(1.dp)
-                                .height(17.dp)
-                                .background(colors.border)
+                                .weight(1f)
+                                .focusRequester(searchFocusRequester)
+                                .onFocusChanged { state ->
+                                    isSearchFieldFocused = state.isFocused
+                                }
+                                .onPreviewKeyEvent { keyEvent ->
+                                    val native = keyEvent.nativeKeyEvent
+                                    if (native.action == android.view.KeyEvent.ACTION_DOWN &&
+                                        native.keyCode == android.view.KeyEvent.KEYCODE_ESCAPE &&
+                                        native.repeatCount == 0 &&
+                                        !native.isCtrlPressed &&
+                                        !native.isMetaPressed &&
+                                        !native.isAltPressed &&
+                                        !native.isShiftPressed &&
+                                        !com.antigravity.mobile.data.service.ChatKeyboardShortcutPolicy.isComposingOrRecentlyEnded(
+                                            isComposing = searchFieldValue.composition != null,
+                                            nowUptimeMs = native.eventTime,
+                                            lastCompositionEndUptimeMs = lastHomeSearchCompEndMs
+                                        )
+                                    ) {
+                                        if (searchQuery.isNotEmpty()) {
+                                            swipeCoordinator.closeAll()
+                                            viewModel.onSearchQueryChanged("")
+                                        } else {
+                                            homeFocusManager.clearFocus()
+                                        }
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                }
                         )
-                        EnginePicker(activeGateway, joinedCapsule = true)
+                        if (searchQuery.isNotEmpty()) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "清除".loc,
+                                tint = colors.textMuted,
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .combinedClickable(onClick = {
+                                        swipeCoordinator.closeAll()
+                                        viewModel.onSearchQueryChanged("")
+                                    })
+                            )
+                        }
                     }
                 }
             }
-
-            // New Conversation Button (Right): tap = workspace picker/active filter; long-press = direct Pure Chat + auto-keyboard
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .padding(end = 12.dp)
-                    .size(44.dp)
-                    .combinedClickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {
-                            swipedConversationId = null
-                            val activeFilter = selectedWorkspaceFilter
-                            val directProject = activeFilter?.let { viewModel.resolveProjectForFilter(it) }
-                            if (directProject != null) {
-                                haptic.light()
-                                val draftSession = viewModel.createLocalDraftSession(directProject)
-                                val title = if (directProject.isPureChat) "新对话".loc else directProject.displayName
-                                onSelectConversation(draftSession.id, title, true, false, com.antigravity.mobile.data.model.ConversationStatus.IDLE, null)
-                            } else {
-                                viewModel.loadProjects()
-                                showNewConvSheet = true
-                            }
-                        },
-                        onLongClick = {
-                            swipedConversationId = null
-                            haptic.medium()
-                            val draftSession = viewModel.createLocalDraftSession(ProjectItem.PURE_CHAT)
-                            onSelectConversation(draftSession.id, "新对话".loc, true, false, com.antigravity.mobile.data.model.ConversationStatus.IDLE, null)
-                        }
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(colors.surface)
-                        .border(0.8.dp, colors.border, CircleShape),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = "新建会话".loc,
-                        tint = colors.accentIndigo,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-
-            // Bottom hairline border when scrolled (pure draw-phase alpha via graphicsLayer)
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(0.6.dp)
-                    .align(Alignment.BottomCenter)
-                    .graphicsLayer { alpha = topBarDividerAlphaProvider() }
-                    .background(colors.border)
-            )
         }
 
         // 3. Hidden Hero Long-Press Multi-Gateway Switcher Overlay (mirrored to bottom model picker)
@@ -1472,6 +1747,98 @@ fun ConversationListScreen(
             }
         }
 
+        // 5.5 Floating Quick New Chat (+) button & slide-up workspace picker (iOS #193 parity)
+        LaunchedEffect(showFloatingQuickNewChatButton, hasBlockingHomeOverlay, showWorkspaceDrawer) {
+            if ((!showFloatingQuickNewChatButton || hasBlockingHomeOverlay || showWorkspaceDrawer) && quickNewChatPickerState.isPresented) {
+                quickNewChatPickerState.dismiss()
+            }
+        }
+        if (showFloatingQuickNewChatButton && !hasBlockingHomeOverlay && !showWorkspaceDrawer) {
+            val resolvedProjects = remember(cachedAndLoadedProjects, quickNewChatTargetVersion) {
+                if (cachedAndLoadedProjects.isNotEmpty()) {
+                    cachedAndLoadedProjects
+                } else {
+                    viewModel.prefs.cachedProjectsJson?.let { raw ->
+                        runCatching {
+                            com.antigravity.mobile.data.service.JsonConfig.instance.decodeFromString<List<ProjectItem>>(raw)
+                        }.getOrNull()
+                    }.orEmpty()
+                }
+            }
+            val openQuickTarget: (ProjectItem) -> Unit = { target ->
+                viewModel.prefs.recordLastUsedQuickNewWorkspace(target)
+                val draftSession = viewModel.createLocalDraftSession(target)
+                val title = if (target.isPureChat) {
+                    if (target.isCloud) "云端对话".loc else "新对话".loc
+                } else {
+                    target.displayName
+                }
+                onSelectConversation(
+                    draftSession.id,
+                    title,
+                    true,
+                    false,
+                    com.antigravity.mobile.data.model.ConversationStatus.IDLE,
+                    null
+                )
+            }
+            val handlePickerOption: (QuickNewChatPickerOption) -> Unit = { option ->
+                when (val act = option.action) {
+                    is QuickNewChatPickerAction.Project -> openQuickTarget(act.project)
+                    QuickNewChatPickerAction.PureChat -> openQuickTarget(ProjectItem.PURE_CHAT)
+                    QuickNewChatPickerAction.OpenAllPicker -> {
+                        viewModel.loadProjects()
+                        showNewConvSheet = true
+                    }
+                }
+            }
+            val targetNameSummary = remember(resolvedProjects, quickNewChatTargetVersion) {
+                viewModel.prefs.quickNewChatTargetSummary(resolvedProjects)
+            }
+            FloatingQuickNewChatButton(
+                pickerState = quickNewChatPickerState,
+                verticalRatio = floatingQuickNewChatVerticalRatio,
+                onLeadingEdge = floatingQuickNewChatOnLeadingEdge,
+                accessibilityTargetName = targetNameSummary,
+                bottomAvoidanceDp = 96f,
+                topAvoidanceDp = topBarHeight.value + 16f,
+                onPositionCommitted = { nextRatio, snapLeading ->
+                    viewModel.prefs.floatingQuickNewChatVerticalRatio = nextRatio
+                    viewModel.prefs.floatingQuickNewChatOnLeadingEdge = snapLeading
+                },
+                buildOptions = {
+                    val sectionKeys = (if (allWorkspaceSections.isNotEmpty()) allWorkspaceSections else workspaceSections)
+                        .filter { !it.isPureChat }
+                        .map { Triple(it.projectId, it.workspaceUri, it.workspaceName) }
+                    buildQuickNewChatPickerOptions(
+                        projects = resolvedProjects,
+                        sectionWorkspaceKeys = sectionKeys,
+                        prefs = viewModel.prefs,
+                        colors = colors
+                    )
+                },
+                onTap = {
+                    dismissHomeDiscoveryTooltips()
+                    swipeCoordinator.closeAll()
+                    val target = viewModel.prefs.resolveQuickNewChatProject(resolvedProjects)
+                    if (target != null) {
+                        openQuickTarget(target)
+                    } else {
+                        viewModel.loadProjects()
+                        showNewConvSheet = true
+                    }
+                },
+                onSelectOption = handlePickerOption,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(510f)
+            )
+            QuickNewChatSlidePickerOverlay(
+                state = quickNewChatPickerState,
+                onSelect = handlePickerOption
+            )
+        }
+
         // 6. Left-edge swipe gesture strip to open Workspace Quick Drawer (only when Workbench grouping is active & no blocking overlay is shown)
         val drawerSections = if (allWorkspaceSections.isNotEmpty()) allWorkspaceSections else workspaceSections
         if (groupConversationsByWorkspace &&
@@ -1513,7 +1880,7 @@ fun ConversationListScreen(
                                 if (!triggered && signedDx >= edgeTriggerPx && !latestShowWorkspaceDrawer) {
                                     triggered = true
                                     dismissHomeDiscoveryTooltips()
-                                    swipedConversationId = null
+                                    swipeCoordinator.closeAll()
                                     haptic.light()
                                     showWorkspaceDrawer = true
                                 }
@@ -1677,6 +2044,56 @@ fun ConversationListScreen(
                     onSaveOrchestratorExecutorModel = { id -> viewModel.saveOrchestratorExecutorModel(id) }
                 )
             }
+        }
+
+        if (showDemoSetupSheet) {
+            DesktopGatewaySetupBottomSheet(
+                showAIPromptSection = true,
+                onDismiss = { showDemoSetupSheet = false },
+                onReadyToScan = {
+                    showDemoSetupSheet = false
+                    onDirectScan()
+                }
+            )
+        }
+
+        if (showExitDemoAlert) {
+            AlertDialog(
+                onDismissRequest = { showExitDemoAlert = false },
+                containerColor = colors.surface,
+                title = {
+                    Text(
+                        text = "确定退出演示模式？".loc,
+                        color = colors.textPrimary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                },
+                text = {
+                    Text(
+                        text = "将退出演示模式并回到欢迎页，演示数据会被清除。".loc,
+                        color = colors.textSecondary
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            showExitDemoAlert = false
+                            onNavigateToPair()
+                        }
+                    ) {
+                        Text(
+                            text = "退出演示".loc,
+                            color = colors.accentRed,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showExitDemoAlert = false }) {
+                        Text(text = "取消".loc, color = colors.textSecondary)
+                    }
+                }
+            )
         }
 
         val activeMismatch = gwVersionMismatch

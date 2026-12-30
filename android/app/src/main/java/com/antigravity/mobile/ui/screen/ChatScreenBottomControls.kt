@@ -27,7 +27,9 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import com.antigravity.mobile.ui.viewmodel.SendDeliveryOverride
@@ -119,6 +121,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -220,6 +223,9 @@ import com.antigravity.mobile.ui.viewmodel.retryLoadMessages
 import com.antigravity.mobile.ui.viewmodel.saveDraftFor
 import com.antigravity.mobile.ui.viewmodel.sendAllQueuedMergedNow
 import com.antigravity.mobile.ui.viewmodel.sendQueuedMessageNow
+import com.antigravity.mobile.ui.viewmodel.deleteScheduledPrompt
+import com.antigravity.mobile.ui.viewmodel.resolveScheduledMediaUrl
+import com.antigravity.mobile.ui.viewmodel.sendScheduledPromptNow
 import com.antigravity.mobile.ui.viewmodel.skipInteraction
 import com.antigravity.mobile.ui.viewmodel.stopSubagent
 import com.antigravity.mobile.ui.viewmodel.stopTask
@@ -268,6 +274,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
             val hasFloatingCards = hasInlineError ||
                     showBottomTasksCard ||
                     showBottomSubagentsCard ||
+                    uiState.scheduledMessages.isNotEmpty() ||
                     uiState.queuedMessages.isNotEmpty() ||
                     uiState.pendingInteraction != null ||
                     isRecordingAudio ||
@@ -359,6 +366,33 @@ internal fun ColumnScope.ChatScreenBottomControls(
                             canStop = compat.isAvailable(com.antigravity.mobile.data.model.GatewayFeature.SUBAGENTS),
                             onOpen = openSubagent,
                             onStop = { viewModel.stopSubagent(it.conversationId) },
+                            onToggleExpand = { isExpanded ->
+                                handleFloatingCardToggle(isExpanded)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+
+                    if (uiState.scheduledMessages.isNotEmpty()) {
+                        ScheduledMessagesCard(
+                            items = uiState.scheduledMessages,
+                            onSendNow = { item ->
+                                dismissKeyboard()
+                                viewModel.sendScheduledPromptNow(item) { msg -> phase3Notice = msg }
+                            },
+                            onEdit = { item ->
+                                dismissKeyboard()
+                                editingScheduledPrompt = item
+                                showSchedulePromptDialog = true
+                            },
+                            onDelete = { item ->
+                                viewModel.deleteScheduledPrompt(item) { msg -> phase3Notice = msg }
+                            },
+                            resolveImageUrl = { raw -> viewModel.resolveScheduledMediaUrl(raw, thumb = true) },
+                            hasActiveQueuedMessages = uiState.queuedMessages.isNotEmpty(),
+                            graceWindowSec = uiState.scheduledGraceWindowSec,
+                            isInputFocused = isInputFocused || isImeVisible,
+                            cascadeId = uiState.cascadeId.ifBlank { cascadeId },
                             onToggleExpand = { isExpanded ->
                                 handleFloatingCardToggle(isExpanded)
                             },
@@ -555,8 +589,13 @@ internal fun ColumnScope.ChatScreenBottomControls(
                             } else {
                                 emptyList()
                             }
+                            val suggestedReplyTapToSend by (
+                                viewModel.prefs?.suggestedReplyTapToSendFlow
+                                    ?: remember { kotlinx.coroutines.flow.MutableStateFlow(false) }
+                            ).collectAsState()
                             QuickActionChips(
                                 activeModel = uiState.activeModel,
+                                isAnimatingModelChip = uiState.isRunning || uiState.isAwaitingResponse,
                                 onToggleModel = {
                                     permissionSlidePickerState.dismiss()
                                     workflowSlidePickerState.dismiss()
@@ -580,6 +619,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                 },
                                 suggestedResponses = visibleSuggestions,
                                 isPredictedSuggestion = uiState.isPredictedSuggestion,
+                                suggestedReplyTapToSend = suggestedReplyTapToSend,
                                 onSelectSuggestion = { chosen ->
                                     viewModel.dismissPredictedSuggestion(chosen)
                                     viewModel.onInputTextChanged(chosen)
@@ -660,6 +700,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                 effectivePermissionMode = uiState.effectiveConversationPermissionMode,
                                 isPermissionOverridden = uiState.isConversationPermissionOverridden,
                                 globalPermissionMode = uiState.permissionState.effectiveGlobalMode,
+                                showPermissionSandboxLabels = uiState.permissionState.showSandboxLabels,
                                 permissionSlidePickerState = permissionSlidePickerState,
                                 onSelectPermissionMode = { chosen ->
                                     showToolsPermissionTip = false
@@ -888,6 +929,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                             val wechatVoiceBarActiveBar by voicePrefs.wechatVoiceBarActiveFlow.collectAsState()
                             val liveCommittedText by dictationManager.liveCommittedText.collectAsState()
                             val liveInterimText by dictationManager.liveInterimText.collectAsState()
+                            val dictationSoundLevels by dictationManager.soundLevels.collectAsState()
                             val isWeChatHoldOverlay = enableVoiceMode &&
                                 enableWeChatHoldToTalkBar &&
                                 wechatVoiceBarActiveBar &&
@@ -1009,11 +1051,9 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                     )
                                                 }
                                                 else -> {
-                                                    Icon(
-                                                        imageVector = Icons.Default.GraphicEq,
-                                                        contentDescription = null,
-                                                        tint = colors.accentIndigo,
-                                                        modifier = Modifier.size(15.dp)
+                                                    DictationWaveformBars(
+                                                        levels = dictationSoundLevels,
+                                                        color = colors.accentIndigo
                                                     )
                                                     Text(
                                                         text = holdPromptText,
@@ -1065,19 +1105,15 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                 )
                                             }
                                             isDictationHoldActive -> {
-                                                Icon(
-                                                    imageVector = Icons.Default.GraphicEq,
-                                                    contentDescription = null,
-                                                    tint = colors.accentIndigo,
-                                                    modifier = Modifier.size(15.dp)
+                                                DictationWaveformBars(
+                                                    levels = dictationSoundLevels,
+                                                    color = colors.accentIndigo
                                                 )
                                             }
                                             else -> {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(8.dp)
-                                                        .clip(CircleShape)
-                                                        .background(colors.accentRed)
+                                                DictationWaveformBars(
+                                                    levels = dictationSoundLevels,
+                                                    color = colors.accentRed
                                                 )
                                             }
                                         }
@@ -1380,7 +1416,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                         } else {
                                             newValue
                                         }
-                                        composerState.fieldValue = expandedValue
+                                        composerState.updateFieldValue(expandedValue)
                                         if (expandedValue.text != inputText) {
                                             viewModel.onInputTextChanged(expandedValue.text)
                                         }
@@ -1392,6 +1428,12 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                             if (focusState.isFocused != isInputFocused) {
                                                 isInputFocused = focusState.isFocused
                                             }
+                                        }
+                                        .onPreviewKeyEvent { keyEvent ->
+                                            handleComposerPreviewKeyEvent(
+                                                keyEvent = keyEvent,
+                                                fromExpandedOverlay = false
+                                            )
                                         }
                                         .heightIn(min = 44.dp),
                                     textStyle = TextStyle(
@@ -1408,10 +1450,10 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                     },
                                     keyboardActions = KeyboardActions(
                                         onSend = {
-                                            if (inputText.isNotBlank() || uiState.selectedImages.isNotEmpty() || uiState.selectedFiles.isNotEmpty() || uiState.selectedSlashCommands.isNotEmpty() || uiState.selectedContextItems.isNotEmpty()) {
-                                                dismissKeyboard()
-                                                viewModel.sendCurrentMessage()
-                                            }
+                                            dispatchComposerSend(
+                                                deliveryOverride = SendDeliveryOverride.AUTO,
+                                                collapseExpandedOnSend = false
+                                            )
                                         }
                                     ),
                                     decorationBox = { innerTextField ->
@@ -1557,7 +1599,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                         .size(24.dp)
                                                         .clip(CircleShape)
                                                         .background(colors.textSecondary.copy(alpha = 0.14f))
-                                                        .clickable {
+                                                        .clickable(role = Role.Button) {
                                                             haptic.light()
                                                             isInputExpanded = true
                                                         },
@@ -1573,6 +1615,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                             }
                                             if (showInlineMic) {
                                                 val micCancelling = isInlineMicActive && isDictationCancelling
+                                                val inlineMicLabel = resolveInlineMicAccessibilityLabel(isDictating)
                                                 Box(
                                                     modifier = Modifier
                                                         .align(Alignment.BottomEnd)
@@ -1586,6 +1629,22 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                                 else -> Color.Transparent
                                                             }
                                                         )
+                                                        .semantics(mergeDescendants = true) {
+                                                            role = Role.Button
+                                                            contentDescription = inlineMicLabel
+                                                            onClick(label = null) {
+                                                                haptic.light()
+                                                                if (dictationManager.isDictating.value) {
+                                                                    dictationManager.stop()
+                                                                } else {
+                                                                    requestStartDictation(
+                                                                        com.antigravity.mobile.ui.util.DictationTriggerSource.INLINE_MIC,
+                                                                        false
+                                                                    )
+                                                                }
+                                                                true
+                                                            }
+                                                        }
                                                         .pointerInput(enableVoiceMode, isInVoiceCall) {
                                                             awaitEachGesture {
                                                                 val down = awaitFirstDown(requireUnconsumed = false)
@@ -1646,7 +1705,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                 ) {
                                                     Icon(
                                                         imageVector = if (micCancelling) Icons.Default.Close else Icons.Default.Mic,
-                                                        contentDescription = "语音输入".loc,
+                                                        contentDescription = null,
                                                         tint = if (isInlineMicActive) Color.White else colors.textSecondary,
                                                         modifier = Modifier.size(if (isInlineMicActive) 16.dp else 18.dp)
                                                     )
@@ -1677,7 +1736,7 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                 )
                                                 .clip(CircleShape)
                                                 .background(colors.accentRed)
-                                                .clickable {
+                                                .clickable(role = Role.Button) {
                                                     haptic.medium()
                                                     voiceCall.endCall()
                                                 },
@@ -1704,7 +1763,10 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                 )
                                                 .clip(CircleShape)
                                                 .background(colors.accentRed)
-                                                .clickable {
+                                                .semantics {
+                                                    contentDescription = "停止语音听写".loc
+                                                }
+                                                .clickable(role = Role.Button) {
                                                     haptic.medium()
                                                     dismissKeyboard()
                                                     dictationManager.stop()
@@ -1723,90 +1785,8 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                         // Send button: 44.dp circle, short tap follows default strategy,
                                         // long-press (~380ms) sends with opposite strategy when busy/queued.
                                         val isEnabled = hasSendableDraft && !hasUnuploadedFiles
-                                        val isBtwDraft = run {
-                                            val slashCmds = uiState.selectedSlashCommands
-                                            (slashCmds.size == 1 && slashCmds[0].name.equals("btw", ignoreCase = true)) ||
-                                                (slashCmds.isEmpty() && com.antigravity.mobile.data.model.SlashCommandFilter.parseTypedBtw(inputText.trim()) != null)
-                                        }
-                                        val isBusyOrQueued = isActivelyRunning || uiState.queuedMessages.isNotEmpty()
-                                        val isDraftCid = uiState.cascadeId.isBlank() || uiState.cascadeId.startsWith("local_draft_") || uiState.cascadeId.startsWith("draft_")
-                                        val canAlternateSend = isEnabled && isBusyOrQueued && !isDraftCid && !isBtwDraft
+                                        val canAlternateSend = canAlternateSendDraft(inputText, isActivelyRunning)
                                         val alternateTargetsImmediate = !isImmediateDeliveryStrategy
-                                        val triggerSendWithOverride: (SendDeliveryOverride) -> Unit = { deliveryOverride ->
-                                            val performSend: (String) -> Unit = { effectiveText ->
-                                                val trimmedSend = effectiveText.trim()
-                                                val slashCmds = uiState.selectedSlashCommands
-                                                val isSlashBtw = slashCmds.size == 1 && slashCmds[0].name.equals("btw", ignoreCase = true)
-                                                val parsedTypedBtw = if (slashCmds.isEmpty()) com.antigravity.mobile.data.model.SlashCommandFilter.parseTypedBtw(trimmedSend) else null
-                                                if (isSlashBtw || parsedTypedBtw != null) {
-                                                    val q = if (isSlashBtw) trimmedSend else (parsedTypedBtw ?: "")
-                                                    val hasExtras = uiState.selectedImages.isNotEmpty() || uiState.selectedFiles.isNotEmpty() || uiState.selectedContextItems.isNotEmpty()
-                                                    val cid = uiState.cascadeId
-                                                    val isDraftCidNow = cid.isBlank() || cid.startsWith("local_draft_") || cid.startsWith("draft_")
-                                                    if (!viewModel.checkFilesReadyForBtw()) {
-                                                        // attachmentNotice already updated; keep draft intact
-                                                    } else if ((q.isNotEmpty() || hasExtras) && !isDraftCidNow) {
-                                                        dismissKeyboard()
-                                                        composerState.stayInTextEditor = false
-                                                        composerState.suppressDraftTextBox = false
-                                                        val snap = viewModel.consumeDraftForBtw(effectiveText)
-                                                        coroutineScope.launch {
-                                                            val ok = viewModel.startBtwAndOpen(
-                                                                question = q,
-                                                                images = snap.images,
-                                                                files = snap.files,
-                                                                contextItems = snap.contextItems
-                                                            ) { newId, newTitle ->
-                                                                openChildConversation(newId, newTitle)
-                                                            }
-                                                            if (!ok) viewModel.restoreDraftForBtw(snap)
-                                                        }
-                                                    } else {
-                                                        dismissKeyboard()
-                                                        composerState.stayInTextEditor = false
-                                                        composerState.suppressDraftTextBox = false
-                                                        if (!hasExtras) {
-                                                            viewModel.onInputTextChanged("")
-                                                            viewModel.clearSlashCommands()
-                                                        }
-                                                        btwAnchorStepIndex = null
-                                                        btwAnchorPreview = null
-                                                        btwSelectedQuote = null
-                                                        showBtwSheet = true
-                                                    }
-                                                } else {
-                                                    val hasActiveBgWork = uiState.runningTasks.hasBlockingTasks || uiState.subagents.any { it.isRunning }
-                                                    if (deliveryOverride == SendDeliveryOverride.IMMEDIATE && hasActiveBgWork && !isDraftCid) {
-                                                        queuedItemToSendNow = null
-                                                        pendingSendAllMergedConfirm = false
-                                                        pendingForceImmediateDraftConfirm = true
-                                                        showSendQueuedNowConfirmDialog = true
-                                                    } else {
-                                                        dismissKeyboard()
-                                                        composerState.stayInTextEditor = false
-                                                        composerState.suppressDraftTextBox = false
-                                                        viewModel.sendCurrentMessage(deliveryOverride = deliveryOverride)
-                                                    }
-                                                }
-                                            }
-                                            if (isDictating || isDictationFinalizing) {
-                                                coroutineScope.launch {
-                                                    val result = dictationManager.stopAndFlushResult(timeoutMs = 15_000L)
-                                                    val currentDraft = viewModel.inputText.value
-                                                    val finalDraft = if (result.userEditedManually) {
-                                                        currentDraft
-                                                    } else {
-                                                        result.text.ifBlank { currentDraft }
-                                                    }
-                                                    if (finalDraft != currentDraft) {
-                                                        viewModel.onInputTextChanged(finalDraft)
-                                                    }
-                                                    performSend(finalDraft)
-                                                }
-                                            } else {
-                                                performSend(inputText)
-                                            }
-                                        }
                                         SendHoldCircleButton(
                                             diameter = 44.dp,
                                             iconSize = 19.dp,
@@ -1815,13 +1795,17 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                             alternateTargetsImmediate = alternateTargetsImmediate,
                                             colors = colors,
                                             onTapSend = {
-                                                triggerSendWithOverride(SendDeliveryOverride.AUTO)
+                                                dispatchComposerSend(
+                                                    deliveryOverride = SendDeliveryOverride.AUTO,
+                                                    collapseExpandedOnSend = false
+                                                )
                                             },
                                             onLongPressAlternateSend = {
                                                 haptic.medium()
-                                                triggerSendWithOverride(
-                                                    if (alternateTargetsImmediate) SendDeliveryOverride.IMMEDIATE
-                                                    else SendDeliveryOverride.QUEUE
+                                                dispatchComposerSend(
+                                                    deliveryOverride = if (alternateTargetsImmediate) SendDeliveryOverride.IMMEDIATE
+                                                    else SendDeliveryOverride.QUEUE,
+                                                    collapseExpandedOnSend = false
                                                 )
                                             }
                                         )
@@ -1833,7 +1817,12 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                 .size(44.dp)
                                                 .clip(CircleShape)
                                                 .background(colors.surfaceVariant)
-                                                .border(0.8.dp, colors.border.copy(alpha = 0.6f), CircleShape),
+                                                .border(0.8.dp, colors.border.copy(alpha = 0.6f), CircleShape)
+                                                .semantics {
+                                                    role = Role.Button
+                                                    contentDescription = "停止".loc
+                                                    disabled()
+                                                },
                                             contentAlignment = Alignment.Center
                                         ) {
                                             Box(
@@ -1858,7 +1847,10 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                 .clip(CircleShape)
                                                 .background(colors.surfaceVariant)
                                                 .border(0.8.dp, colors.border, CircleShape)
-                                                .clickable {
+                                                .semantics {
+                                                    contentDescription = "停止".loc
+                                                }
+                                                .clickable(role = Role.Button) {
                                                     dismissKeyboard()
                                                     requestCancelExecution()
                                                 },
@@ -1885,13 +1877,19 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                         } else {
                                             colors.accentIndigo
                                         }
+                                        val voiceBtnDesc = resolveVoiceModeAccessibilityLabel(isDictating)
                                         Box(
                                             modifier = Modifier
                                                 .size(44.dp)
                                                 .clip(CircleShape)
                                                 .background(voiceBg)
                                                 .border(0.8.dp, voiceBorder, CircleShape)
+                                                .semantics {
+                                                    contentDescription = voiceBtnDesc
+                                                }
                                                 .combinedClickable(
+                                                    role = Role.Button,
+                                                    onLongClickLabel = if (!isDictating) "开始语音听写".loc else null,
                                                     onClick = {
                                                         haptic.medium()
                                                         dismissKeyboard()
@@ -1901,11 +1899,13 @@ internal fun ColumnScope.ChatScreenBottomControls(
                                                             launchVoiceCall()
                                                         }
                                                     },
-                                                    onLongClick = {
-                                                        haptic.heavy()
-                                                        dismissKeyboard()
-                                                        toggleDictation()
-                                                    }
+                                                    onLongClick = if (!isDictating) {
+                                                        {
+                                                            haptic.heavy()
+                                                            dismissKeyboard()
+                                                            toggleDictation()
+                                                        }
+                                                    } else null
                                                 ),
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -1925,6 +1925,24 @@ internal fun ColumnScope.ChatScreenBottomControls(
             }
     }
 }
+
+internal fun resolveInlineMicAccessibilityLabel(isDictating: Boolean): String =
+    if (isDictating) "停止语音听写".loc else "语音输入".loc
+
+internal fun resolveVoiceModeAccessibilityLabel(isDictating: Boolean): String =
+    if (isDictating) "停止语音听写".loc else "实时语音对话".loc
+
+internal fun resolveSendPrimaryAccessibilityLabel(
+    canAlternateSend: Boolean,
+    alternateTargetsImmediate: Boolean
+): String = when {
+    canAlternateSend && alternateTargetsImmediate -> "加入队列".loc
+    canAlternateSend -> "立即发送".loc
+    else -> "发送".loc
+}
+
+internal fun resolveSendAlternateAccessibilityLabel(alternateTargetsImmediate: Boolean): String =
+    if (alternateTargetsImmediate) "立即发送".loc else "加入队列".loc
 
 @Composable
 internal fun SendHoldCircleButton(
@@ -1976,24 +1994,32 @@ internal fun SendHoldCircleButton(
         animationSpec = tween(durationMillis = 120),
         label = "send_btn_scale"
     )
-    val accessibilityDesc = when {
-        canAlternateSend && alternateTargetsImmediate -> "加入队列，长按立即发送".loc
-        canAlternateSend -> "立即发送，长按加入队列".loc
-        else -> "发送".loc
-    }
+    val accessibilityDesc = resolveSendPrimaryAccessibilityLabel(
+        canAlternateSend = canAlternateSend,
+        alternateTargetsImmediate = alternateTargetsImmediate
+    )
+    val alternateActionLabel = resolveSendAlternateAccessibilityLabel(alternateTargetsImmediate)
     val ringMarginPx = with(density) { 18.dp.toPx() }
     val ringStrokePx = with(density) { 2.5.dp.toPx() }
 
     Box(
         modifier = Modifier
             .size(diameter)
-            .semantics {
+            .semantics(mergeDescendants = true) {
                 role = Role.Button
                 contentDescription = accessibilityDesc
-                if (isEnabled) {
-                    onClick(label = "发送".loc) {
+                if (!isEnabled) {
+                    disabled()
+                } else {
+                    onClick(label = null) {
                         latestOnTap()
                         true
+                    }
+                    if (canAlternateSend) {
+                        onLongClick(label = alternateActionLabel) {
+                            latestOnAlternate()
+                            true
+                        }
                     }
                 }
             }
@@ -2099,6 +2125,48 @@ internal fun SendHoldCircleButton(
                 contentDescription = null,
                 tint = if (isEnabled) Color.White else colors.textSecondary.copy(alpha = 0.5f),
                 modifier = Modifier.size(if (isCharging) (iconSize - 1.dp) else iconSize)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun DictationWaveformBars(
+    levels: List<Float>,
+    color: Color,
+    modifier: Modifier = Modifier,
+    barCount: Int = 12,
+    maxBarHeight: Dp = 14.dp,
+    minBarHeight: Dp = 3.dp
+) {
+    val sampled = remember(levels, barCount) {
+        if (levels.isEmpty()) {
+            List(barCount) { 0f }
+        } else if (levels.size >= barCount) {
+            levels.takeLast(barCount)
+        } else {
+            List(barCount - levels.size) { 0f } + levels
+        }
+    }
+    Row(
+        modifier = modifier.height(maxBarHeight),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(1.5.dp)
+    ) {
+        sampled.forEachIndexed { idx, rawLevel ->
+            val clamped = rawLevel.coerceIn(0f, 1f)
+            val animatedLevel by animateFloatAsState(
+                targetValue = clamped,
+                animationSpec = tween(durationMillis = 80, easing = FastOutSlowInEasing),
+                label = "dictationBar_$idx"
+            )
+            val barHeight = minBarHeight + (maxBarHeight - minBarHeight) * animatedLevel
+            Box(
+                modifier = Modifier
+                    .width(2.dp)
+                    .height(barHeight)
+                    .clip(RoundedCornerShape(1.dp))
+                    .background(color.copy(alpha = 0.45f + 0.55f * animatedLevel))
             )
         }
     }

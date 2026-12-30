@@ -1,5 +1,6 @@
 package com.antigravity.mobile.ui.components
 
+import com.antigravity.mobile.ui.util.L10n
 import com.antigravity.mobile.ui.util.loc
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Spring
@@ -49,6 +50,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.hapticfeedback.HapticFeedback
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -458,6 +460,9 @@ fun ModelSlidePickerOverlay(
     val quotaAccount by ModelPickerQuotaCache.account.collectAsState()
     val quotaEnabled by ModelPickerQuotaCache.enabled.collectAsState()
     val quotaWeekly by ModelPickerQuotaCache.weekly.collectAsState()
+    val langPref by L10n.currentLangFlow.collectAsState()
+    val localeTags = LocalConfiguration.current.locales.toLanguageTags()
+    val currentLang = remember(langPref, localeTags) { L10n.currentLang }
     val context = LocalContext.current
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
 
@@ -591,16 +596,21 @@ fun ModelSlidePickerOverlay(
                                         state.dismiss()
                                     }
                                 } else if (state.hoveredRowIndex == index) {
-                                    val defIdx = row.defaultVariantIndex.coerceIn(0, row.variantsTopToBottom.lastIndex)
-                                    row.variantsTopToBottom.getOrNull(defIdx)?.let { chosen ->
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onSelectModel(chosen.id)
+                                    if (isCurrentActive) {
+                                        // Keep currently active effort tier instead of downgrading to default
                                         state.dismiss()
+                                    } else {
+                                        val defIdx = row.defaultVariantIndex.coerceIn(0, row.variantsTopToBottom.lastIndex)
+                                        row.variantsTopToBottom.getOrNull(defIdx)?.let { chosen ->
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onSelectModel(chosen.id)
+                                            state.dismiss()
+                                        }
                                     }
                                 } else {
                                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                                     state.hoveredRowIndex = index
-                                    state.hoveredVariantIndex = row.defaultVariantIndex
+                                    state.hoveredVariantIndex = null
                                 }
                             }
                         ) {
@@ -693,9 +703,9 @@ fun ModelSlidePickerOverlay(
                         verticalArrangement = Arrangement.spacedBy(ModelSlidePickerState.Layout.defaultRowSpacing)
                     ) {
                         row.variantsTopToBottom.forEachIndexed { vIdx, variant ->
-                            val isHovered = state.hoveredRowIndex == hoveredIdx && state.hoveredVariantIndex == vIdx
+                            val isHovered = !state.isInteractiveTapMode && state.hoveredRowIndex == hoveredIdx && state.hoveredVariantIndex == vIdx
                             val isCurrentActive = variant.id.equals(state.activeModelId, ignoreCase = true)
-                            val label = if (row.usesEffortLabels) variant.effortDisplayLabel else variant.label
+                            val label = if (row.usesEffortLabels) variant.effortDisplayLabelFor(currentLang) else variant.label
                             ModelPickerOptionRow(
                                 isHovered = isHovered,
                                 isCurrentActive = isCurrentActive,

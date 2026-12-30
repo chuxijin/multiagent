@@ -1,30 +1,22 @@
-# MultiAgent 1.3.9
+# MultiAgent 1.4.0
 
-本版本集成上游正式版 v1.3.9，保留 MultiAgent 品牌、AGY/Codex/OpenCode 引擎适配及 128 MiB 中继请求与响应上限。
+本版本集成上游正式版 `v1.4.0`，保留 MultiAgent 品牌、AGY/Codex/OpenCode 多引擎适配、Windows Codex 桥接与多连接聚合及 128 MiB 中继请求与响应上限，仅保留简体中文资源。
+
+## 上游 v1.4.0 同步亮点
+
+- **会话内定时发送（#257）**：支持自定义时间或下次 5h 额度重置 +1 分钟自动发送（含 20 分钟休眠宽限）。
+- **顶部「已固定」专区与三态排序同步（#238 / #277）**：最近更新 / 最近提问 / 手动排序全端同步。
+- **5h 额度自动预热与三类推送开关（#245 / #247）**：拆分任务完成 / 异常报错 / 审批确认独立开关。
+- **Android 体验升级**：9 档精细字号滑块（#249）、外接键盘快捷键与分层 `Esc`、选中渲染公式复制原始 LaTeX、Direct 版 Stable/Beta 通道切换（#276）与稳定性修复。
+- **Windows / 网关底层优化**：移除 Windows 服务管理的 `powershell.exe` 依赖改用纯 Go Win32 COM（#248）、修复 112GB WAL 读放大与高 CPU 刷盘风暴、修复多字节引用标签截断切片越界崩溃（#279/#280）及 14k+ 步超长会话防 OOM。
 
 ## Android 更新
 
-- 版本名 `1.3.9`，版本码 `109`，包名 `com.chuxijin.multiagent`。
-- 更新源为 `chuxijin/multiagent` 的正式版 Release，沿用 1.3.8 的 MultiAgent Release 签名。
-- 从本仓库安装的同签名旧版本可通过应用内检查更新安装；安装 Android 调试版或其他签名版本的设备不能保证覆盖升级，请勿直接卸载以免丢失数据。
+- 版本名 `1.4.0`，版本码 `125`。
+- 更新源为 `chuxijin/multiagent` 的正式版 Release，沿用 MultiAgent Release 签名。
+- 从本仓库安装的同签名旧版本可通过应用内检查更新安装；请勿直接卸载以免丢失数据。
 
 ## Windows MCG
 
 - 下载 `Multiagent-Windows-x64.zip`，包含 `mcg.exe` 及独立安装、启动脚本。
 - 使用 `.multiagent` 数据目录，保留现有配置与配对信息；本机 MGY 安装不受影响。
-
-## 验证范围与已知限制
-
-- 本机 Windows MCG 1.3.9 已连接 Antigravity 2.43.0，健康与连接状态检查通过。
-- 手机未连接 ADB，尚未实测此次更新的覆盖安装、消息发送与流式响应。
-- 合并后的 Go 包测试仍有已知失败，涉及 Cockpit 安装提示、CLI 更新与能力列表、本地化文案及云草稿并发用例超时；本版本未宣称全量回归通过。
-
-This release is published by the MultiAgent community fork.
-
-- Project and source: <https://github.com/chuxijin/multiagent>
-- Issues: <https://github.com/chuxijin/multiagent/issues>
-- Install only artifacts attached to this release and verify their published checksums.
-- Android update compatibility depends on the signing key used by the installed app.
-- iOS distribution requires separate signing and platform release setup.
-
-See the repository README for current build and release status. Preserve the notices and license terms in `LICENSE` when redistributing.

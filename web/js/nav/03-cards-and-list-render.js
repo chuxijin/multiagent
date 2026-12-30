@@ -71,6 +71,28 @@ function renderConversationCardHtml(item, { isAttachedBranchChild = false, isLas
   const queuedPillHtml = queuedCount > 0
     ? `<span class="conv-draft-att-pill" title="${escapeHtml(_tr("队列"))}">${escapeHtml(`${_tr("队列")} ${queuedCount}`)}</span>`
     : "";
+  const scheduledCount = Number(item.scheduledCount || 0);
+  const scheduledErrorCount = Number(item.scheduledErrorCount || 0);
+  const scheduledNextAtMs = Number(item.scheduledNextAtMs || 0);
+  let scheduledPillHtml = "";
+  if (scheduledCount > 0 && scheduledErrorCount === 0) {
+    let clockTxt = "";
+    if (scheduledNextAtMs > 0) {
+      const d = new Date(scheduledNextAtMs);
+      if (!isNaN(d.getTime())) {
+        clockTxt = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+      }
+    }
+    const pillLabel = clockTxt
+      ? _tr("定时 {time}").replace("{time}", clockTxt) + (scheduledCount > 1 ? ` · ${scheduledCount}` : "")
+      : `${_tr("定时发送")} ${scheduledCount}`;
+    scheduledPillHtml = `<span class="conv-sched-pill" title="${escapeHtml(_tr("定时发送"))}"><svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><polyline points="12 7 12 12 15.5 14"></polyline></svg><span>${escapeHtml(pillLabel)}</span></span>`;
+  }
+  const scheduledErrorMsg = scheduledErrorCount > 0 ? String(item.scheduledErrorMessage || "").trim() : "";
+  const scheduledErrorKind = String(item.scheduledErrorKind || "").toLowerCase();
+  const scheduledErrorReasonHtml = scheduledErrorMsg
+    ? `<div class="conv-sched-error-reason${scheduledErrorKind === "missed" ? " is-missed" : ""}" data-i18n-skip="1"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><line x1="12" y1="8" x2="12" y2="12.5"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg><span>${escapeHtml(scheduledErrorMsg)}</span></div>`
+    : "";
   const convDraftObj = hasDraftAnywhere && DraftManager.getDraft ? DraftManager.getDraft(item.id) : null;
   const convDraftAttCount = Array.isArray(convDraftObj?.attachments) ? convDraftObj.attachments.length : 0;
   const convDraftAttBadge = convDraftAttCount > 0
@@ -214,7 +236,7 @@ function renderConversationCardHtml(item, { isAttachedBranchChild = false, isLas
         : `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
           </svg>`}
-      <span class="ws-name"${isChatWs ? "" : ' data-i18n-skip="1"'}>${escapeHtml(wsName)}</span>${scheduledIconHtml}${remoteHostBadgeHtml}${formatConvPrBadge(item)}${convDraftAttBadge}${queuedPillHtml}`;
+      <span class="ws-name"${isChatWs ? "" : ' data-i18n-skip="1"'}>${escapeHtml(wsName)}</span>${scheduledIconHtml}${remoteHostBadgeHtml}${formatConvPrBadge(item)}${convDraftAttBadge}${queuedPillHtml}${scheduledPillHtml}`;
   const muteIconHtml = !isSideQuestion && Boolean(item.annotations?.muted) ? renderMutedBellIconHtml() : "";
   const rightMetaHtml = isSideQuestion ? escapeHtml(timeStr) : `${stepCount} ${stepLabel} • ${timeStr}`;
 
@@ -232,6 +254,7 @@ function renderConversationCardHtml(item, { isAttachedBranchChild = false, isLas
           </div>
           <span class="conv-steps-time">${muteIconHtml}${rightMetaHtml}</span>
         </div>
+        ${scheduledErrorReasonHtml}
       </div>
     </div>
   `;
@@ -343,7 +366,26 @@ function renderRoamingDraftCardHtml(draft) {
   const wsPath = wsUri.startsWith("file://")
     ? (() => { try { return decodeURIComponent(wsUri.slice(7)); } catch (_) { return wsUri.slice(7); } })()
     : wsUri;
-  const rawDraftWs = String(draft.workspaceName || "").trim() || (wsPath ? wsPath.split("/").filter(Boolean).pop() : "");
+  let rawDraftWs = String(draft.workspaceName || "").trim() || (wsPath ? wsPath.split("/").filter(Boolean).pop() : "");
+  if ((!rawDraftWs || rawDraftWs === "Chat") && draft.scopeKey.startsWith("new:project:")) {
+    const scopePid = draft.scopeKey.slice("new:project:".length).trim();
+    if (scopePid && scopePid !== "outside-of-project") {
+      let resolvedName = "";
+      if (typeof currentTrajectories === "object" && currentTrajectories) {
+        for (const sum of Object.values(currentTrajectories)) {
+          const pid = String(sum?.trajectoryMetadata?.projectId || sum?.projectId || "").trim();
+          if (pid === scopePid) {
+            const candidate = String(sum?.workspaceName || "").trim();
+            if (candidate && candidate !== "Chat") {
+              resolvedName = candidate;
+              break;
+            }
+          }
+        }
+      }
+      rawDraftWs = resolvedName || scopePid;
+    }
+  }
   const isChat = !rawDraftWs || rawDraftWs === "Chat";
   const wsName = isChat ? tr("对话") : rawDraftWs;
   const wsIconHtml = isChat
@@ -402,6 +444,78 @@ function renderRoamingDraftCardHtml(draft) {
   `;
 }
 
+function computeFolderAggregateSummary(groups) {
+  if (!Array.isArray(groups) || groups.length === 0) {
+    return { status: "none", unreadCount: 0, workingCount: 0, sig: "none:0:0" };
+  }
+  let hasAction = false;
+  let hasError = false;
+  let workingCount = 0;
+  let hasDraft = false;
+  let unreadCount = 0;
+  const hasDraftFn = typeof DraftManager !== "undefined" && DraftManager && typeof DraftManager.has === "function";
+  for (let i = 0; i < groups.length; i++) {
+    const g = groups[i];
+    if (!g) continue;
+    const list = g.branches && g.branches.length > 0 ? [g.root, ...g.branches] : [g.root];
+    for (let j = 0; j < list.length; j++) {
+      const item = list[j];
+      if (!item) continue;
+      const itemAction = isConversationNeedsAction(item);
+      const itemError = isConversationError(item);
+      const itemRunning = isConversationRunning(item);
+      const itemCancelled = isConversationCancelled(item);
+      if (itemAction) hasAction = true;
+      if (itemError) hasError = true;
+      if (itemRunning) workingCount++;
+      if (hasDraftFn && DraftManager.has(item.id)) hasDraft = true;
+      if (!itemAction && !itemError && !itemRunning && !itemCancelled && isConversationUnread(item)) {
+        unreadCount++;
+      }
+    }
+  }
+  let status = "none";
+  if (hasAction) status = "action";
+  else if (hasError) status = "error";
+  else if (workingCount > 0) status = "working";
+  else if (hasDraft) status = "draft";
+  else if (unreadCount > 0) status = "unread";
+  return {
+    status,
+    unreadCount,
+    workingCount,
+    sig: `${status}:${unreadCount}:${workingCount}`,
+  };
+}
+
+function renderFolderAggregateBadgeHtml(agg) {
+  if (!agg || agg.status === "none") return "";
+  const _trBadge = (s) => (typeof t === "function" ? t(s) : s);
+  if (agg.status === "action") {
+    return `<span class="badge badge-action conv-ws-folder-agg-badge" data-testid="folder-agg-badge" data-agg-status="action">${escapeHtml(_trBadge("待审批"))}</span>`;
+  }
+  if (agg.status === "error") {
+    return `<span class="badge badge-error conv-ws-folder-agg-badge" data-testid="folder-agg-badge" data-agg-status="error">${escapeHtml(_trBadge("异常"))}</span>`;
+  }
+  if (agg.status === "working") {
+    const label = agg.workingCount > 1 ? String(agg.workingCount) : _trBadge("工作中");
+    return `<span class="badge badge-running conv-ws-folder-agg-badge is-working" data-testid="folder-agg-badge" data-agg-status="working" data-working-count="${agg.workingCount}"><span class="conv-ws-folder-working-dot" aria-hidden="true"></span><span>${escapeHtml(label)}</span></span>`;
+  }
+  if (agg.status === "draft") {
+    return `<span class="badge badge-draft conv-ws-folder-agg-badge" data-testid="folder-agg-badge" data-agg-status="draft">${escapeHtml(_trBadge("草稿"))}</span>`;
+  }
+  if (agg.status === "unread" && agg.unreadCount > 0) {
+    const count = agg.unreadCount;
+    const title = count > 1 ? `${_trBadge("未读")} · ${count}` : _trBadge("未读新消息");
+    const titleEsc = escapeHtml(title);
+    if (count > 1) {
+      return `<span class="conv-ws-folder-unread-badge is-pill" title="${titleEsc}" aria-label="${titleEsc}" data-testid="folder-unread-badge" data-agg-status="unread" data-unread-count="${count}"><span class="conv-ws-folder-unread-dot" aria-hidden="true"></span><span class="conv-ws-folder-unread-count">${count}</span></span>`;
+    }
+    return `<span class="conv-ws-folder-unread-badge is-dot" title="${titleEsc}" aria-label="${titleEsc}" data-testid="folder-unread-badge" data-agg-status="unread" data-unread-count="1"><span class="conv-ws-folder-unread-dot" aria-hidden="true"></span></span>`;
+  }
+  return "";
+}
+
 let lastListRenderSig = "";
 
 function buildConversationListSignature({
@@ -436,6 +550,8 @@ function buildConversationListSignature({
     Array.from(expandedBranchParentIds).sort().join(","),
     Array.from(searchCollapsedBranchParentIds).sort().join(","),
     Array.from(manuallyCollapsedActionBranchParentIds).sort().join(","),
+    isPinnedConvsSectionCollapsed() ? "1" : "0",
+    gatewayOrderState.folderOrderAnchored ? "1" : "0",
     (gatewayOrderState.pinnedFolderIds || []).join(","),
     (gatewayOrderState.customFolderOrder || []).join(","),
     (gatewayOrderState.pinnedConversationOrder || []).join(","),
@@ -480,6 +596,11 @@ function buildConversationListSignature({
       (gatewayOrderState.collapsedFolderIds || []).join(","),
       Array.from(expandedOverflowWsFolders).join(","),
       it.isScheduledTask ? "1" : "0",
+      it.scheduledCount || 0,
+      it.scheduledNextAtMs || 0,
+      it.scheduledErrorCount || 0,
+      it.scheduledErrorKind || "",
+      it.scheduledErrorMessage || "",
       it.hasRunningSubagents ? "1" : "0",
       it.swarmWorkingCount || 0,
       it.branchParentId || "",
@@ -603,7 +724,10 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
   }
   const stickyHeaderEl = document.getElementById("conversations-sticky-header");
   const useWorkspaceGrouping = !showArchivedOnly && !query && activeStatusFilter === "all" && getGroupByWorkspace();
-  const folderKeySet = new Set(activeItems.map((it) => getCanonicalFolderKey(it)));
+  const folderCountItems = useWorkspaceGrouping
+    ? activeItems.filter((it) => !it.annotations?.pinned)
+    : activeItems;
+  const folderKeySet = new Set(folderCountItems.map((it) => getCanonicalFolderKey(it)));
   currentVisibleFolderKeys = Array.from(folderKeySet);
   const anyFolderExpanded = currentVisibleFolderKeys.some((k) => !isWsFolderCollapsed(k));
   const showFoldToolbar = !showArchivedOnly && !query && (wbFolderCollapseOn || wbFilterOverflowOn) && useWorkspaceGrouping && currentVisibleFolderKeys.length > 0;
@@ -613,11 +737,11 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
          ${useWorkspaceGrouping && currentVisibleFolderKeys.length > 0 ? `<button type="button" class="conv-ws-fold-btn" data-ws-fold-all="${anyFolderExpanded ? "collapse" : "expand"}">${escapeHtml(_tr(anyFolderExpanded ? "收起全部" : "展开全部"))}</button>` : ""}
        </div>` : ""}
        ${wbFilterOverflowOn ? `<div class="conv-quick-filter-bar">
-         <button type="button" class="conv-filter-pill${activeStatusFilter === "all" ? " active" : ""}" data-conv-filter="all">${escapeHtml(_tr("全部"))} (${activeItems.length})</button>
-         <button type="button" class="conv-filter-pill${activeStatusFilter === "running" ? " active" : ""}" data-conv-filter="running">${runningCount > 0 ? '<span class="conv-filter-dot is-running"></span>' : ""}${escapeHtml(_tr("运行中"))}${runningCount > 0 ? ` (${runningCount})` : ""}</button>
-         <button type="button" class="conv-filter-pill${activeStatusFilter === "pending" ? " active" : ""}" data-conv-filter="pending">${pendingCount > 0 ? '<span class="conv-filter-dot is-pending"></span>' : ""}${escapeHtml(_tr("待处理"))}${pendingCount > 0 ? ` (${pendingCount})` : ""}</button>
-         <button type="button" class="conv-filter-pill${activeStatusFilter === "error" ? " active" : ""}" data-conv-filter="error">${errorCount > 0 ? '<span class="conv-filter-dot is-error"></span>' : ""}${escapeHtml(_tr("异常"))}${errorCount > 0 ? ` (${errorCount})` : ""}</button>
-         <button type="button" class="conv-filter-pill${activeStatusFilter === "completed" ? " active" : ""}" data-conv-filter="completed">${escapeHtml(_tr("已完成"))}${completedCount > 0 ? ` (${completedCount})` : ""}</button>
+         <button type="button" class="conv-filter-pill${activeStatusFilter === "all" ? " active" : ""}" data-conv-filter="all"><span>${escapeHtml(_tr("全部"))}</span><span class="conv-filter-count">${activeItems.length}</span></button>
+         <button type="button" class="conv-filter-pill${activeStatusFilter === "running" ? " active" : ""}" data-conv-filter="running">${runningCount > 0 ? '<span class="conv-filter-dot is-running"></span>' : ""}<span>${escapeHtml(_tr("运行中"))}</span>${runningCount > 0 ? `<span class="conv-filter-count">${runningCount}</span>` : ""}</button>
+         <button type="button" class="conv-filter-pill${activeStatusFilter === "pending" ? " active" : ""}" data-conv-filter="pending">${pendingCount > 0 ? '<span class="conv-filter-dot is-pending"></span>' : ""}<span>${escapeHtml(_tr("待处理"))}</span>${pendingCount > 0 ? `<span class="conv-filter-count">${pendingCount}</span>` : ""}</button>
+         <button type="button" class="conv-filter-pill${activeStatusFilter === "error" ? " active" : ""}" data-conv-filter="error">${errorCount > 0 ? '<span class="conv-filter-dot is-error"></span>' : ""}<span>${escapeHtml(_tr("异常"))}</span>${errorCount > 0 ? `<span class="conv-filter-count">${errorCount}</span>` : ""}</button>
+         <button type="button" class="conv-filter-pill${activeStatusFilter === "completed" ? " active" : ""}" data-conv-filter="completed"><span>${escapeHtml(_tr("已完成"))}</span>${completedCount > 0 ? `<span class="conv-filter-count">${completedCount}</span>` : ""}</button>
        </div>` : ""}`
     : "";
 
@@ -776,9 +900,53 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
   let draftHtmlByKey = null;
   let folderHeadMetaByKey = null;
   let bodyHtml = "";
+  const getFolderActivityTimeMs = (it) => (sortOrder === "last_prompt" ? getConversationLastPromptMs(it) : getConversationLastModifiedMs(it));
   if (useFolders) {
-    const folderMap = new Map();
+    const pinnedGroupsRaw = [];
+    const regularGroups = [];
     for (const g of groups) {
+      if (!g.root.isSideQuestion && Boolean(g.root.annotations?.pinned)) {
+        pinnedGroupsRaw.push(g);
+      } else {
+        regularGroups.push(g);
+      }
+    }
+    let pinnedSection = null;
+    if (pinnedGroupsRaw.length > 0) {
+      const orderedPinnedGroups = pinnedConvRank.size > 0
+        ? pinnedGroupsRaw
+            .map((g, idx) => ({ g, idx, r: pinnedConvRank.has(g.root.id) ? pinnedConvRank.get(g.root.id) : -1 }))
+            .sort((a, b) => (a.r !== b.r ? a.r - b.r : a.idx - b.idx))
+            .map((x) => x.g)
+        : pinnedGroupsRaw;
+      let latestMs = 0;
+      let earliestCreatedMs = Infinity;
+      let hasAction = false;
+      for (const g of orderedPinnedGroups) {
+        if (isConversationNeedsAction(g.root) || g.branches.some(isConversationNeedsAction)) hasAction = true;
+        let ms = getFolderActivityTimeMs(g.root);
+        for (const b of g.branches) {
+          const bms = getFolderActivityTimeMs(b);
+          if (bms > ms) ms = bms;
+        }
+        if (ms > latestMs) latestMs = ms;
+        const createdMs = getConversationCreatedMs(g.root);
+        if (createdMs > 0 && createdMs < earliestCreatedMs) earliestCreatedMs = createdMs;
+      }
+      pinnedSection = {
+        key: PINNED_CONVS_SECTION_KEY,
+        name: typeof t === "function" ? t("已固定") : "已固定",
+        isChat: false,
+        isPinnedSection: true,
+        groups: orderedPinnedGroups,
+        hasAction,
+        latestMs,
+        earliestCreatedMs,
+      };
+    }
+
+    const folderMap = new Map();
+    for (const g of regularGroups) {
       const wsUri = g.root.workspaceUris?.[0] || g.root.workspaces?.[0]?.workspaceFolderAbsoluteUri || "";
       const wsName = g.root.workspaceName || wsUri.split("/").filter(Boolean).pop() || "Chat";
       const key = getCanonicalFolderKey(g.root);
@@ -788,6 +956,7 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
           key,
           name: isChat ? (typeof t === "function" ? t("独立会话") : "独立会话") : wsName,
           isChat,
+          isPinnedSection: false,
           groups: [],
           hasAction: false,
           latestMs: 0,
@@ -797,9 +966,9 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
       const f = folderMap.get(key);
       f.groups.push(g);
       if (isConversationNeedsAction(g.root) || g.branches.some(isConversationNeedsAction)) f.hasAction = true;
-      let ms = getConversationLastModifiedMs(g.root);
+      let ms = getFolderActivityTimeMs(g.root);
       for (const b of g.branches) {
-        const bms = getConversationLastModifiedMs(b);
+        const bms = getFolderActivityTimeMs(b);
         if (bms > ms) ms = bms;
       }
       if (ms > f.latestMs) f.latestMs = ms;
@@ -807,7 +976,9 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
       if (createdMs > 0 && createdMs < f.earliestCreatedMs) f.earliestCreatedMs = createdMs;
     }
     const pinnedSet = new Set(gatewayOrderState.pinnedFolderIds || []);
-    const savedFolderOrder = Array.isArray(gatewayOrderState.customFolderOrder) ? gatewayOrderState.customFolderOrder : [];
+    const savedFolderOrder = Boolean(gatewayOrderState.folderOrderAnchored) && Array.isArray(gatewayOrderState.customFolderOrder)
+      ? gatewayOrderState.customFolderOrder
+      : [];
     const savedFolderSet = new Set(savedFolderOrder);
     const folderRank = new Map(savedFolderOrder.map((k, i) => [k, i]));
     const byCreation = sortOrder === "created";
@@ -834,22 +1005,27 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
     const unpinnedBaseline = sortFolderBaseline(allFolders.filter((f) => !pinnedSet.has(f.key)));
     const chatBottom = unpinnedBaseline.filter((f) => f.isChat && !savedFolderSet.has(f.key));
     const unpinnedRegular = unpinnedBaseline.filter((f) => !(f.isChat && !savedFolderSet.has(f.key)));
-    const folders = [...pinnedFolders, ...applySavedFolderOrder(unpinnedRegular), ...chatBottom];
+    const projectFolders = [...pinnedFolders, ...applySavedFolderOrder(unpinnedRegular), ...chatBottom];
+    const folders = pinnedSection ? [pinnedSection, ...projectFolders] : projectFolders;
 
     const layoutParts = [`F|${archivedBannerHtml.length}|${archivedFooterHtml.length}|${draftIdsKey}`];
     slotInnerByKey = new Map();
     folderHeadMetaByKey = new Map();
     const folderSpecs = folders.map((f) => {
       const collapsed = isWsFolderCollapsed(f.key);
-      const isPinned = pinnedSet.has(f.key);
-      const orderedGroups = applyManualGroupOrder(f.groups, f.key);
+      const isPinned = !f.isPinnedSection && pinnedSet.has(f.key);
+      const orderedGroups = f.isPinnedSection ? f.groups : applyManualGroupOrder(f.groups, f.key);
       const hasOverflow = wbFilterOverflowOn && orderedGroups.length >= WS_FOLDER_OVERFLOW_THRESHOLD;
       const isOverflowExpanded = hasOverflow && expandedOverflowWsFolders.has(f.key);
       const visibleGroups = (hasOverflow && !isOverflowExpanded) ? orderedGroups.slice(0, WS_FOLDER_PREVIEW_LIMIT) : orderedGroups;
       const hiddenCount = orderedGroups.length - visibleGroups.length;
-      layoutParts.push(`${f.key}:${f.isChat ? f.name : ""}:${collapsed ? 1 : 0}:${isPinned ? 1 : 0}:${orderedGroups.length}:${collapsed && f.hasAction ? 1 : 0}:${hiddenCount}:${visibleGroups.map((g) => g.root.id).join(",")}`);
-      folderHeadMetaByKey.set(f.key, { count: orderedGroups.length, hasAction: Boolean(collapsed && f.hasAction) });
-      return { f, collapsed, isPinned, orderedGroups, isOverflowExpanded, visibleGroups, hiddenCount };
+      const folderAgg = computeFolderAggregateSummary(orderedGroups);
+      const hiddenAgg = (!collapsed && hiddenCount > 0)
+        ? computeFolderAggregateSummary(orderedGroups.slice(visibleGroups.length))
+        : { status: "none", unreadCount: 0, workingCount: 0, sig: "none:0:0" };
+      layoutParts.push(`${f.key}:${f.isPinnedSection ? 1 : 0}:${(f.isChat || f.isPinnedSection) ? f.name : ""}:${collapsed ? 1 : 0}:${isPinned ? 1 : 0}:${orderedGroups.length}:${collapsed ? folderAgg.sig : ""}:${hiddenCount}:${hiddenAgg.sig}:${visibleGroups.map((g) => g.root.id).join(",")}`);
+      folderHeadMetaByKey.set(f.key, { count: orderedGroups.length, hasAction: Boolean(collapsed && f.hasAction), aggSig: collapsed ? folderAgg.sig : "" });
+      return { f, collapsed, isPinned, orderedGroups, isOverflowExpanded, visibleGroups, hiddenCount, folderAgg, hiddenAgg };
     });
     layoutKey = layoutParts.join("||");
 
@@ -919,15 +1095,20 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
       }
     }
 
-    bodyHtml = folderSpecs.map(({ f, collapsed, isPinned, orderedGroups, isOverflowExpanded, visibleGroups, hiddenCount }) => {
+    bodyHtml = folderSpecs.map(({ f, collapsed, isPinned, orderedGroups, isOverflowExpanded, visibleGroups, hiddenCount, folderAgg, hiddenAgg }) => {
       const keyEsc = escapeHtml(f.key);
-      const iconSvg = f.isChat
-        ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`
-        : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`;
+      const iconSvg = f.isPinnedSection
+        ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><path d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z"/></svg>`
+        : (f.isChat
+          ? `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path></svg>`
+          : `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>`);
+      const hiddenAggHtml = hiddenAgg && hiddenAgg.status !== "none" ? renderFolderAggregateBadgeHtml(hiddenAgg) : "";
       const overflowRowHtml = (!collapsed && hiddenCount > 0)
         ? `<div class="conv-ws-overflow-stack">
              <button type="button" class="conv-ws-overflow-btn" data-ws-overflow-toggle="${keyEsc}">
                <span class="conv-ws-overflow-label">${escapeHtml(_tr(`展开其余 ${hiddenCount} 个会话`))}</span>
+               ${hiddenAggHtml}
+               <span class="conv-ws-overflow-spacer" aria-hidden="true"></span>
                <span class="conv-ws-overflow-chev" aria-hidden="true">▾</span>
              </button>
              ${hiddenCount >= 2 ? `<div class="conv-ws-overflow-peek" aria-hidden="true"></div>` : ""}
@@ -949,20 +1130,26 @@ function renderConversationList(summaries, { forceReorder = false } = {}) {
             slotInnerByKey.set(g.root.id, inner);
             return `<div class="conv-draggable-slot"${dragAttr} data-drag-conv-id="${escapeHtml(g.root.id)}" data-drag-folder-key="${keyEsc}">${inner}</div>`;
           }).join("");
+      const nameAttr = f.isPinnedSection
+        ? ' data-i18n="已固定"'
+        : (f.isChat ? ' data-i18n="独立会话"' : ' data-i18n-skip="1"');
+      const pinFolderBtnHtml = f.isPinnedSection
+        ? ""
+        : `<button type="button" class="conv-ws-folder-pin${isPinned ? " active" : ""}" data-ws-folder-pin="${keyEsc}" title="${escapeHtml(typeof t === "function" ? t(isPinned ? "取消置顶文件夹" : "置顶文件夹") : (isPinned ? "取消置顶文件夹" : "置顶文件夹"))}" aria-label="${escapeHtml(typeof t === "function" ? t(isPinned ? "取消置顶文件夹" : "置顶文件夹") : (isPinned ? "取消置顶文件夹" : "置顶文件夹"))}">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="${isPinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
+            </button>`;
       return `
-        <section class="conv-ws-folder${collapsed ? " is-collapsed" : ""}" data-ws-folder-key="${keyEsc}" data-ws-folder-name="${escapeHtml(f.name)}" data-ws-overflow-expanded="${isOverflowExpanded ? "1" : "0"}">
-          <div class="conv-ws-folder-head"${dragAttr} data-ws-folder-toggle="${keyEsc}" data-ws-folder-name="${escapeHtml(f.name)}">
+        <section class="conv-ws-folder${f.isPinnedSection ? " is-pinned-convs-section" : ""}${collapsed ? " is-collapsed" : ""}" data-ws-folder-key="${keyEsc}" data-ws-folder-name="${escapeHtml(f.name)}"${f.isPinnedSection ? ' data-ws-pinned-section="1"' : ""} data-ws-overflow-expanded="${isOverflowExpanded ? "1" : "0"}">
+          <div class="conv-ws-folder-head"${f.isPinnedSection ? "" : dragAttr} data-ws-folder-toggle="${keyEsc}" data-ws-folder-name="${escapeHtml(f.name)}">
             <span class="conv-ws-folder-chevron" aria-hidden="true">
               <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"></polyline></svg>
             </span>
             <span class="conv-ws-folder-icon" aria-hidden="true">${iconSvg}</span>
-            <span class="conv-ws-folder-name"${f.isChat ? ' data-i18n="独立会话"' : ' data-i18n-skip="1"'}>${escapeHtml(f.name)}</span>
+            <span class="conv-ws-folder-name"${nameAttr}>${escapeHtml(f.name)}</span>
             <span class="conv-ws-folder-count">${orderedGroups.length}</span>
-            ${collapsed && f.hasAction ? `<span class="badge badge-action" style="font-size:9.5px;padding:1px 6px;">${escapeHtml(_tr("待确认"))}</span>` : ""}
             <span style="flex:1;"></span>
-            <button type="button" class="conv-ws-folder-pin${isPinned ? " active" : ""}" data-ws-folder-pin="${keyEsc}" title="${escapeHtml(typeof t === "function" ? t(isPinned ? "取消置顶文件夹" : "置顶文件夹") : (isPinned ? "取消置顶文件夹" : "置顶文件夹"))}" aria-label="${escapeHtml(typeof t === "function" ? t(isPinned ? "取消置顶文件夹" : "置顶文件夹") : (isPinned ? "取消置顶文件夹" : "置顶文件夹"))}">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="${isPinned ? "currentColor" : "none"}" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"></path><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"></path></svg>
-            </button>
+            ${collapsed ? renderFolderAggregateBadgeHtml(folderAgg) : ""}
+            ${pinFolderBtnHtml}
           </div>
           ${collapsed ? "" : `<div class="conv-ws-folder-body" data-ws-folder-body="${keyEsc}">${visibleSlotsHtml}${overflowRowHtml}</div>`}
         </section>`;

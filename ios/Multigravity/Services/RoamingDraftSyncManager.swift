@@ -216,14 +216,16 @@ public final class RoamingDraftSyncManager: ObservableObject {
         return dir.appendingPathComponent("state.json")
     }
 
-    func thumbDir(forNamespace ns: String) -> URL {
+    func thumbDir(forNamespace ns: String, createDirectory: Bool = true) -> URL {
         let dir: URL
         if ns.isEmpty {
             dir = baseThumbRoot
         } else {
             dir = baseThumbRoot.appendingPathComponent("profiles", isDirectory: true).appendingPathComponent(ns, isDirectory: true)
         }
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        if createDirectory {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         return dir
     }
 
@@ -287,11 +289,75 @@ public final class RoamingDraftSyncManager: ObservableObject {
             pendingConflictByScope.removeAll()
         }
         let stateURL = stateFileURL(forNamespace: namespace, createDirectory: false)
-        let thumbURL = thumbDir(forNamespace: namespace)
+        let thumbURL = thumbDir(forNamespace: namespace, createDirectory: false)
         ioQueue.async {
             try? FileManager.default.removeItem(at: stateURL)
             try? FileManager.default.removeItem(at: thumbURL)
         }
+    }
+
+    /// Evicts stale/expired attachment IDs (e.g. after gateway `not found in inbox`) across all
+    /// upload caches and scope records so subsequent sends re-upload or inline fresh image bytes.
+    public func evictStaleAttachmentIds(
+        _ ids: Set<String>,
+        localHashes: Set<String> = [],
+        scopeKey: String? = nil
+    ) {
+        let normIds = Set(ids.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        let normHashes = Set(localHashes.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        guard !normIds.isEmpty || !normHashes.isEmpty || scopeKey != nil else { return }
+
+        var affectedScopes: Set<String> = []
+        if let sk = scopeKey?.trimmingCharacters(in: .whitespacesAndNewlines), !sk.isEmpty {
+            affectedScopes.insert(sk)
+        }
+
+        uploadedImageByLocalHash = uploadedImageByLocalHash.filter { hash, att in
+            let id = att.attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !normIds.contains(id) && !normHashes.contains(hash.lowercased())
+        }
+        imageRecordByLocalHash = imageRecordByLocalHash.filter { hash, rec in
+            let id = rec.attachment.attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !normIds.contains(id) && !normHashes.contains(hash.lowercased())
+        }
+        for (sk, recs) in imageRecordsByScope {
+            let filtered = recs.filter { rec in
+                let id = rec.attachment.attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                return !normIds.contains(id) && !normHashes.contains(rec.localHash.lowercased())
+            }
+            if filtered.count != recs.count {
+                affectedScopes.insert(sk)
+                if filtered.isEmpty {
+                    imageRecordsByScope.removeValue(forKey: sk)
+                } else {
+                    imageRecordsByScope[sk] = filtered
+                }
+            }
+        }
+        for hash in normHashes {
+            inFlightImageUploads[hash]?.cancel()
+            inFlightImageUploads.removeValue(forKey: hash)
+        }
+        for sk in affectedScopes {
+            serverSyncedTextHashByScope.removeValue(forKey: sk)
+            serverSyncedAttIdsByScope.removeValue(forKey: sk)
+            lastPushedSignatureByScope.removeValue(forKey: sk)
+        }
+        schedulePersistState()
+    }
+
+    /// Clears persisted uploaded-image ID caches when the user clears local caches in Settings,
+    /// without discarding active text drafts.
+    public func clearUploadedImageCache() {
+        for task in inFlightImageUploads.values { task.cancel() }
+        inFlightImageUploads.removeAll()
+        uploadedImageByLocalHash.removeAll()
+        imageRecordByLocalHash.removeAll()
+        imageRecordsByScope.removeAll()
+        serverSyncedTextHashByScope.removeAll()
+        serverSyncedAttIdsByScope.removeAll()
+        lastPushedSignatureByScope.removeAll()
+        schedulePersistState()
     }
 
     public func clearAllStorage() {
@@ -363,14 +429,19 @@ public final class RoamingDraftSyncManager: ObservableObject {
             for (k, v) in state.removedAttachmentIdsByScope where self.removedAttachmentIdsByScope[k] == nil {
                 self.removedAttachmentIdsByScope[k] = v
             }
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             for (k, v) in state.imageRecordsByScope where self.imageRecordsByScope[k] == nil {
                 self.imageRecordsByScope[k] = v
                 for rec in v where self.imageRecordByLocalHash[rec.localHash] == nil {
-                    self.imageRecordByLocalHash[rec.localHash] = rec
+                    if ImageAttachmentRecoveryPolicy.isUploadedCacheEntryFresh(addedAtMs: rec.attachment.addedAtMs, nowMs: nowMs) {
+                        self.imageRecordByLocalHash[rec.localHash] = rec
+                    }
                 }
             }
             for (k, v) in state.uploadedImageByLocalHash where self.uploadedImageByLocalHash[k] == nil {
-                self.uploadedImageByLocalHash[k] = v
+                if ImageAttachmentRecoveryPolicy.isUploadedCacheEntryFresh(addedAtMs: v.addedAtMs, nowMs: nowMs) {
+                    self.uploadedImageByLocalHash[k] = v
+                }
             }
             self.knownActiveServerScopes.formUnion(state.knownActiveServerScopes)
             for (k, v) in state.richTextByScope where self.richTextByScope[k] == nil {
@@ -383,11 +454,41 @@ public final class RoamingDraftSyncManager: ObservableObject {
     func schedulePersistState() {
         persistTask?.cancel()
         let ns = storageNamespace
+
+        let activeImageHashes = Set(imageRecordsByScope.values.flatMap { $0.map(\.localHash) })
         if uploadedImageByLocalHash.count > Self.maxCachedUploadedImages {
-            let trimmedKeys = Array(uploadedImageByLocalHash.keys.prefix(Self.maxCachedUploadedImages))
             var next: [String: RoamingDraftAttachment] = [:]
-            for k in trimmedKeys { next[k] = uploadedImageByLocalHash[k] }
+            next.reserveCapacity(Self.maxCachedUploadedImages)
+            // Always retain attachments referenced by currently active scopes before keeping historical entries.
+            for hash in activeImageHashes {
+                if let att = uploadedImageByLocalHash[hash] {
+                    next[hash] = att
+                }
+            }
+            if next.count < Self.maxCachedUploadedImages {
+                for (hash, att) in uploadedImageByLocalHash where next[hash] == nil {
+                    next[hash] = att
+                    if next.count >= Self.maxCachedUploadedImages { break }
+                }
+            }
             uploadedImageByLocalHash = next
+        }
+        if imageRecordByLocalHash.count > Self.maxCachedUploadedImages {
+            imageRecordByLocalHash = imageRecordByLocalHash.filter { hash, _ in
+                activeImageHashes.contains(hash) || uploadedImageByLocalHash[hash] != nil
+            }
+        }
+        let now = Date()
+        if !undoRestoreGraceUntilByScope.isEmpty {
+            undoRestoreGraceUntilByScope = undoRestoreGraceUntilByScope.filter { $0.value > now }
+        }
+        if !postSendGuardUntilByScope.isEmpty {
+            postSendGuardUntilByScope = postSendGuardUntilByScope.filter { $0.value > now }
+        }
+        if !lastSubmittedSnapshotByScope.isEmpty {
+            lastSubmittedSnapshotByScope = lastSubmittedSnapshotByScope.filter {
+                now.timeIntervalSince($0.value.submittedAt) < 300
+            }
         }
         let snapshot = PersistedState(
             globalRev: globalRev,

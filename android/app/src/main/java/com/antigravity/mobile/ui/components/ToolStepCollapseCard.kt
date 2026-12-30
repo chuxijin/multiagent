@@ -62,12 +62,14 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.State
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -794,6 +796,18 @@ private sealed class DesktopTimelineItem(val key: String, val order: Int, val su
     ) : DesktopTimelineItem(key, order, subOrder)
 }
 
+internal const val TIMELINE_INITIAL_VISIBLE_ENTRIES = 80
+internal const val TIMELINE_VISIBLE_STEP_INCREMENT = 80
+
+internal fun <T> progressiveTimelineWindow(entries: List<T>, visibleLimit: Int): Pair<List<T>, Int> {
+    val safeLimit = maxOf(1, visibleLimit)
+    if (entries.size <= safeLimit) {
+        return entries to 0
+    }
+    val hidden = entries.size - safeLimit
+    return entries.subList(hidden, entries.size) to hidden
+}
+
 @Composable
 fun DesktopToolTimelineList(
     thinkingText: String? = null,
@@ -873,18 +887,25 @@ fun DesktopToolTimelineList(
     val aiAssistStatus by AIAssistCache.statusFlow.collectAsState()
     val stepDetailActive = AIAssistCache.isStepDetailTranslateActive(aiAssistStatus)
     val translatedToolTitles = remember { mutableStateMapOf<String, String>() }
+    var visibleLimit by remember { mutableIntStateOf(TIMELINE_INITIAL_VISIBLE_ENTRIES) }
+    val (visibleEntries, hiddenCount) = remember(entries, visibleLimit) {
+        progressiveTimelineWindow(entries, visibleLimit)
+    }
+    val visibleToolDetails = remember(visibleEntries) {
+        visibleEntries.mapNotNull { (it as? DesktopTimelineItem.Tool)?.detail }
+    }
 
-    val toolTitlesSignature = remember(toolDetails) {
-        toolDetails.orEmpty().mapNotNull { item ->
+    val toolTitlesSignature = remember(visibleToolDetails) {
+        visibleToolDetails.mapNotNull { item ->
             val norm = DesktopToolFormatter.normalize(item)
             if (!norm.fileName.isNullOrBlank() || norm.title.isBlank()) null else norm.title.trim()
         }.joinToString("\u001F")
     }
 
     LaunchedEffect(stepDetailActive, toolTitlesSignature) {
-        if (!stepDetailActive || toolDetails.isNullOrEmpty()) return@LaunchedEffect
+        if (!stepDetailActive || visibleToolDetails.isEmpty()) return@LaunchedEffect
         val unique = LinkedHashSet<String>()
-        for (item in toolDetails) {
+        for (item in visibleToolDetails) {
             val norm = DesktopToolFormatter.normalize(item)
             if (!norm.fileName.isNullOrBlank()) continue
             val clean = norm.title.trim()
@@ -912,7 +933,56 @@ fun DesktopToolTimelineList(
             .padding(start = 12.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        entries.forEach { entry ->
+        if (hiddenCount > 0) {
+            val showEarlierLabel = stepDetailT20(
+                zh = "显示更早 $hiddenCount 项",
+                zhHant = "顯示更早 $hiddenCount 項",
+                en = if (hiddenCount == 1) "Show 1 earlier step" else "Show $hiddenCount earlier steps",
+                ja = "前の $hiddenCount 件を表示",
+                tr = "Önceki $hiddenCount adımı göster",
+                vi = "Hiển thị $hiddenCount bước trước",
+                ko = "이전 ${hiddenCount}개 표시",
+                ptBR = "Mostrar $hiddenCount etapas anteriores",
+                ru = "Показать ещё $hiddenCount",
+                es = "Mostrar $hiddenCount pasos anteriores",
+                de = "$hiddenCount frühere Schritte anzeigen",
+                fr = "Afficher $hiddenCount étapes précédentes",
+                id = "Tampilkan $hiddenCount langkah sebelumnya",
+                th = "แสดงก่อนหน้าอีก $hiddenCount รายการ",
+                it = "Mostra $hiddenCount passaggi precedenti",
+                pl = "Pokaż wcześniejsze ($hiddenCount)",
+                ar = "عرض $hiddenCount خطوات سابقة",
+                uk = "Показати ще $hiddenCount",
+                he = "הצג $hiddenCount שלבים קודמים",
+                ms = "Tunjuk $hiddenCount langkah terdahulu"
+            )
+            Row(
+                modifier = Modifier
+                    .padding(vertical = 4.dp)
+                    .clip(CircleShape)
+                    .background(colors.textSecondary.copy(alpha = 0.10f))
+                    .clickable { visibleLimit += TIMELINE_VISIBLE_STEP_INCREMENT }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Default.KeyboardArrowUp,
+                    contentDescription = null,
+                    tint = colors.textSecondary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = showEarlierLabel,
+                    color = colors.textSecondary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        visibleEntries.forEach { entry ->
             when (entry) {
                 is DesktopTimelineItem.Thinking -> DesktopThinkingStepRow(
                     text = entry.text,
@@ -1164,9 +1234,9 @@ private fun DesktopThinkingStepRow(
         label = "desktopThinkChevron"
     )
 
-    val textAlpha = if (isRunning) {
+    val textAlphaState: State<Float>? = if (isRunning) {
         val transition = rememberInfiniteTransition(label = "thinkBreath")
-        val a by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0.55f,
             targetValue = 1.0f,
             animationSpec = infiniteRepeatable(
@@ -1175,9 +1245,8 @@ private fun DesktopThinkingStepRow(
             ),
             label = "thinkBreathAlpha"
         )
-        a
     } else {
-        1.0f
+        null
     }
 
     val title = remember(duration, isRunning, currentLang) {
@@ -1231,10 +1300,15 @@ private fun DesktopThinkingStepRow(
             ) {
                 Text(
                     text = title,
-                    color = colors.textSecondary.copy(alpha = textAlpha),
+                    color = colors.textSecondary,
                     fontSize = 12.5.sp,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = if (textAlphaState != null) {
+                        Modifier.graphicsLayer { alpha = textAlphaState.value }
+                    } else {
+                        Modifier
+                    }
                 )
                 Icon(
                     imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
@@ -1386,9 +1460,9 @@ private fun DesktopToolStepRow(
         label = "desktopStepChevron"
     )
 
-    val textAlpha = if (isRunning) {
+    val textAlphaState: State<Float>? = if (isRunning) {
         val transition = rememberInfiniteTransition(label = "stepBreath")
-        val a by transition.animateFloat(
+        transition.animateFloat(
             initialValue = 0.55f,
             targetValue = 1.0f,
             animationSpec = infiniteRepeatable(
@@ -1397,9 +1471,8 @@ private fun DesktopToolStepRow(
             ),
             label = "stepBreathAlpha"
         )
-        a
     } else {
-        1.0f
+        null
     }
 
     val prefixLabel = remember(norm.prefix, currentLang) {
@@ -1466,12 +1539,18 @@ private fun DesktopToolStepRow(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
+            val breathModifier = if (textAlphaState != null) {
+                Modifier.graphicsLayer { alpha = textAlphaState.value }
+            } else {
+                Modifier
+            }
             if (prefixLabel.isNotEmpty()) {
                 Text(
                     text = prefixLabel,
-                    color = colors.textSecondary.copy(alpha = textAlpha),
+                    color = colors.textSecondary,
                     fontSize = 12.5.sp,
-                    maxLines = 1
+                    maxLines = 1,
+                    modifier = breathModifier
                 )
             }
 
@@ -1479,17 +1558,17 @@ private fun DesktopToolStepRow(
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.5.dp),
-                    modifier = Modifier.weight(1f, fill = false)
+                    modifier = Modifier.weight(1f, fill = false).then(breathModifier)
                 ) {
                     Icon(
                         imageVector = if (norm.kind == "list") Icons.Default.Folder else Icons.Default.Description,
                         contentDescription = null,
-                        tint = colors.textSecondary.copy(alpha = 0.85f * textAlpha),
+                        tint = colors.textSecondary.copy(alpha = 0.85f),
                         modifier = Modifier.size(13.dp)
                     )
                     Text(
                         text = norm.fileName + DesktopToolFormatter.lineRangeSuffix(norm.startLine, norm.endLine),
-                        color = colors.textSecondary.copy(alpha = textAlpha),
+                        color = colors.textSecondary,
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.Medium,
                         maxLines = 1,
@@ -1522,30 +1601,30 @@ private fun DesktopToolStepRow(
             } else if (norm.title.isNotEmpty()) {
                 Text(
                     text = translatedHeaderTitle ?: norm.title,
-                    color = colors.textSecondary.copy(alpha = textAlpha),
+                    color = colors.textSecondary,
                     fontSize = 12.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    modifier = Modifier.weight(1f, fill = false).then(breathModifier)
                 )
             } else if (!norm.command.isNullOrBlank()) {
                 Text(
                     text = norm.command,
-                    color = colors.textSecondary.copy(alpha = textAlpha),
+                    color = colors.textSecondary,
                     fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    modifier = Modifier.weight(1f, fill = false).then(breathModifier)
                 )
             } else if (prefixLabel.isEmpty()) {
                 Text(
                     text = ToolLocalization.localizedName(detail.name.ifBlank { "tool_call" }),
-                    color = colors.textSecondary.copy(alpha = textAlpha),
+                    color = colors.textSecondary,
                     fontSize = 12.5.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
+                    modifier = Modifier.weight(1f, fill = false).then(breathModifier)
                 )
             }
 

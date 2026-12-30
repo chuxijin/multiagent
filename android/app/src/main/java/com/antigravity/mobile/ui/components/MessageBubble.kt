@@ -94,6 +94,11 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.material.icons.filled.ContentCopy
@@ -108,6 +113,7 @@ import android.graphics.Bitmap
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.ui.text.style.TextOverflow
 import com.antigravity.mobile.data.service.AttachmentRules
@@ -724,7 +730,7 @@ fun MessageBubble(
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(colors.surface)
                                     .border(0.5.dp, colors.border, RoundedCornerShape(12.dp))
-                                    .clickable { onPlanClick?.invoke(f.path, f.name) }
+                                    .clickable(role = Role.Button) { onPlanClick?.invoke(f.path, f.name) }
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -795,13 +801,37 @@ fun MessageBubble(
                             } ?: Modifier
                         )
                         .animateContentSize()
-                        .combinedClickable(
-                            onClick = {
-                                focusManager.clearFocus()
-                                tapHaptic.light()
-                                isScheduledExpanded = !isScheduledExpanded
-                            },
-                            onLongClick = { showContextMenu = true }
+                        .then(
+                            if (!isScheduledExpanded) {
+                                Modifier.combinedClickable(
+                                    role = Role.Button,
+                                    onClickLabel = "展开".loc,
+                                    onLongClickLabel = "更多操作".loc,
+                                    onClick = {
+                                        focusManager.clearFocus()
+                                        tapHaptic.light()
+                                        isScheduledExpanded = true
+                                    },
+                                    onLongClick = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        showContextMenu = true
+                                    }
+                                )
+                            } else {
+                                Modifier.pointerInput(Unit) {
+                                    detectTapGestures(
+                                        onTap = {
+                                            focusManager.clearFocus()
+                                            tapHaptic.light()
+                                            isScheduledExpanded = false
+                                        },
+                                        onLongPress = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            showContextMenu = true
+                                        }
+                                    )
+                                }
+                            }
                         )
                         .padding(horizontal = 14.dp, vertical = 10.dp)
                 ) {
@@ -829,6 +859,24 @@ fun MessageBubble(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .combinedClickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        role = Role.Button,
+                                        onClickLabel = "收起".loc,
+                                        onLongClickLabel = "更多操作".loc,
+                                        onClick = {
+                                            focusManager.clearFocus()
+                                            tapHaptic.light()
+                                            isScheduledExpanded = false
+                                        },
+                                        onLongClick = {
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            showContextMenu = true
+                                        }
+                                    ),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
@@ -850,7 +898,15 @@ fun MessageBubble(
                                 inlineContent = inlineContentMap,
                                 color = colors.userBubbleText,
                                 fontSize = (14.5f * bodyScale).sp,
-                                lineHeight = (20f * bodyScale).sp
+                                lineHeight = (20f * bodyScale).sp,
+                                modifier = Modifier.semantics {
+                                    customActions = listOf(
+                                        CustomAccessibilityAction("更多操作".loc) {
+                                            showContextMenu = true
+                                            true
+                                        }
+                                    )
+                                }
                             )
                         }
                     }
@@ -1002,10 +1058,15 @@ fun MessageBubble(
                                 Modifier
                             }
                         )
-                        .combinedClickable(
-                            onClick = { focusManager.clearFocus() },
-                            onLongClick = { showContextMenu = true }
-                        )
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = { focusManager.clearFocus() },
+                                onLongPress = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showContextMenu = true
+                                }
+                            )
+                        }
                         .then(
                             if (isCollapsibleLongPrompt) {
                                 Modifier
@@ -1027,86 +1088,148 @@ fun MessageBubble(
                             scale = bodyScale
                         )
                     }
-                    val hasSkillDefLinks = remember(userAnnotatedText) {
-                        userAnnotatedText.getStringAnnotations(
-                            tag = SlashCommandTextRenderer.SKILL_DEF_ANNOTATION_TAG,
-                            start = 0,
-                            end = userAnnotatedText.length
-                        ).isNotEmpty()
-                    }
-                    val hasWebUrlLinks = remember(userAnnotatedText) {
-                        userAnnotatedText.getStringAnnotations(
-                            tag = SlashCommandTextRenderer.WEB_URL_ANNOTATION_TAG,
-                            start = 0,
-                            end = userAnnotatedText.length
-                        ).isNotEmpty()
-                    }
+                    val hasPlanClick = onPlanClick != null
+                    val latestOnPlanClick by rememberUpdatedState(onPlanClick)
                     var userTextLayoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
                     val userHaptic = rememberHaptic()
                     val latestUserTextCallbacks by rememberUpdatedState(LocalTextInteractionCallbacks.current)
-                    val userTextLinkModifier = if ((hasSkillDefLinks && onPlanClick != null) || hasWebUrlLinks) {
-                        Modifier.pointerInput(userAnnotatedText, onPlanClick) {
+                    val isUserBubbleExport = LocalShareExport.current
+                    val userActionableLinks = remember(userAnnotatedText, hasPlanClick, isUserBubbleExport) {
+                        if (isUserBubbleExport) {
+                            emptyList()
+                        } else {
+                            extractActionableUserBubbleLinks(
+                                annotatedString = userAnnotatedText,
+                                hasPlanClick = hasPlanClick
+                            )
+                        }
+                    }
+                    var showUserLinkPickerDialog by remember(userActionableLinks) { mutableStateOf(false) }
+
+                    fun openUserBubbleLink(link: RichTextAccessibleLink) {
+                        if (link.isExternalWeb) {
+                            val canonicalUrl = canonicalWebUrlString(link.url)
+                            if (isExternalWebUrl(canonicalUrl) && isSafeExternalHttpUrl(canonicalUrl)) {
+                                val onExternalTap = latestUserTextCallbacks.onExternalLinkTapped
+                                if (onExternalTap != null) {
+                                    userHaptic.light()
+                                    onExternalTap(PendingExternalLinkAction(url = canonicalUrl, label = null))
+                                } else {
+                                    try {
+                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(canonicalUrl)).apply {
+                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                        }
+                                        context.startActivity(intent)
+                                    } catch (_: Exception) {}
+                                }
+                            } else if (isSafeExternalHttpUrl(canonicalUrl)) {
+                                try {
+                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(canonicalUrl)).apply {
+                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                    }
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {}
+                            }
+                        } else {
+                            latestOnPlanClick?.invoke(link.url, link.decodedTitle)
+                        }
+                    }
+
+                    val userTextLinkModifier = if (userActionableLinks.isNotEmpty()) {
+                        Modifier.pointerInput(userAnnotatedText, hasPlanClick) {
                             detectTapGestures(
                                 onTap = { pos ->
                                     val layout = userTextLayoutResult
                                     if (layout != null) {
                                         val offset = layout.getOffsetForPosition(pos)
-                                        val webHit = userAnnotatedText.getStringAnnotations(
-                                            tag = SlashCommandTextRenderer.WEB_URL_ANNOTATION_TAG,
-                                            start = offset,
-                                            end = offset
-                                        ).firstOrNull()
-                                        if (webHit != null) {
-                                            val canonicalUrl = canonicalWebUrlString(webHit.item)
-                                            if (isExternalWebUrl(canonicalUrl) && isSafeExternalHttpUrl(canonicalUrl)) {
-                                                val onExternalTap = latestUserTextCallbacks.onExternalLinkTapped
-                                                if (onExternalTap != null) {
-                                                    userHaptic.light()
-                                                    onExternalTap(PendingExternalLinkAction(url = canonicalUrl, label = null))
-                                                } else {
-                                                    try {
-                                                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(canonicalUrl)).apply {
-                                                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                                        }
-                                                        context.startActivity(intent)
-                                                    } catch (_: Exception) {}
-                                                }
-                                            } else if (isSafeExternalHttpUrl(canonicalUrl)) {
-                                                try {
-                                                    val intent = Intent(Intent.ACTION_VIEW, Uri.parse(canonicalUrl)).apply {
-                                                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                                                    }
-                                                    context.startActivity(intent)
-                                                } catch (_: Exception) {}
-                                            }
+                                        val tappedLink = resolveUserBubbleLinkAtOffset(
+                                            annotatedString = userAnnotatedText,
+                                            offset = offset,
+                                            hasPlanClick = latestOnPlanClick != null
+                                        )
+                                        if (tappedLink != null) {
+                                            openUserBubbleLink(tappedLink)
                                             return@detectTapGestures
-                                        }
-                                        if (onPlanClick != null) {
-                                            val hit = userAnnotatedText.getStringAnnotations(
-                                                tag = SlashCommandTextRenderer.SKILL_DEF_ANNOTATION_TAG,
-                                                start = offset,
-                                                end = offset
-                                            ).firstOrNull()
-                                            if (hit != null) {
-                                                val parts = hit.item.split("\n", limit = 2)
-                                                val defPath = parts.getOrNull(0).orEmpty()
-                                                val skillName = parts.getOrNull(1).orEmpty().ifBlank { "SKILL.md" }
-                                                if (defPath.isNotBlank()) {
-                                                    onPlanClick(defPath, "$skillName · SKILL.md")
-                                                    return@detectTapGestures
-                                                }
-                                            }
                                         }
                                     }
                                     focusManager.clearFocus()
                                 },
-                                onLongPress = { showContextMenu = true }
+                                onLongPress = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showContextMenu = true
+                                }
                             )
                         }
                     } else {
                         Modifier
                     }
 
+                    val openUserContextMenu: () -> Unit = { showContextMenu = true }
+                    val userMenuActionModifier = if (isUserBubbleExport) {
+                        Modifier
+                    } else {
+                        Modifier.semantics {
+                            customActions = listOf(
+                                CustomAccessibilityAction("更多操作".loc) {
+                                    openUserContextMenu()
+                                    true
+                                }
+                            )
+                        }
+                    }
+                    val userTextSemanticsModifier = if (isUserBubbleExport) {
+                        Modifier
+                    } else {
+                        val menuLabel = "更多操作".loc
+                        val openPrefix = if (userActionableLinks.isNotEmpty()) "打开".loc else ""
+                        val openLinkLabel = if (userActionableLinks.isNotEmpty()) "打开链接".loc else ""
+                        val linkActionEntries = if (userActionableLinks.size > 1) {
+                            buildAccessibleLinkCustomActionEntries(
+                                links = userActionableLinks,
+                                openPrefix = openPrefix,
+                                fallbackOpenLinkLabel = openLinkLabel,
+                                reservedLabels = setOf(menuLabel)
+                            )
+                        } else {
+                            emptyList()
+                        }
+                        Modifier.semantics {
+                            if (userActionableLinks.size == 1) {
+                                val singleLink = userActionableLinks[0]
+                                onClick(
+                                    label = formatRichTextLinkActionLabel(
+                                        openPrefix = openPrefix,
+                                        fallbackOpenLinkLabel = openLinkLabel,
+                                        displayLabel = singleLink.displayLabel
+                                    )
+                                ) {
+                                    openUserBubbleLink(singleLink)
+                                    true
+                                }
+                            } else if (userActionableLinks.size > 1) {
+                                onClick(label = openLinkLabel) {
+                                    showUserLinkPickerDialog = true
+                                    true
+                                }
+                            }
+                            customActions = buildList {
+                                linkActionEntries.forEach { entry ->
+                                    add(
+                                        CustomAccessibilityAction(entry.label) {
+                                            openUserBubbleLink(entry.link)
+                                            true
+                                        }
+                                    )
+                                }
+                                add(
+                                    CustomAccessibilityAction(menuLabel) {
+                                        openUserContextMenu()
+                                        true
+                                    }
+                                )
+                            }
+                        }
+                    }
                     if (isCollapsibleLongPrompt) {
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Column(
@@ -1126,7 +1249,8 @@ fun MessageBubble(
                                             UserBubbleQuotedTextCard(
                                                 quote = q,
                                                 textColor = colors.userBubbleText,
-                                                bodyScale = bodyScale
+                                                bodyScale = bodyScale,
+                                                onOpenMessageMenu = openUserContextMenu
                                             )
                                         }
                                     }
@@ -1140,9 +1264,10 @@ fun MessageBubble(
                                             fontSize = (15.5f * bodyScale).sp,
                                             lineHeight = (21f * bodyScale).sp,
                                             onTextLayout = { userTextLayoutResult = it },
-                                            modifier = userTextLinkModifier
+                                            modifier = userTextLinkModifier.then(userTextSemanticsModifier)
                                         )
                                     } else {
+                                        // 视觉上折叠为局部预览，同时保留完整文本语义供读屏软件直接一口气朗读全文
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -1159,6 +1284,7 @@ fun MessageBubble(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
                                                     .then(userTextLinkModifier)
+                                                    .then(userTextSemanticsModifier)
                                             )
                                             Box(
                                                 modifier = Modifier
@@ -1187,7 +1313,8 @@ fun MessageBubble(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable {
+                                    .then(userMenuActionModifier)
+                                    .clickable(role = Role.Button) {
                                         focusManager.clearFocus()
                                         userHaptic.light()
                                         isLongPromptExpanded = !isLongPromptExpanded
@@ -1242,7 +1369,8 @@ fun MessageBubble(
                                         UserBubbleQuotedTextCard(
                                             quote = q,
                                             textColor = colors.userBubbleText,
-                                            bodyScale = bodyScale
+                                            bodyScale = bodyScale,
+                                            onOpenMessageMenu = openUserContextMenu
                                         )
                                     }
                                 }
@@ -1255,10 +1383,19 @@ fun MessageBubble(
                                     fontSize = (15.5f * bodyScale).sp,
                                     lineHeight = (21f * bodyScale).sp,
                                     onTextLayout = { userTextLayoutResult = it },
-                                    modifier = userTextLinkModifier
+                                    modifier = userTextLinkModifier.then(userTextSemanticsModifier)
                                 )
                             }
                         }
+                    }
+
+                    if (showUserLinkPickerDialog && userActionableLinks.size > 1) {
+                        AccessibleLinkPickerDialog(
+                            links = userActionableLinks,
+                            colors = colors,
+                            onSelect = { openUserBubbleLink(it) },
+                            onDismiss = { showUserLinkPickerDialog = false }
+                        )
                     }
 
                     DropdownMenu(
@@ -1388,6 +1525,7 @@ fun MessageBubble(
                 // Agent Bubble: Card background, textPrimary, 18.dp radius with subtle soft shadow
                 // 非流式状态下：长按文字直接原位选字；长按气泡边缘或文字行尾空白处弹出菜单（菜单内仍保留「选择文本」兜底）
                 var showAgentMenu by remember { mutableStateOf(false) }
+                val hasAgentMenu = hasAgentBubbleContextMenu(displayText) && !LocalShareExport.current
                 val allowDirectSelection = !isStreaming && !LocalShareExport.current
                 Column(
                     modifier = Modifier
@@ -1401,10 +1539,19 @@ fun MessageBubble(
                         .clip(RoundedCornerShape(18.dp))
                         .background(colors.agentBubbleBg)
                         .border(0.5.dp, colors.border, RoundedCornerShape(18.dp))
-                        .combinedClickable(
-                            onClick = { focusManager.clearFocus() },
-                            onLongClick = { showAgentMenu = true }
-                        )
+                        .pointerInput(hasAgentMenu) {
+                            detectTapGestures(
+                                onTap = { focusManager.clearFocus() },
+                                onLongPress = if (hasAgentMenu) {
+                                    {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        showAgentMenu = true
+                                    }
+                                } else {
+                                    null
+                                }
+                            )
+                        }
                         .padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
@@ -1418,7 +1565,10 @@ fun MessageBubble(
                                         { snippet: String -> onSideQuestionQuoteClick(effectiveStepIdx, snippet) }
                                     } else null
                                 }
-                                BlankLongPressHost(onBlankLongPress = { showAgentMenu = true }) {
+                                BlankLongPressHost(onBlankLongPress = {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showAgentMenu = true
+                                }) {
                                     MarkdownContentView(
                                         content = effectiveAgentText,
                                         onPlanClick = onPlanClick,
@@ -1428,7 +1578,8 @@ fun MessageBubble(
                                         onLongPress = null,
                                         isStreaming = isStreaming,
                                         onQuoteSelection = onQuoteClick,
-                                        onSideQuestionSelection = bubbleSideQuestionSelection
+                                        onSideQuestionSelection = bubbleSideQuestionSelection,
+                                        onOpenMessageMenu = { showAgentMenu = true }
                                     )
                                 }
                             } else {
@@ -1439,7 +1590,8 @@ fun MessageBubble(
                                     onImageClick = { url -> onImageClick?.invoke(url, null) },
                                     selectable = false,
                                     onLongPress = { showAgentMenu = true },
-                                    isStreaming = isStreaming
+                                    isStreaming = isStreaming,
+                                    onOpenMessageMenu = { showAgentMenu = true }
                                 )
                             }
                         }
@@ -1625,12 +1777,26 @@ fun MessageBubble(
                     }
 
                     if (hasArtifacts) {
+                        val artifactMenuModifier = if (hasAgentMenu) {
+                            val artifactMenuLabel = "更多操作".loc
+                            Modifier.semantics {
+                                customActions = listOf(
+                                    CustomAccessibilityAction(artifactMenuLabel) {
+                                        showAgentMenu = true
+                                        true
+                                    }
+                                )
+                            }
+                        } else {
+                            Modifier
+                        }
                         message.artifacts!!.forEach { artifact ->
                             ArtifactPreviewCard(
                                 artifact = artifact,
                                 onClick = {
                                     onPlanClick?.invoke(artifact.uri, artifact.title)
-                                }
+                                },
+                                modifier = artifactMenuModifier
                             )
                         }
                     }
@@ -1788,7 +1954,7 @@ fun ArtifactPreviewCard(
             .clip(RoundedCornerShape(12.dp))
             .background(colors.surfaceVariant.copy(alpha = 0.85f))
             .border(0.8.dp, colors.border.copy(alpha = 0.5f), RoundedCornerShape(12.dp))
-            .clickable {
+            .clickable(role = Role.Button) {
                 haptic.medium()
                 onClick()
             }
@@ -1862,6 +2028,108 @@ fun SimpleMarkdownContent(
     )
 }
 
+
+internal fun hasAgentBubbleContextMenu(displayText: String): Boolean {
+    return displayText.isNotBlank()
+}
+
+private fun resolveUserWebUrlAnnotation(
+    annotatedString: AnnotatedString,
+    ann: AnnotatedString.Range<String>
+): RichTextAccessibleLink? {
+    val canonicalUrl = canonicalWebUrlString(ann.item.trim())
+    if (!isSafeExternalHttpUrl(canonicalUrl)) return null
+    val labelText = annotatedString.text
+        .substring(ann.start.coerceIn(0, annotatedString.length), ann.end.coerceIn(0, annotatedString.length))
+        .trim()
+        .ifEmpty { extractDisplayHost(canonicalUrl) }
+    return RichTextAccessibleLink(
+        url = canonicalUrl,
+        label = null,
+        decodedTitle = labelText,
+        displayLabel = labelText,
+        isExternalWeb = true,
+        start = ann.start,
+        end = ann.end
+    )
+}
+
+private fun resolveUserSkillDefAnnotation(
+    ann: AnnotatedString.Range<String>
+): RichTextAccessibleLink? {
+    val parts = ann.item.split("\n", limit = 2)
+    val defPath = parts.getOrNull(0).orEmpty().trim()
+    val skillName = parts.getOrNull(1).orEmpty().ifBlank { "SKILL.md" }
+    if (defPath.isBlank()) return null
+    val title = "$skillName · SKILL.md"
+    return RichTextAccessibleLink(
+        url = defPath,
+        label = title,
+        decodedTitle = title,
+        displayLabel = title,
+        isExternalWeb = false,
+        start = ann.start,
+        end = ann.end
+    )
+}
+
+internal fun resolveUserBubbleLinkAtOffset(
+    annotatedString: AnnotatedString,
+    offset: Int,
+    hasPlanClick: Boolean
+): RichTextAccessibleLink? {
+    if (annotatedString.isEmpty()) return null
+    val safeOffset = offset.coerceIn(0, annotatedString.length)
+    annotatedString.getStringAnnotations(
+        tag = SlashCommandTextRenderer.WEB_URL_ANNOTATION_TAG,
+        start = safeOffset,
+        end = safeOffset
+    ).firstOrNull()?.let { ann ->
+        resolveUserWebUrlAnnotation(annotatedString, ann)?.let { return it }
+    }
+    if (hasPlanClick) {
+        annotatedString.getStringAnnotations(
+            tag = SlashCommandTextRenderer.SKILL_DEF_ANNOTATION_TAG,
+            start = safeOffset,
+            end = safeOffset
+        ).firstOrNull()?.let { ann ->
+            resolveUserSkillDefAnnotation(ann)?.let { return it }
+        }
+    }
+    return null
+}
+
+internal fun extractActionableUserBubbleLinks(
+    annotatedString: AnnotatedString,
+    hasPlanClick: Boolean
+): List<RichTextAccessibleLink> {
+    if (annotatedString.isEmpty()) return emptyList()
+    val candidates = ArrayList<RichTextAccessibleLink>()
+
+    annotatedString.getStringAnnotations(
+        tag = SlashCommandTextRenderer.WEB_URL_ANNOTATION_TAG,
+        start = 0,
+        end = annotatedString.length
+    ).forEach { ann ->
+        resolveUserWebUrlAnnotation(annotatedString, ann)?.let { candidates.add(it) }
+    }
+
+    if (hasPlanClick) {
+        annotatedString.getStringAnnotations(
+            tag = SlashCommandTextRenderer.SKILL_DEF_ANNOTATION_TAG,
+            start = 0,
+            end = annotatedString.length
+        ).forEach { ann ->
+            resolveUserSkillDefAnnotation(ann)?.let { candidates.add(it) }
+        }
+    }
+
+    if (candidates.size <= 1) return candidates
+    val seen = HashSet<String>(candidates.size)
+    return candidates
+        .sortedBy { it.start }
+        .filter { seen.add(it.url) }
+}
 
 private data class ShareCardRequest(
     val content: String,
@@ -2099,6 +2367,7 @@ fun VoicePlanABubble(
     onUndo: (() -> Unit)? = null
 ) {
     val colors = AntigravityTheme.colors
+    val haptic = LocalHapticFeedback.current
     var showContextMenu by remember { mutableStateOf(false) }
     var isVoiceExpanded by remember { mutableStateOf(false) }
     val aiAssistStatus by AIAssistCache.statusFlow.collectAsState()
@@ -2217,6 +2486,8 @@ fun VoicePlanABubble(
         }
     }
 
+    val hasContextMenu = hasVoiceBubbleContextMenu(canExpand = canExpand, hasUndo = onUndo != null)
+
     Box(
         modifier = Modifier
             .shadow(
@@ -2233,16 +2504,75 @@ fun VoicePlanABubble(
                 } ?: Modifier
             )
             .animateContentSize()
-            .combinedClickable(
-                onClick = {
-                    if (canExpand) {
-                        isVoiceExpanded = !isVoiceExpanded
+            .then(
+                when {
+                    !isVoiceExpanded && canExpand -> {
+                        Modifier.combinedClickable(
+                            role = Role.Button,
+                            onClickLabel = "展开".loc,
+                            onLongClickLabel = "更多操作".loc,
+                            onClick = { isVoiceExpanded = true },
+                            onLongClick = {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                showContextMenu = true
+                            }
+                        )
                     }
-                },
-                onLongClick = { showContextMenu = true }
+                    !isVoiceExpanded && hasContextMenu -> {
+                        Modifier
+                            .semantics(mergeDescendants = true) {
+                                customActions = listOf(
+                                    CustomAccessibilityAction("更多操作".loc) {
+                                        showContextMenu = true
+                                        true
+                                    }
+                                )
+                            }
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onLongPress = {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        showContextMenu = true
+                                    }
+                                )
+                            }
+                    }
+                    !isVoiceExpanded -> {
+                        Modifier.semantics(mergeDescendants = true) {}
+                    }
+                    else -> {
+                        Modifier.pointerInput(canExpand, hasContextMenu) {
+                            detectTapGestures(
+                                onTap = {
+                                    if (canExpand) {
+                                        isVoiceExpanded = false
+                                    }
+                                },
+                                onLongPress = if (hasContextMenu) {
+                                    {
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        showContextMenu = true
+                                    }
+                                } else null
+                            )
+                        }
+                    }
+                }
             )
             .padding(horizontal = 14.dp, vertical = if (isVoiceExpanded) 12.dp else 10.dp)
     ) {
+        val voiceBodyMenuModifier = if (hasContextMenu) {
+            Modifier.semantics {
+                customActions = listOf(
+                    CustomAccessibilityAction("更多操作".loc) {
+                        showContextMenu = true
+                        true
+                    }
+                )
+            }
+        } else {
+            Modifier
+        }
         if (!isVoiceExpanded) {
             Column(
                 modifier = if (collapsedPreview != null) Modifier.widthIn(max = 276.dp) else Modifier,
@@ -2290,7 +2620,26 @@ fun VoicePlanABubble(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .combinedClickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Button,
+                            onClickLabel = "收起".loc,
+                            onLongClickLabel = if (hasContextMenu) "更多操作".loc else null,
+                            onClick = {
+                                if (canExpand) {
+                                    isVoiceExpanded = false
+                                }
+                            },
+                            onLongClick = if (hasContextMenu) {
+                                {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    showContextMenu = true
+                                }
+                            } else null
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -2326,7 +2675,8 @@ fun VoicePlanABubble(
                             text = "通话摘要".loc,
                             color = colors.userBubbleText.copy(alpha = 0.75f),
                             fontSize = (11f * bodyScale).sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = voiceBodyMenuModifier
                         )
                         if (displayedSummaryLead != null) {
                             Text(
@@ -2334,13 +2684,15 @@ fun VoicePlanABubble(
                                 color = colors.userBubbleText,
                                 fontSize = (13f * bodyScale).sp,
                                 fontWeight = FontWeight.Medium,
-                                lineHeight = (18.5f * bodyScale).sp
+                                lineHeight = (18.5f * bodyScale).sp,
+                                modifier = voiceBodyMenuModifier
                             )
                         } else if (isSummaryPending) {
                             Text(
                                 text = "正在生成通话摘要…".loc,
                                 color = colors.userBubbleText.copy(alpha = 0.82f),
-                                fontSize = (12.5f * bodyScale).sp
+                                fontSize = (12.5f * bodyScale).sp,
+                                modifier = voiceBodyMenuModifier
                             )
                         }
                         displayedSummaryPoints.forEach { pt ->
@@ -2359,7 +2711,8 @@ fun VoicePlanABubble(
                                     text = pt,
                                     color = colors.userBubbleText.copy(alpha = 0.90f),
                                     fontSize = (12.5f * bodyScale).sp,
-                                    lineHeight = (17.5f * bodyScale).sp
+                                    lineHeight = (17.5f * bodyScale).sp,
+                                    modifier = voiceBodyMenuModifier
                                 )
                             }
                         }
@@ -2386,7 +2739,8 @@ fun VoicePlanABubble(
                                         text = line.text,
                                         color = colors.userBubbleText.copy(alpha = 0.78f),
                                         fontSize = (11f * bodyScale).sp,
-                                        fontWeight = FontWeight.Medium
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = voiceBodyMenuModifier
                                     )
                                     HorizontalDivider(
                                         modifier = Modifier.weight(1f),
@@ -2440,7 +2794,8 @@ fun VoicePlanABubble(
                                         text = line.text,
                                         color = colors.userBubbleText,
                                         fontSize = (13.5f * bodyScale).sp,
-                                        lineHeight = (19f * bodyScale).sp
+                                        lineHeight = (19f * bodyScale).sp,
+                                        modifier = voiceBodyMenuModifier
                                     )
                                 }
                             }
@@ -2451,55 +2806,61 @@ fun VoicePlanABubble(
                         text = cleanedVoiceText,
                         color = colors.userBubbleText,
                         fontSize = (14f * bodyScale).sp,
-                        lineHeight = (20f * bodyScale).sp
+                        lineHeight = (20f * bodyScale).sp,
+                        modifier = voiceBodyMenuModifier
                     )
                 }
             }
         }
 
-        DropdownMenu(
-            expanded = showContextMenu,
-            onDismissRequest = { showContextMenu = false },
-            containerColor = colors.surface
-        ) {
-            if (canExpand) {
-                DropdownMenuItem(
-                    text = { Text(if (isVoiceExpanded) "折叠语音".loc else "展开详情".loc) },
-                    leadingIcon = {
-                        Icon(
-                            if (isVoiceExpanded) Icons.Default.UnfoldLess else Icons.Default.UnfoldMore,
-                            contentDescription = null
-                        )
-                    },
-                    onClick = {
-                        showContextMenu = false
-                        isVoiceExpanded = !isVoiceExpanded
-                    }
-                )
-                if (copyableText.isNotBlank()) {
+        if (hasContextMenu) {
+            DropdownMenu(
+                expanded = showContextMenu,
+                onDismissRequest = { showContextMenu = false },
+                containerColor = colors.surface
+            ) {
+                if (canExpand) {
                     DropdownMenuItem(
-                        text = { Text("复制语音内容".loc) },
-                        leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = "复制语音内容".loc) },
+                        text = { Text(if (isVoiceExpanded) "折叠语音".loc else "展开详情".loc) },
+                        leadingIcon = {
+                            Icon(
+                                if (isVoiceExpanded) Icons.Default.UnfoldLess else Icons.Default.UnfoldMore,
+                                contentDescription = null
+                            )
+                        },
                         onClick = {
                             showContextMenu = false
-                            onCopy(copyableText)
+                            isVoiceExpanded = !isVoiceExpanded
+                        }
+                    )
+                    if (copyableText.isNotBlank()) {
+                        DropdownMenuItem(
+                            text = { Text("复制语音内容".loc) },
+                            leadingIcon = { Icon(Icons.Default.ContentCopy, contentDescription = "复制语音内容".loc) },
+                            onClick = {
+                                showContextMenu = false
+                                onCopy(copyableText)
+                            }
+                        )
+                    }
+                }
+                if (onUndo != null) {
+                    DropdownMenuItem(
+                        text = { Text("撤回至此步骤".loc, color = colors.accentRed) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤回至此步骤".loc, tint = colors.accentRed) },
+                        onClick = {
+                            showContextMenu = false
+                            onUndo()
                         }
                     )
                 }
             }
-            if (onUndo != null) {
-                DropdownMenuItem(
-                    text = { Text("撤回至此步骤".loc, color = colors.accentRed) },
-                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "撤回至此步骤".loc, tint = colors.accentRed) },
-                    onClick = {
-                        showContextMenu = false
-                        onUndo()
-                    }
-                )
-            }
         }
     }
 }
+
+internal fun hasVoiceBubbleContextMenu(canExpand: Boolean, hasUndo: Boolean): Boolean =
+    canExpand || hasUndo
 
 private data class BubbleTextSelectionRequest(
     val content: String,
@@ -2513,12 +2874,26 @@ private data class BubbleTextSelectionRequest(
 private fun UserBubbleQuotedTextCard(
     quote: QuotedTextItem,
     textColor: Color,
-    bodyScale: Float
+    bodyScale: Float,
+    onOpenMessageMenu: (() -> Unit)? = null
 ) {
     var expanded by remember(quote.content) { mutableStateOf(false) }
     val preview = quote.content.trim().ifEmpty { quote.content }
     val isLong = preview.length > 120 || preview.contains('\n')
     val labelText = quote.displayLabel?.takeIf { it.isNotBlank() } ?: "引用回复".loc
+    val menuActionLabel = "更多操作".loc
+    val menuActionModifier = if (onOpenMessageMenu != null) {
+        Modifier.semantics {
+            customActions = listOf(
+                CustomAccessibilityAction(menuActionLabel) {
+                    onOpenMessageMenu()
+                    true
+                }
+            )
+        }
+    } else {
+        Modifier
+    }
 
     Row(
         modifier = Modifier
@@ -2527,9 +2902,16 @@ private fun UserBubbleQuotedTextCard(
             .background(textColor.copy(alpha = if (textColor == Color.White) 0.14f else 0.08f))
             .then(
                 if (isLong) {
-                    Modifier.clickable { expanded = !expanded }
+                    Modifier
+                        .then(menuActionModifier)
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = if (expanded) "收起".loc else "展开".loc
+                        ) { expanded = !expanded }
                 } else {
                     Modifier
+                        .semantics(mergeDescendants = true) {}
+                        .then(menuActionModifier)
                 }
             )
             .padding(horizontal = 9.dp, vertical = 7.dp),

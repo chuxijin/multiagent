@@ -26,6 +26,44 @@ extension ChatView {
         handleSend(deliveryOverride: override)
     }
 
+    func handleOpenSchedulePrompt(editing item: ScheduledPromptItem?) {
+        guard !viewModel.cascadeId.isEmpty, !viewModel.isDraftConversation else {
+            copyToastTask?.cancel()
+            withAnimation {
+                copyToastMessage = String(localized: "请先进入一个已有对话后再设置定时发送")
+            }
+            copyToastTask = Task {
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    withAnimation {
+                        copyToastMessage = nil
+                    }
+                }
+            }
+            return
+        }
+        isInputFocused = false
+        expandedComposerState.dismiss(animated: false)
+        showAttachmentSheet = false
+        let initialText = item?.text ?? viewModel.inputText
+        let initialModelID = item?.targetModel ?? viewModel.activeModel
+        let initialModelName = item?.targetModelName ?? viewModel.activeModelDisplayName
+        let attCount = item?.totalAttachmentCount ?? (viewModel.selectedImageData.count + viewModel.selectedFiles.count)
+        schedulePromptQuotaReset = nil
+        schedulePromptEditorTarget = SchedulePromptPresentation(
+            editingItem: item,
+            initialText: initialText,
+            initialModelID: initialModelID,
+            initialModelDisplayName: initialModelName,
+            attachmentCount: attCount
+        )
+        let targetModelForQuota = initialModelID
+        Task { @MainActor in
+            schedulePromptQuotaReset = await viewModel.resolveNextFiveHourReset(forModelID: targetModelForQuota)
+        }
+    }
+
     func handleSend(deliveryOverride: SendDeliveryOverride) {
         guard !viewModel.isSending else { return }
         if dictationManager.isDictating || dictationManager.isFinalizing {
@@ -43,8 +81,20 @@ extension ChatView {
     }
 
     func dismissKeyboardOnSend() {
+        // A keyboard slide starts from the old bottom offset. Inserting the outgoing
+        // row mid-slide then shifts the entire history back by the row's height.
+        // Only submission closes the keyboard without a separate animation.
         isInputFocused = false
-        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if isDockedKeyboardVisible {
+            // The geometry reader can still include the keyboard for one layout pass.
+            // Restore the window inset now so the new row lands above the resting bar.
+            outerBottomSafeArea = scrollHUD.underlyingScrollView?.window?.safeAreaInsets.bottom
+                ?? ChatBottomBarLayout.initialWindowBottomSafeArea()
+            isDockedKeyboardVisible = false
+        }
+        UIView.performWithoutAnimation {
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
     }
 
     func performSendNow(deliveryOverride: SendDeliveryOverride = .automatic, skipBackgroundConfirm: Bool = false) {
@@ -108,14 +158,13 @@ extension ChatView {
             return
         }
         UIImpactFeedbackGenerator(style: deliveryOverride == .automatic ? .light : .medium).impactOccurred()
-        dismissKeyboardOnSend()
-        if expandedComposerState.isMounted || expandedComposerState.isVisualPresented {
-            expandedComposerState.dismiss(animated: true)
-        }
-        scrollHUD.enterFollowingBottom(clearEntrySettle: true)
-        viewModel.armPostSendStopGuard(duration: 0.65)
-        viewModel.clearCurrentDraftForSubmission()
-        Task {
+        // Keep composer dismissal and the local send in the same main-actor turn.
+        Task { @MainActor in
+            guard !viewModel.isSending else { return }
+            dismissKeyboardOnSend()
+            expandedComposerState.dismiss(animated: false)
+            scrollHUD.enterFollowingBottom(clearEntrySettle: true)
+            viewModel.armPostSendStopGuard(duration: 0.65)
             _ = await viewModel.sendMessage(
                 text: text,
                 images: images,
@@ -198,19 +247,23 @@ extension ChatView {
     
     func compressAndResizeImage(_ uiImage: UIImage) -> Data? {
         let maxDim: CGFloat = 2000
-        let size = uiImage.size
-        let targetImage: UIImage
-        if size.width > maxDim || size.height > maxDim {
-            let ratio = min(maxDim / size.width, maxDim / size.height)
-            let newSize = CGSize(width: size.width * ratio, height: size.height * ratio)
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.0
-            let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
-            targetImage = renderer.image { _ in
-                uiImage.draw(in: CGRect(origin: .zero, size: newSize))
-            }
-        } else {
-            targetImage = uiImage
+        let pixelWidth = max(1, (uiImage.size.width * uiImage.scale).rounded())
+        let pixelHeight = max(1, (uiImage.size.height * uiImage.scale).rounded())
+        let longest = max(pixelWidth, pixelHeight)
+        let ratio = longest > maxDim ? (maxDim / longest) : 1.0
+        let newSize = CGSize(
+            width: max(1, (pixelWidth * ratio).rounded()),
+            height: max(1, (pixelHeight * ratio).rounded())
+        )
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 1.0
+        format.opaque = true
+        format.preferredRange = .standard
+        let renderer = UIGraphicsImageRenderer(size: newSize, format: format)
+        let targetImage = renderer.image { ctx in
+            UIColor.white.setFill()
+            ctx.fill(CGRect(origin: .zero, size: newSize))
+            uiImage.draw(in: CGRect(origin: .zero, size: newSize))
         }
         return targetImage.jpegData(compressionQuality: 0.65)
     }
@@ -345,12 +398,11 @@ extension ChatView {
         if audioRecorder.isRecording {
             audioRecorder.cancelRecording()
         }
-        let permission = AVAudioSession.sharedInstance().recordPermission
-        switch permission {
+        switch AVAudioApplication.shared.recordPermission {
         case .granted:
             beginLiveVoiceCall()
         case .undetermined:
-            AVAudioSession.sharedInstance().requestRecordPermission { granted in
+            AVAudioApplication.requestRecordPermission { granted in
                 DispatchQueue.main.async {
                     if granted {
                         beginLiveVoiceCall()
@@ -402,12 +454,13 @@ extension ChatView {
     func handleContinue() {
         guard !viewModel.isSending && !viewModel.isActivelyRunning else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        dismissKeyboardOnSend()
-        expandedComposerState.dismiss(animated: false)
         let text = viewModel.inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let textToSend = text.isEmpty ? "Continue" : "\(text)\nContinue"
-        viewModel.inputText = ""
-        Task {
+        Task { @MainActor in
+            guard !viewModel.isSending else { return }
+            dismissKeyboardOnSend()
+            expandedComposerState.dismiss(animated: false)
+            viewModel.inputText = ""
             await viewModel.sendMessage(text: textToSend)
         }
     }

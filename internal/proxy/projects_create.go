@@ -66,6 +66,7 @@ type CreateCascadeRequest struct {
 	EnvironmentID string `json:"environmentId,omitempty"`
 	Cloud         bool   `json:"cloud,omitempty"`
 	Backend       string `json:"backend,omitempty"`
+	DraftScopeKey string `json:"draftScopeKey,omitempty"`
 }
 
 // CreateCascadeResponse represents result of starting a new cascade.
@@ -149,12 +150,17 @@ func (p *Proxy) HandleCreateCascade(w http.ResponseWriter, r *http.Request) {
 	var validWSPath string
 	if !isCloudCreate && wsURI != "" && wsURI != "file://" {
 		if isRemoteURI(wsURI) {
-			if projectID == "" {
-				projectID = p.FindProjectIDForWorkspaces([]string{wsURI})
+			if !isSafeRemoteSearchPath(wsURI) {
+				http.Error(w, "Forbidden: invalid remote workspace URI", http.StatusForbidden)
+				return
 			}
-			if projectID == "" {
+			matchedProjectID := p.FindProjectIDForWorkspaces([]string{wsURI})
+			if matchedProjectID == "" {
 				http.Error(w, "Forbidden: unregistered remote workspace URI", http.StatusForbidden)
 				return
+			}
+			if projectID == "" {
+				projectID = matchedProjectID
 			}
 		} else {
 			resolvedWS, wsErr := validateWorkspaceDir(wsURI, false)
@@ -449,9 +455,13 @@ func (p *Proxy) HandleCreateCascade(w http.ResponseWriter, r *http.Request) {
 				msgReq.Header.Set("x-codeium-csrf-token", token)
 			}
 			if msgResp, err := p.mediumClient.Do(msgReq); err == nil {
+				statusOK := msgResp.StatusCode >= 200 && msgResp.StatusCode < 300
 				drainResponseBody(msgResp.Body)
 				msgResp.Body.Close()
 				ClearTrajectoryCache(cascadeID)
+				if statusOK {
+					p.MarkDraftSentFromPayload(cascadeID, msgBytes, strings.TrimSpace(req.DraftScopeKey))
+				}
 				if verboseRPC {
 					slog.Info(fmt.Sprintf("[Proxy] Dispatched initial prompt to cascade %s", shortCascadeID(cascadeID)))
 				}
@@ -757,10 +767,18 @@ func canonicalModelName(model string) string {
 	if spec, ok := resolveSyntheticOrchestratorSpec(model); ok {
 		return spec.ID
 	}
+	// Prefer active live selectable model IDs so live variants (e.g. -effort / -tiered IDs
+	// sharing an enum) round-trip cleanly instead of being overwritten by static aliases.
+	if id := liveModels.selectableIDForEnum(model); id != "" {
+		return id
+	}
 	if name, ok := enumToCanonicalMap[model]; ok {
 		return name
 	}
 	enum := resolveModelEnum(model)
+	if id := liveModels.selectableIDForEnum(enum); id != "" {
+		return id
+	}
 	if name, ok := enumToCanonicalMap[enum]; ok {
 		return name
 	}

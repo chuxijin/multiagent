@@ -29,6 +29,7 @@ public final class PermissionSlidePickerState {
     public var isPresented: Bool = false
     public var isInteractiveTapMode: Bool = false
     public var anchorRect: CGRect = .zero
+    @ObservationIgnored public weak var rootCoordinateView: UIView?
     public var containerSize: CGSize = .zero
     public var options: [PermissionSlidePickerOption] = []
     public var activeMode: String = "strict"
@@ -78,7 +79,7 @@ public final class PermissionSlidePickerState {
 
     public init() {}
 
-    public func open(effectiveMode: String, isOverridden: Bool, globalMode: String, consolidated: Bool = true) {
+    public func open(effectiveMode: String, isOverridden: Bool, globalMode: String, consolidated: Bool = true, showSandbox: Bool = true) {
         let normalizedGlobal = PermissionStateResponse.canonicalMode(from: globalMode)
         let globalCompact = PermissionStateResponse.compactChipLabel(forMode: normalizedGlobal, consolidated: consolidated)
         var builtOptions: [PermissionSlidePickerOption] = [
@@ -91,7 +92,7 @@ public final class PermissionSlidePickerState {
             ),
             PermissionSlidePickerOption(
                 id: "strict",
-                title: consolidated ? String(localized: "请求审批 (沙箱)") : String(localized: "严格审批"),
+                title: PermissionStateResponse.localizedLabel(forMode: "strict", consolidated: consolidated, showSandbox: showSandbox),
                 iconName: PermissionStateResponse.systemIcon(forMode: "strict"),
                 accentColor: Self.tintColor(forMode: "strict"),
                 isGroupStart: true
@@ -111,14 +112,14 @@ public final class PermissionSlidePickerState {
         builtOptions.append(contentsOf: [
             PermissionSlidePickerOption(
                 id: "auto",
-                title: String(localized: "智能自动 (沙箱)"),
+                title: PermissionStateResponse.localizedLabel(forMode: "auto", consolidated: consolidated, showSandbox: showSandbox),
                 iconName: PermissionStateResponse.systemIcon(forMode: "auto"),
                 accentColor: Self.tintColor(forMode: "auto"),
                 isGroupStart: false
             ),
             PermissionSlidePickerOption(
                 id: "turbo",
-                title: String(localized: "全自动 (无沙箱)"),
+                title: PermissionStateResponse.localizedLabel(forMode: "turbo", consolidated: consolidated, showSandbox: showSandbox),
                 iconName: PermissionStateResponse.systemIcon(forMode: "turbo"),
                 accentColor: Self.tintColor(forMode: "turbo"),
                 isGroupStart: false
@@ -373,7 +374,9 @@ public struct PermissionSlidePickerOverlay: View {
                                 lineWidth: isHovered ? 1.25 : 1
                             )
                     )
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .buttonStyle(.plain)
                 .overlay(alignment: .top) {
                     if option.isGroupStart {
@@ -382,6 +385,7 @@ public struct PermissionSlidePickerOverlay: View {
                             .frame(height: 0.75)
                             .padding(.horizontal, 6)
                             .offset(y: -(PermissionSlidePickerState.Layout.rowSpacing / 2))
+                            .allowsHitTesting(false)
                     }
                 }
             }
@@ -393,6 +397,9 @@ public struct PermissionSlidePickerOverlay: View {
                 Rectangle().fill(.ultraThinMaterial)
                 Color(uiColor: .systemBackground).opacity(0.80)
             }
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .onTapGesture {}
+            .accessibilityHidden(true)
         )
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
@@ -428,6 +435,7 @@ public struct PermissionChipButton: View {
     let compactLabel: String
     let isOverridden: Bool
     let globalMode: String
+    let showSandbox: Bool
     @Bindable var pickerState: PermissionSlidePickerState
     let onCycleMode: () -> Void
     let onSelectMode: (String) -> Void
@@ -440,6 +448,7 @@ public struct PermissionChipButton: View {
         compactLabel: String,
         isOverridden: Bool,
         globalMode: String,
+        showSandbox: Bool = true,
         pickerState: PermissionSlidePickerState,
         onCycleMode: @escaping () -> Void,
         onSelectMode: @escaping (String) -> Void,
@@ -449,6 +458,7 @@ public struct PermissionChipButton: View {
         self.compactLabel = compactLabel
         self.isOverridden = isOverridden
         self.globalMode = globalMode
+        self.showSandbox = showSandbox
         self.pickerState = pickerState
         self.onCycleMode = onCycleMode
         self.onSelectMode = onSelectMode
@@ -501,22 +511,16 @@ public struct PermissionChipButton: View {
         .animation(.easeInOut(duration: 0.15), value: effectiveMode)
         .animation(.easeInOut(duration: 0.15), value: isOverridden)
         .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onGeometryChange(for: CGRect.self) { proxy in
-            let r = proxy.frame(in: .named("chatRoot"))
-            return CGRect(x: r.origin.x.rounded(), y: r.origin.y.rounded(), width: r.size.width.rounded(), height: r.size.height.rounded())
-        } action: { newRect in
-            guard pickerState.anchorRect != newRect else { return }
-            DispatchQueue.main.async {
-                if pickerState.anchorRect != newRect {
-                    pickerState.anchorRect = newRect
-                }
-            }
-        }
         .overlay {
             ChipLongPressSlideGestureOverlay(
                 isLongPressEnabled: true,
+                deferPressFeedbackInScrollView: true,
                 minimumPressDuration: 0.22,
                 anchorRectProvider: { pickerState.anchorRect },
+                coordinateSpaceViewProvider: { pickerState.rootCoordinateView },
+                onLongPressAnchorResolved: { rect in
+                    pickerState.anchorRect = rect
+                },
                 onPressingChanged: { pressing in
                     isPressing = pressing
                 },
@@ -534,7 +538,8 @@ public struct PermissionChipButton: View {
                         pickerState.open(
                             effectiveMode: effectiveMode,
                             isOverridden: isOverridden,
-                            globalMode: globalMode
+                            globalMode: globalMode,
+                            showSandbox: showSandbox
                         )
                     }
                     pickerState.updateDrag(at: point)

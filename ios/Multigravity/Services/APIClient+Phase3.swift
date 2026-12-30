@@ -123,7 +123,12 @@ extension APIClient {
         let relPath = pathPart.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         components?.path = "/" + [existingPath, relPath].filter { !$0.isEmpty }.joined(separator: "/")
         if cleanPath.count == 2 {
-            components?.percentEncodedQuery = String(cleanPath[1])
+            let rawQuery = String(cleanPath[1])
+            if HTTP11Codec.isValidPercentEncoded(rawQuery, allowed: .urlQueryAllowed) {
+                components?.percentEncodedQuery = rawQuery
+            } else {
+                components?.query = rawQuery
+            }
         }
         guard let wsURL = components?.url else { return nil }
         var req = URLRequest(url: wsURL)
@@ -785,7 +790,12 @@ extension APIClient {
         baseURL: URL
     ) async throws -> BtwStartResponse {
         let mediaPayloads = (images?.isEmpty == false)
-            ? images?.map { MediaDataPayload(inlineData: $0.base64EncodedString(), mimeType: "image/jpeg") }
+            ? images?.map { data in
+                MediaDataPayload(
+                    inlineData: data.base64EncodedString(),
+                    mimeType: ImageAttachmentRecoveryPolicy.detectImageMimeAndExtension(for: data).mimeType
+                )
+            }
             : nil
         let attRefs = (attachmentIds?.isEmpty == false)
             ? attachmentIds?.map { AttachmentRef(id: $0) }
@@ -827,7 +837,12 @@ extension APIClient {
         baseURL: URL
     ) async throws {
         let mediaPayloads = (images?.isEmpty == false)
-            ? images?.map { MediaDataPayload(inlineData: $0.base64EncodedString(), mimeType: "image/jpeg") }
+            ? images?.map { data in
+                MediaDataPayload(
+                    inlineData: data.base64EncodedString(),
+                    mimeType: ImageAttachmentRecoveryPolicy.detectImageMimeAndExtension(for: data).mimeType
+                )
+            }
             : nil
         let attRefs = (attachmentIds?.isEmpty == false)
             ? attachmentIds?.map { AttachmentRef(id: $0) }

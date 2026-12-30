@@ -23,8 +23,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -33,6 +35,8 @@ import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -42,6 +46,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,12 +91,18 @@ fun GuestShareControlBar(
     onCopyLink: () -> Unit,
     onRenew: () -> Unit,
     onRevoke: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    effectiveGlobalPermissionMode: String = "strict",
+    isPermissionOverridden: Boolean = false,
+    showPermissionSandboxLabels: Boolean = true,
+    isTurnRunning: Boolean = false,
+    onSelectPermissionMode: ((String) -> Unit)? = null
 ) {
     val colors = AntigravityTheme.colors
     var nowMs by remember(share.shareId, share.expiresAt, share.status) {
         mutableLongStateOf(System.currentTimeMillis())
     }
+    var showPermissionMenu by remember(share.shareId) { mutableStateOf(false) }
     LaunchedEffect(share.shareId, share.expiresAt, share.status) {
         while (true) {
             delay(1000L)
@@ -102,6 +113,10 @@ fun GuestShareControlBar(
     val expired = share.isEffectivelyExpired(nowMs)
     val isReadOnly = share.isReadOnly
     val perm = share.normalizedPermission
+
+    LaunchedEffect(expired, isReadOnly) {
+        if (expired || isReadOnly) showPermissionMenu = false
+    }
 
     val tealColor = if (colors.isDark) ShareTealDark else ShareTealLight
     val amberColor = if (colors.isDark) ShareAmberDark else ShareAmberLight
@@ -261,6 +276,7 @@ fun GuestShareControlBar(
                 } else {
                     // Active state: live mode/permission segmented switch + countdown + equal-sized "复制链接" & "撤销"
                     val collabSelected = !isReadOnly
+                    val canOpenPermMenu = collabSelected && onSelectPermissionMode != null
                     val leftLabel = if (collabSelected) share.activeCollaborateLabel else share.compactPermissionLabel
                     val roSelected = isReadOnly
                     val rightLabel = if (roSelected) "仅围观".loc else "围观".loc
@@ -271,7 +287,7 @@ fun GuestShareControlBar(
                     val leftW = textMeasurer.measure(
                         leftLabel,
                         TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
-                    ).size.width + with(density) { 27.dp.toPx() }
+                    ).size.width + with(density) { (if (canOpenPermMenu) 40.dp else 27.dp).toPx() }
                     val rightW = textMeasurer.measure(
                         rightLabel,
                         TextStyle(fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
@@ -303,33 +319,129 @@ fun GuestShareControlBar(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f, fill = false)
-                                    .height(24.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (collabSelected) permTint else Color.Transparent)
-                                    .clickable(enabled = !isBusy && !collabSelected) {
-                                        onSwitchMode("collaborate")
+                            Box(modifier = Modifier.weight(1f, fill = false)) {
+                                Row(
+                                    modifier = Modifier
+                                        .height(24.dp)
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(if (collabSelected) permTint else Color.Transparent)
+                                        .clickable(enabled = !isBusy && (!collabSelected || canOpenPermMenu)) {
+                                            if (!collabSelected) {
+                                                onSwitchMode("collaborate")
+                                            } else if (canOpenPermMenu) {
+                                                showPermissionMenu = true
+                                            }
+                                        }
+                                        .padding(horizontal = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = permIcon,
+                                        contentDescription = null,
+                                        tint = if (collabSelected) Color.White else permTint.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(11.5.dp)
+                                    )
+                                    Text(
+                                        text = leftLabel,
+                                        color = if (collabSelected) Color.White else colors.textSecondary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = if (collabSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (canOpenPermMenu) {
+                                        Icon(
+                                            imageVector = Icons.Default.KeyboardArrowDown,
+                                            contentDescription = null,
+                                            tint = Color.White.copy(alpha = 0.88f),
+                                            modifier = Modifier.size(13.dp)
+                                        )
                                     }
-                                    .padding(horizontal = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(
-                                    imageVector = permIcon,
-                                    contentDescription = null,
-                                    tint = if (collabSelected) Color.White else permTint.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(11.5.dp)
-                                )
-                                Text(
-                                    text = leftLabel,
-                                    color = if (collabSelected) Color.White else colors.textSecondary,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = if (collabSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                }
+
+                                if (canOpenPermMenu) {
+                                    DropdownMenu(
+                                        expanded = showPermissionMenu,
+                                        onDismissRequest = { showPermissionMenu = false },
+                                        containerColor = colors.surface
+                                    ) {
+                                        DropdownMenuItem(
+                                            text = {
+                                                val suffix = if (isTurnRunning) " · 下轮生效".loc else ""
+                                                Text(
+                                                    text = "当前对话审核模式".loc + suffix,
+                                                    fontSize = 11.5.sp,
+                                                    color = if (isTurnRunning) colors.accentOrange else colors.textMuted,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            },
+                                            enabled = false,
+                                            onClick = {}
+                                        )
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "跟随全局默认 (%s)".loc(
+                                                        com.antigravity.mobile.data.model.PermissionStateResponse.compactLabel(
+                                                            effectiveGlobalPermissionMode
+                                                        )
+                                                    ),
+                                                    fontWeight = if (!isPermissionOverridden) FontWeight.SemiBold else FontWeight.Normal,
+                                                    color = colors.textPrimary
+                                                )
+                                            },
+                                            trailingIcon = if (!isPermissionOverridden) {
+                                                {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Check,
+                                                        contentDescription = null,
+                                                        tint = colors.accentIndigo,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            } else null,
+                                            onClick = {
+                                                showPermissionMenu = false
+                                                onSelectPermissionMode?.invoke("inherit")
+                                            }
+                                        )
+                                        listOf(
+                                            "strict" to com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("strict", showSandbox = showPermissionSandboxLabels),
+                                            "auto" to com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("auto", showSandbox = showPermissionSandboxLabels),
+                                            "turbo" to com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("turbo", showSandbox = showPermissionSandboxLabels)
+                                        ).forEach { (mode, label) ->
+                                            val selected = isPermissionOverridden && perm == mode
+                                            val selectedTint = when (mode) {
+                                                "turbo" -> colors.accentOrange
+                                                else -> colors.accentIndigo
+                                            }
+                                            DropdownMenuItem(
+                                                text = {
+                                                    Text(
+                                                        text = label,
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        color = if (selected && mode == "turbo") colors.accentOrange else colors.textPrimary
+                                                    )
+                                                },
+                                                trailingIcon = if (selected) {
+                                                    {
+                                                        Icon(
+                                                            imageVector = Icons.Default.Check,
+                                                            contentDescription = null,
+                                                            tint = selectedTint,
+                                                            modifier = Modifier.size(16.dp)
+                                                        )
+                                                    }
+                                                } else null,
+                                                onClick = {
+                                                    showPermissionMenu = false
+                                                    onSelectPermissionMode?.invoke(mode)
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
                             }
 
                             Row(
@@ -549,7 +661,7 @@ fun GuestShareStartDivider(
 
 /**
  * Mandatory secondary confirmation modal shown after tapping "从此处分享对话".
- * Offers TTL presets (30 分钟 / 1 小时 / 2 小时 · 默认), amber LLM context memory notice,
+ * Offers TTL presets (30 分钟 / 1 小时 / 2 小时 · 默认 / 6 小时) in a 2×2 grid, amber LLM context memory notice,
  * and indigo REQUEST_REVIEW safeguard notice.
  */
 @Composable
@@ -565,9 +677,10 @@ fun GuestShareCreateDialog(
     val currentLang = L10n.currentLang
     val ttlOptions = remember(currentLang) {
         listOf(
-            Triple(1800, "30 分钟".loc, 0.85f),
-            Triple(3600, "1 小时".loc, 0.85f),
-            Triple(7200, "2 小时 · 默认".loc, 1.30f)
+            1800 to "30 分钟".loc,
+            3600 to "1 小时".loc,
+            7200 to "2 小时 · 默认".loc,
+            21600 to "6 小时".loc
         )
     }
 
@@ -634,10 +747,11 @@ fun GuestShareCreateDialog(
                         color = colors.surfaceVariant.copy(alpha = 0.55f),
                         border = BorderStroke(0.6.dp, colors.border.copy(alpha = 0.4f))
                     ) {
+                        val isolatedPreview = "\u2068${prompt.messagePreview}\u2069"
                         val quotedPreview = when (currentLang) {
-                            L10n.AppLang.ZH, L10n.AppLang.ZH_HANT, L10n.AppLang.JA -> "「${prompt.messagePreview}」"
-                            L10n.AppLang.FR, L10n.AppLang.RU, L10n.AppLang.UK, L10n.AppLang.AR -> "«${prompt.messagePreview}»"
-                            else -> "“${prompt.messagePreview}”"
+                            L10n.AppLang.ZH, L10n.AppLang.ZH_HANT, L10n.AppLang.JA -> "「$isolatedPreview」"
+                            L10n.AppLang.FR, L10n.AppLang.RU, L10n.AppLang.UK, L10n.AppLang.AR -> "«$isolatedPreview»"
+                            else -> "“$isolatedPreview”"
                         }
                         Text(
                             text = quotedPreview,
@@ -660,42 +774,49 @@ fun GuestShareCreateDialog(
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
                     )
-                    Row(
+                    Column(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        ttlOptions.forEach { (sec, label, chipWeight) ->
-                            val selected = selectedTtl == sec
-                            Surface(
-                                onClick = { selectedTtl = sec },
-                                modifier = Modifier.weight(chipWeight),
-                                shape = RoundedCornerShape(10.dp),
-                                color = if (selected) {
-                                    colors.accentIndigo.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
-                                } else {
-                                    colors.surfaceVariant.copy(alpha = 0.55f)
-                                },
-                                border = BorderStroke(
-                                    width = if (selected) 1.3.dp else 0.7.dp,
-                                    color = if (selected) colors.accentIndigo else colors.border.copy(alpha = 0.5f)
-                                )
+                        ttlOptions.chunked(2).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .heightIn(min = 38.dp)
-                                        .padding(horizontal = 6.dp, vertical = 6.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = label,
-                                        color = if (selected) colors.accentIndigo else colors.textPrimary,
-                                        fontSize = 11.5.sp,
-                                        lineHeight = 14.sp,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                        textAlign = TextAlign.Center
-                                    )
+                                rowItems.forEach { (sec, label) ->
+                                    val selected = selectedTtl == sec
+                                    Surface(
+                                        onClick = { selectedTtl = sec },
+                                        modifier = Modifier.weight(1f),
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = if (selected) {
+                                            colors.accentIndigo.copy(alpha = if (colors.isDark) 0.24f else 0.14f)
+                                        } else {
+                                            colors.surfaceVariant.copy(alpha = 0.55f)
+                                        },
+                                        border = BorderStroke(
+                                            width = if (selected) 1.3.dp else 0.7.dp,
+                                            color = if (selected) colors.accentIndigo else colors.border.copy(alpha = 0.5f)
+                                        )
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .heightIn(min = 38.dp)
+                                                .padding(horizontal = 6.dp, vertical = 6.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text(
+                                                text = label,
+                                                color = if (selected) colors.accentIndigo else colors.textPrimary,
+                                                fontSize = 11.5.sp,
+                                                lineHeight = 14.sp,
+                                                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis,
+                                                textAlign = TextAlign.Center
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -769,7 +890,7 @@ fun GuestShareCreateDialog(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = "外链采用端到端加密，Agent 执行本地命令或改文件必须由你的手机审批；到期自动暂停，可一键延续 +2 小时或随时撤销。".loc,
+                                text = "外链采用端到端加密，Agent 执行本地命令或改文件必须由你的手机审批；分享期间可点顶部「审批协作」调整权限，到期自动暂停或随时撤销。".loc,
                                 color = colors.textSecondary,
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.sp

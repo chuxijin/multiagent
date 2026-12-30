@@ -10,6 +10,7 @@ struct NotificationAlertsSettingsView: View {
     @State private var pushManager = PushNotificationManager.shared
     @State private var settings = AppSettings.shared
     @State private var pushChannelsStore = ExternalPushChannelsStore.shared
+    @State private var aiAssist = AIAssistManager.shared
 
     private static let presetDesktopIdleSeconds: [Int] = [30, 60, 120, 300, 600]
 
@@ -92,14 +93,28 @@ struct NotificationAlertsSettingsView: View {
         }
     }
 
+    private var showsTaskApprovalToggle: Bool {
+        settings.isDemoMode || pushManager.alertPreferences.supportsTaskApproval
+    }
+
+    private var showsSplitTaskErrorToggle: Bool {
+        settings.isDemoMode || pushManager.alertPreferences.supportsTaskError
+    }
+
     private var taskSectionFooterText: String {
         let prefs = pushManager.alertPreferences
+        if showsTaskApprovalToggle && !prefs.taskApproval {
+            return String(localized: "已关闭审批与提问提醒，Agent 等待授权或提问时不会推送通知，请留意会话进度避免长时间挂起。")
+        }
         if prefs.desktopActiveMute && prefs.desktopActiveMuteApprovals {
             if supportsApprovalDelayPicker && prefs.desktopApprovalDelaySeconds > 0 {
                 let summary = Self.approvalDelaySummaryLabel(for: prefs.desktopApprovalDelaySeconds)
                 return String(localized: "已开启在席待审批延时补推（\(summary)），Antigravity 在前台时暂缓，超时未批或离席自动补推。")
             }
             return String(localized: "已开启「待审批也一起静默」，人在电脑前时审批与提问也会暂停推送，锁屏或离席后自动恢复。")
+        }
+        if showsTaskApprovalToggle && showsSplitTaskErrorToggle {
+            return String(localized: "可按需关闭「任务完成」，仅在需要审批、提问或任务失败时接收推送。")
         }
         return String(localized: "审批请求与 Agent 提问在推送开启时始终提醒，确保离席不漏批。")
     }
@@ -126,12 +141,35 @@ struct NotificationAlertsSettingsView: View {
                 header: Text("任务与会话提醒"),
                 footer: Text(taskSectionFooterText)
             ) {
-                alertToggleRow(
-                    title: String(localized: "任务完成与失败"),
-                    subtitle: String(localized: "任务执行完毕或异常终止时提醒"),
-                    key: "task_completion",
-                    isOn: pushManager.alertPreferences.taskCompletion
-                )
+                if showsTaskApprovalToggle {
+                    alertToggleRow(
+                        title: String(localized: "审批与提问"),
+                        subtitle: String(localized: "命令审批、方案确认或 Agent 提问时提醒"),
+                        key: "task_approval",
+                        isOn: pushManager.alertPreferences.taskApproval
+                    )
+                }
+                if showsSplitTaskErrorToggle {
+                    alertToggleRow(
+                        title: String(localized: "任务完成"),
+                        subtitle: String(localized: "任务正常执行完毕时提醒"),
+                        key: "task_completion",
+                        isOn: pushManager.alertPreferences.taskCompletion
+                    )
+                    alertToggleRow(
+                        title: String(localized: "任务失败与异常"),
+                        subtitle: String(localized: "任务执行失败或异常终止时提醒"),
+                        key: "task_error",
+                        isOn: pushManager.alertPreferences.taskError
+                    )
+                } else {
+                    alertToggleRow(
+                        title: String(localized: "任务完成与失败"),
+                        subtitle: String(localized: "任务执行完毕或异常终止时提醒"),
+                        key: "task_completion",
+                        isOn: pushManager.alertPreferences.taskCompletion
+                    )
+                }
                 alertToggleRow(
                     title: String(localized: "长任务疑似卡死"),
                     subtitle: String(localized: "连续 \(stallThresholdMinutes) 分钟无新输出或步骤推进时提醒", locale: AppUILanguage.westernDigitLocale),
@@ -146,6 +184,40 @@ struct NotificationAlertsSettingsView: View {
                         isOn: pushManager.alertPreferences.cacheMiss
                     )
                 }
+                NavigationLink {
+                    AutoCompactSettingsView()
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                Text(String(localized: "上下文压缩建议"))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 8)
+                                Text(aiAssist.prefs.autoCompactSummaryText)
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "上下文压缩建议"))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(aiAssist.prefs.autoCompactSummaryText)
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                            }
+                        }
+                        Text(String(localized: "上下文达阈值或闲置冷却时提醒，点击配置模式与阈值"))
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 1)
+                }
+                .disabled(settings.isDemoMode)
             }
 
             Section(
@@ -349,7 +421,8 @@ struct NotificationAlertsSettingsView: View {
         .task {
             async let prefsRefresh: Void = pushManager.fetchAlertPreferences()
             async let channelsRefresh: Void = pushChannelsStore.refreshIfNeeded()
-            _ = await (prefsRefresh, channelsRefresh)
+            async let aiAssistRefresh: Void = aiAssist.fetchStatus()
+            _ = await (prefsRefresh, channelsRefresh, aiAssistRefresh)
         }
     }
 
@@ -558,30 +631,90 @@ private extension LiveActivitySummaryVisibility {
 
 // MARK: - 灵动岛与实时活动二级页
 
+/// Shared System Settings redirect row for Push Notifications and Live Activities.
+/// Keeps a single horizontal line when both title and CTA fit untruncated (e.g. CJK / wide widths),
+/// and automatically falls back to a clean two-line stack in longer locales (e.g. EN / DE / FR).
+struct SystemSettingsRedirectRow: View {
+    let title: LocalizedStringKey
+    let actionLabel: LocalizedStringKey
+
+    init(
+        title: LocalizedStringKey,
+        actionLabel: LocalizedStringKey = "前往系统设置开启"
+    ) {
+        self.title = title
+        self.actionLabel = actionLabel
+    }
+
+    var body: some View {
+        Button {
+            if let url = URL(string: UIApplication.openSettingsURLString) {
+                UIApplication.shared.open(url)
+            }
+        } label: {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text(title)
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: true, vertical: false)
+                    Spacer(minLength: 8)
+                    Text(actionLabel)
+                        .font(.subheadline)
+                        .foregroundColor(.indigo)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .foregroundColor(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(actionLabel)
+                        .font(.subheadline)
+                        .foregroundColor(.indigo)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
+        }
+    }
+}
+
 struct LiveActivitySettingsView: View {
     @State private var settings = AppSettings.shared
     @State private var pushManager = PushNotificationManager.shared
 
     var body: some View {
+        let isSystemDisabled = PushPermissionSyncPolicy.shouldShowLiveActivitySystemSettingsPrompt(
+            isDemoMode: settings.isDemoMode,
+            systemEnabled: pushManager.liveActivityAuthorizationEnabled
+        )
+
         Form {
             Section(
                 footer: Text("在灵动岛和锁屏上显示任务进展及后台命令。")
             ) {
-                Toggle(isOn: $settings.enableLiveActivities) {
-                    Text("灵动岛与实时活动")
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.84)
-                }
-                .onChange(of: settings.enableLiveActivities) { _, enabled in
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    if !enabled {
-                        ActivityManager.shared.endAllActivities(finalStatus: "CANCELLED", dismissalPolicy: .immediate)
+                if isSystemDisabled {
+                    SystemSettingsRedirectRow(title: "灵动岛与实时活动")
+                } else {
+                    Toggle(isOn: $settings.enableLiveActivities) {
+                        Text("灵动岛与实时活动")
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.84)
                     }
-                    pushManager.syncPreferencesWithGateway()
+                    .onChange(of: settings.enableLiveActivities) { _, enabled in
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        if enabled {
+                            pushManager.syncAllTokensIfPaired(force: true)
+                        } else {
+                            ActivityManager.shared.endAllActivities(finalStatus: "CANCELLED", dismissalPolicy: .immediate)
+                            pushManager.syncPreferencesWithGateway()
+                        }
+                    }
                 }
             }
 
-            if settings.enableLiveActivities {
+            if !isSystemDisabled && settings.enableLiveActivities {
                 Section(
                     footer: Text(settings.liveActivitySummaryVisibility.footerDescription)
                 ) {
@@ -650,6 +783,12 @@ struct LiveActivitySettingsView: View {
         }
         .navigationTitle(String(localized: "灵动岛与实时活动"))
         .navigationBarTitleDisplayMode(.inline)
+        .task {
+            ActivityManager.shared.reconcileActiveActivities()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            ActivityManager.shared.reconcileActiveActivities()
+        }
     }
 }
 
@@ -939,19 +1078,15 @@ struct FilesAndStorageSettingsView: View {
 
 struct HomeListSettingsView: View {
     @State private var settings = AppSettings.shared
-    @State private var gatewayStore = GatewayProfileStore.shared
 
     var body: some View {
-        let isMultiHost = gatewayStore.profiles.count > 1 && !settings.isDemoMode
         Form {
             Section("标题与配额") {
-                if isMultiHost {
-                    settingsDisplayToggle(
-                        title: "首页大标题显示当前主机名",
-                        subtitle: "开启后，首页顶部大标题将直接显示当前活跃主机名称；仅保留 1 台主机时自动恢复为 Multigravity。",
-                        isOn: $settings.showActiveHostAsHomeTitle
-                    )
-                }
+                settingsDisplayToggle(
+                    title: "首页大标题显示当前主机名",
+                    subtitle: "开启后，首页顶部大标题将直接显示当前主机名称；关闭则显示 Multigravity。",
+                    isOn: $settings.showActiveHostAsHomeTitle
+                )
                 settingsDisplayToggle(
                     title: "配额条匀速刻度针",
                     subtitle: "在首页与配额条上显示时间均速基准刻度针",
@@ -961,7 +1096,7 @@ struct HomeListSettingsView: View {
 
             Section(
                 header: Text("列表展示"),
-                footer: Text("在首页长按配额条，也可快速开关「列表分组」「状态筛选」与「分支标签」。")
+                footer: Text("在首页点击搜索框左侧按钮，也可快速开关「列表分组」「状态筛选」「分支标签」「项目聚合」或查看「已归档」。")
             ) {
                 VStack(alignment: .leading, spacing: 4) {
                     Picker(String(localized: "列表分组"), selection: $settings.conversationGroupBy) {
@@ -1339,6 +1474,314 @@ struct ChatInterfaceSettingsView: View {
     }
 }
 
+// MARK: - 字号缩放实时预览二级页（9 档 5% 离散刻度滑块）
+
+struct FontSizeSettingsView: View {
+    @Environment(\.layoutDirection) private var layoutDirection
+    @State private var settings = AppSettings.shared
+
+    private var steps: [AppSettings.FontSizeScale] {
+        AppSettings.FontSizeScale.allCases
+    }
+
+    private var baselineIndex: Int {
+        AppSettings.FontSizeScale.standard.stepIndex
+    }
+
+    private func formatRoundedTenth(_ value: CGFloat) -> String {
+        let rounded = (Double(value) * 10.0).rounded() / 10.0
+        return String(format: "%.1f", locale: Locale(identifier: "en_US_POSIX"), rounded)
+    }
+
+    private var previewUserMessage: ChatMessage {
+        ChatMessage(
+            id: "font-preview-user",
+            sender: .user,
+            content: String(localized: "拖滑块或点刻度，实时预览不同字号在气泡里的换行与阅读观感。")
+        )
+    }
+
+    private var previewAgentMessage: ChatMessage {
+        let lead = String(localized: "当前字号兼顾单行字数与阅读呼吸感，正文与代码块按比例同步微调。")
+        let bullet1 = String(localized: "- **平滑过渡**：在 `100%` 与 `115%` 之间细腻调节，避免一步放大后换行过密。")
+        let bullet2 = String(localized: "- **代码联动**：等宽字号按比例缩放，查看日志与 Diff 时仍保持紧凑清晰。")
+        let snippet = """
+        ```swift
+        let bodySize = 15.0 * bodyScale
+        let codeSize = 12.0 * codeScale
+        ```
+        """
+        return ChatMessage(
+            id: "font-preview-agent",
+            sender: .agent,
+            content: "\(lead)\n\n\(bullet1)\n\(bullet2)\n\n\(snippet)"
+        )
+    }
+
+    private func selectStep(_ index: Int) {
+        let target = AppSettings.FontSizeScale.from(stepIndex: index)
+        guard target != settings.fontSizeScale else { return }
+        settings.fontSizeScale = target
+        UISelectionFeedbackGenerator().selectionChanged()
+    }
+
+    var body: some View {
+        let scale = settings.fontSizeScale
+        let selectedIdx = scale.stepIndex
+        let bodyPt = formatRoundedTenth(15.0 * scale.bodyScale)
+        let codePt = formatRoundedTenth(12.0 * scale.codeScale)
+        let bodyLabel = String(localized: "正文")
+        let codeLabel = String(localized: "代码")
+
+        GeometryReader { geo in
+            let agentMarkdownWidth = max(geo.size.width - 88, 200)
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        Text("实时预览 · 当前设备气泡行宽")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.top, 12)
+
+                        MessageBubbleView(message: previewUserMessage)
+                        MessageBubbleView(message: previewAgentMessage)
+                    }
+                    .padding(.bottom, 20)
+                    .environment(\.markdownAvailableWidth, agentMarkdownWidth)
+                    .environment(\.inlineSelectionEnabled, false)
+                    .allowsHitTesting(false)
+                }
+                .background(Color(uiColor: .systemBackground))
+
+                Divider()
+
+                VStack(spacing: 12) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(alignment: .center, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Text("\(scale.percent)%")
+                                    .font(.title3.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Text("\(bodyLabel) \(bodyPt)pt · \(codeLabel) \(codePt)pt")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            Spacer(minLength: 8)
+                            if scale != .standard {
+                                Button {
+                                    settings.fontSizeScale = .standard
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                } label: {
+                                    Text("恢复默认")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.indigo)
+                                        .lineLimit(1)
+                                        .fixedSize(horizontal: true, vertical: false)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color.indigo.opacity(0.12), in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(alignment: .center, spacing: 8) {
+                                Text("\(scale.percent)%")
+                                    .font(.title3.weight(.bold).monospacedDigit())
+                                    .foregroundStyle(.primary)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 8)
+                                if scale != .standard {
+                                    Button {
+                                        settings.fontSizeScale = .standard
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    } label: {
+                                        Text("恢复默认")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(.indigo)
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.82)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.indigo.opacity(0.12), in: Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            Text("\(bodyLabel) \(bodyPt)pt · \(codeLabel) \(codePt)pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.80)
+                        }
+                    }
+
+                    HStack(spacing: 10) {
+                        Button {
+                            selectStep(selectedIdx - 1)
+                        } label: {
+                            Text("A")
+                                .font(.system(size: 13.5, weight: .medium))
+                                .foregroundStyle(selectedIdx > 0 ? Color.secondary : Color.secondary.opacity(0.35))
+                                .frame(width: 26, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectedIdx <= 0)
+                        .accessibilityLabel(Text("缩小字号"))
+
+                        SteppedFontSizeSlider(
+                            stepCount: steps.count,
+                            selectedIndex: selectedIdx,
+                            baselineIndex: baselineIndex,
+                            onSelectIndex: { selectStep($0) }
+                        )
+                        .accessibilityLabel(Text("字号缩放"))
+                        .accessibilityValue(Text("\(scale.percent)%"))
+                        .accessibilityAdjustableAction { direction in
+                            switch direction {
+                            case .increment: selectStep(selectedIdx + 1)
+                            case .decrement: selectStep(selectedIdx - 1)
+                            @unknown default: break
+                            }
+                        }
+
+                        Button {
+                            selectStep(selectedIdx + 1)
+                        } label: {
+                            Text("A")
+                                .font(.system(size: 21, weight: .medium))
+                                .foregroundStyle(selectedIdx < steps.count - 1 ? Color.primary : Color.secondary.opacity(0.35))
+                                .frame(width: 26, height: 32)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(selectedIdx >= steps.count - 1)
+                        .accessibilityLabel(Text("放大字号"))
+                    }
+
+                    GeometryReader { labelGeo in
+                        let thumbInset: CGFloat = 13
+                        let usable = max(1, labelGeo.size.width - thumbInset * 2)
+                        let maxStep = CGFloat(max(1, steps.count - 1))
+                        let anchors: [(Int, String)] = [
+                            (0, "90%"),
+                            (baselineIndex, String(localized: "标准")),
+                            (5, "115%"),
+                            (steps.count - 1, "130%")
+                        ]
+                        ZStack(alignment: .topLeading) {
+                            ForEach(anchors, id: \.0) { idx, label in
+                                // SwiftUI automatically mirrors .position(x:) in RTL layoutDirection,
+                                // so logical fraction [0..1] aligns 90% under small A and 130% under large A.
+                                let frac = CGFloat(idx) / maxStep
+                                let x = thumbInset + usable * frac
+                                Text(label)
+                                    .font(.system(size: 11, weight: idx == baselineIndex ? .semibold : .regular).monospacedDigit())
+                                    .foregroundStyle(idx == baselineIndex ? Color.indigo : Color.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .position(x: x, y: 7)
+                                    .onTapGesture {
+                                        selectStep(idx)
+                                    }
+                            }
+                        }
+                    }
+                    .frame(height: 16)
+                    .padding(.horizontal, 36)
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 16)
+                .padding(.bottom, 18)
+                .background(
+                    Color(uiColor: .secondarySystemGroupedBackground)
+                        .ignoresSafeArea(edges: .bottom)
+                )
+            }
+        }
+        .navigationTitle("字号缩放")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+private struct SteppedFontSizeSlider: View {
+    @Environment(\.layoutDirection) private var layoutDirection
+    let stepCount: Int
+    let selectedIndex: Int
+    let baselineIndex: Int
+    let onSelectIndex: (Int) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            let thumbSize: CGFloat = 26
+            let horizontalInset = thumbSize / 2
+            let trackWidth = max(1, geo.size.width - thumbSize)
+            let maxStep = max(1, stepCount - 1)
+            let fraction = CGFloat(selectedIndex) / CGFloat(maxStep)
+            // SwiftUI mirrors visual layout (ZStack(.leading), .padding(.leading), .position(x:))
+            // automatically in RTL, while DragGesture.value.location.x stays in physical LTR space.
+            let thumbX = horizontalInset + trackWidth * fraction
+            let activeWidth = max(4, trackWidth * fraction)
+
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(Color(uiColor: .tertiarySystemFill))
+                    .frame(height: 4)
+                    .padding(.horizontal, horizontalInset)
+
+                Capsule()
+                    .fill(Color.indigo)
+                    .frame(width: activeWidth, height: 4)
+                    .padding(.leading, horizontalInset)
+
+                ForEach(0..<stepCount, id: \.self) { idx in
+                    let idxFrac = CGFloat(idx) / CGFloat(maxStep)
+                    let x = horizontalInset + trackWidth * idxFrac
+                    let isBaseline = (idx == baselineIndex)
+                    let isPassed = (idx <= selectedIndex)
+                    Capsule()
+                        .fill(
+                            isBaseline
+                                ? Color.indigo.opacity(0.88)
+                                : (isPassed ? Color.indigo.opacity(0.55) : Color.secondary.opacity(0.35))
+                        )
+                        .frame(width: isBaseline ? 2.5 : 1.5, height: isBaseline ? 14 : 9)
+                        .position(x: x, y: geo.size.height / 2)
+                }
+
+                Circle()
+                    .fill(Color.white)
+                    .frame(width: thumbSize, height: thumbSize)
+                    .shadow(color: Color.black.opacity(0.22), radius: 3.5, x: 0, y: 1.5)
+                    .overlay(
+                        Circle()
+                            .stroke(Color.black.opacity(0.08), lineWidth: 0.5)
+                    )
+                    .position(x: thumbX, y: geo.size.height / 2)
+            }
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let logicalX = (layoutDirection == .rightToLeft)
+                            ? (geo.size.width - value.location.x)
+                            : value.location.x
+                        let clampedX = min(max(logicalX - horizontalInset, 0), trackWidth)
+                        let ratio = clampedX / trackWidth
+                        let snapped = Int((ratio * CGFloat(maxStep)).rounded())
+                        onSelectIndex(max(0, min(maxStep, snapped)))
+                    }
+            )
+        }
+        .frame(height: 36)
+    }
+}
+
 // MARK: - 输入与交互二级页
 
 struct InputInteractionSettingsView: View {
@@ -1469,7 +1912,7 @@ struct InputInteractionSettingsView: View {
                 if settings.enableVoiceMode {
                     settingsDisplayToggle(
                         title: "独立语音输入按钮",
-                        subtitle: "在输入框左侧显示微信式语音切换键，切换后按住长条零延迟说话；键盘态自动隐藏框内重叠语音入口。",
+                        subtitle: "在输入框左侧显示语音切换键，切换后按住长条零延迟说话，并记住上次的语音/键盘状态；键盘态自动隐藏框内重叠语音入口。",
                         isOn: $settings.enableWeChatHoldToTalk
                     )
                     if settings.enableWeChatHoldToTalk {

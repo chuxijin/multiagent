@@ -222,7 +222,8 @@ extension RoamingDraftSyncManager {
             }
         }
 
-        // Preserve existing records for remaining images, and reuse cached uploads by SHA-256.
+        // Preserve existing records for remaining images, and reuse fresh cached uploads by SHA-256.
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         var nextRecords: [DraftImageAttachmentRecord] = []
         var missingUploads: [(data: Data, hash: String)] = []
         var seenHashes = Set<String>()
@@ -232,15 +233,23 @@ extension RoamingDraftSyncManager {
             if let existing = prevRecords.first(where: { $0.localHash == hash }) {
                 nextRecords.append(existing)
                 removed.removeAll { $0 == existing.attachment.attachmentId.lowercased() }
-            } else if let knownRec = imageRecordByLocalHash[hash] {
+            } else if let knownRec = imageRecordByLocalHash[hash],
+                      ImageAttachmentRecoveryPolicy.isUploadedCacheEntryFresh(addedAtMs: knownRec.attachment.addedAtMs, nowMs: nowMs) {
                 nextRecords.append(knownRec)
                 removed.removeAll { $0 == knownRec.attachment.attachmentId.lowercased() }
-            } else if let uploaded = uploadedImageByLocalHash[hash] {
+            } else if let uploaded = uploadedImageByLocalHash[hash],
+                      ImageAttachmentRecoveryPolicy.isUploadedCacheEntryFresh(addedAtMs: uploaded.addedAtMs, nowMs: nowMs) {
                 let rec = DraftImageAttachmentRecord(localHash: hash, attachment: uploaded, isThumbnailOnly: false)
                 nextRecords.append(rec)
                 imageRecordByLocalHash[hash] = rec
                 removed.removeAll { $0 == uploaded.attachmentId.lowercased() }
             } else {
+                if imageRecordByLocalHash[hash] != nil {
+                    imageRecordByLocalHash.removeValue(forKey: hash)
+                }
+                if uploadedImageByLocalHash[hash] != nil {
+                    uploadedImageByLocalHash.removeValue(forKey: hash)
+                }
                 missingUploads.append((data, hash))
             }
         }
@@ -357,6 +366,36 @@ extension RoamingDraftSyncManager {
         }
     }
 
+    public nonisolated struct PreSubmitCloudDraftState: Sendable {
+        public let scopeKey: String
+        public let rev: UInt64
+        public let syncedTextHash: String
+        public let syncedAttIds: Set<String>
+    }
+
+    /// Captures clean server-synced draft eligibility immediately before `clearCurrentDraftForSubmission()`
+    /// wipes local composer state, so `resolveSendAttachments` can still use `useCloudDraft: true`
+    /// without delaying input-bar dismissal on tap.
+    public func snapshotPreSubmitCloudState(localKey: String) -> PreSubmitCloudDraftState? {
+        guard supportsCloudDraftSend,
+              let sk = Self.scopeKey(forLocalKey: localKey),
+              !dirtyScopes.contains(sk),
+              !inFlightPushScopes.contains(sk),
+              debounceTasksByScope[sk] == nil,
+              pendingConflictByScope[sk] == nil,
+              let rev = revByScope[sk], rev > 0,
+              let syncedTextHash = serverSyncedTextHashByScope[sk],
+              let syncedAttIds = serverSyncedAttIdsByScope[sk] else {
+            return nil
+        }
+        return PreSubmitCloudDraftState(
+            scopeKey: sk,
+            rev: rev,
+            syncedTextHash: syncedTextHash,
+            syncedAttIds: syncedAttIds
+        )
+    }
+
     /// Cancels any pending debounce for `localKey` right before submitting a message (without deleting remote draft yet).
     public func noteDraftSubmitting(localKey: String) {
         guard let scopeKey = Self.scopeKey(forLocalKey: localKey) else { return }
@@ -367,19 +406,24 @@ extension RoamingDraftSyncManager {
                 .map { $0.attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
                 .filter { !$0.isEmpty }
         )
+        let now = Date()
         if !trimmed.isEmpty || !attIds.isEmpty {
             lastSubmittedSnapshotByScope[scopeKey] = SubmittedDraftSnapshot(
                 textHash: trimmed.isEmpty ? "" : Self.textHash(trimmed),
                 attachmentIds: attIds,
-                submittedAt: Date()
+                submittedAt: now
             )
-        } else {
+        } else if !ChatMessageMergePolicy.shouldPreserveSubmittedSnapshotOnEmptyResubmit(
+            existingSubmittedAt: lastSubmittedSnapshotByScope[scopeKey]?.submittedAt,
+            now: now
+        ) {
             lastSubmittedSnapshotByScope.removeValue(forKey: scopeKey)
         }
         serverSyncedTextHashByScope.removeValue(forKey: scopeKey)
         serverSyncedAttIdsByScope.removeValue(forKey: scopeKey)
         undoRestoreGraceUntilByScope.removeValue(forKey: scopeKey)
         scheduledForcePushScopes.remove(scopeKey)
+        pendingRepushScopes.remove(scopeKey)
         pendingForceRepushScopes.remove(scopeKey)
         debounceTasksByScope[scopeKey]?.cancel()
         debounceTasksByScope[scopeKey] = nil
@@ -387,7 +431,7 @@ extension RoamingDraftSyncManager {
         localComposerTouchedAtMsByScope.removeValue(forKey: scopeKey)
         pendingConflictByScope.removeValue(forKey: scopeKey)
         sendStartedEditGenByScope[scopeKey] = localEditGenByScope[scopeKey] ?? 0
-        postSendGuardUntilByScope[scopeKey] = Date().addingTimeInterval(30.0)
+        postSendGuardUntilByScope[scopeKey] = now.addingTimeInterval(30.0)
     }
 
     func hasNewLocalEditsSinceSend(scopeKey: String, localKey: String? = nil) -> Bool {
@@ -430,6 +474,8 @@ extension RoamingDraftSyncManager {
         }
         debounceTasksByScope[scopeKey]?.cancel()
         debounceTasksByScope[scopeKey] = nil
+        pendingRepushScopes.remove(scopeKey)
+        pendingForceRepushScopes.remove(scopeKey)
         clearLocalDirtyTracking(scopeKey: scopeKey)
         localComposerTouchedAtMsByScope.removeValue(forKey: scopeKey)
         pendingConflictByScope.removeValue(forKey: scopeKey)
@@ -538,7 +584,8 @@ extension RoamingDraftSyncManager {
         images: [Data],
         files: [DraftFile],
         baseURL: URL,
-        forBtw: Bool = false
+        forBtw: Bool = false,
+        preSubmitCloudState: PreSubmitCloudDraftState? = nil
     ) async -> ResolvedSendAttachments {
         var attachmentIds: [String] = []
         var seenAttIds = Set<String>()
@@ -561,12 +608,21 @@ extension RoamingDraftSyncManager {
         var mediaAttachmentIds: [String] = []
         var seenMediaIds = Set<String>()
 
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let allowMediaAttachmentIds = forBtw ? supportsBtwMediaAttachmentIds : supportsCloudDraftSend
         for imgData in images {
             let hash = Self.sha256Hex(imgData)
-            var record = scopeRecords.first(where: { $0.localHash == hash }) ?? imageRecordByLocalHash[hash]
+            var record = scopeRecords.first(where: { $0.localHash == hash })
+            if record == nil,
+               let cachedRec = imageRecordByLocalHash[hash],
+               ImageAttachmentRecoveryPolicy.isUploadedCacheEntryFresh(addedAtMs: cachedRec.attachment.addedAtMs, nowMs: nowMs) {
+                record = cachedRec
+            }
+            let freshUploaded = uploadedImageByLocalHash[hash].flatMap { att in
+                ImageAttachmentRecoveryPolicy.isUploadedCacheEntryFresh(addedAtMs: att.addedAtMs, nowMs: nowMs) ? att : nil
+            }
             var uploadedAttId = record?.attachment.attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                ?? uploadedImageByLocalHash[hash]?.attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                ?? freshUploaded?.attachmentId.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
             // Only await in-flight eager upload or emit `mediaAttachmentIds` when the connected
             // gateway supports cloud-draft / mediaAttachmentIds hydration (v1.3.3+). Older gateways
@@ -638,17 +694,26 @@ extension RoamingDraftSyncManager {
         if supportsCloudDraftSend,
            inlineImages.isEmpty,
            allFilesUploaded,
-           let sk = scopeKey,
-           !dirtyScopes.contains(sk),
-           !inFlightPushScopes.contains(sk),
-           debounceTasksByScope[sk] == nil,
-           pendingConflictByScope[sk] == nil,
-           let rev = revByScope[sk], rev > 0,
-           let syncedTextHash = serverSyncedTextHashByScope[sk],
-           syncedTextHash == Self.sha256Hex(Data(text.utf8)),
-           let syncedAttIds = serverSyncedAttIdsByScope[sk],
-           syncedAttIds == Set(mediaAttachmentIds).union(attachmentIds) {
-            cloudDraft = CloudDraftSendDescriptor(scopeKey: sk, rev: rev)
+           let sk = scopeKey {
+            let trimmedTextHash = Self.sha256Hex(Data(text.trimmingCharacters(in: .whitespacesAndNewlines).utf8))
+            let allAttIds = Set(mediaAttachmentIds).union(attachmentIds)
+            if let pre = preSubmitCloudState,
+               pre.scopeKey == sk,
+               pre.rev > 0,
+               pre.syncedTextHash == trimmedTextHash,
+               pre.syncedAttIds == allAttIds {
+                cloudDraft = CloudDraftSendDescriptor(scopeKey: sk, rev: pre.rev)
+            } else if !dirtyScopes.contains(sk),
+                      !inFlightPushScopes.contains(sk),
+                      debounceTasksByScope[sk] == nil,
+                      pendingConflictByScope[sk] == nil,
+                      let rev = revByScope[sk], rev > 0,
+                      let syncedTextHash = serverSyncedTextHashByScope[sk],
+                      syncedTextHash == trimmedTextHash,
+                      let syncedAttIds = serverSyncedAttIdsByScope[sk],
+                      syncedAttIds == allAttIds {
+                cloudDraft = CloudDraftSendDescriptor(scopeKey: sk, rev: rev)
+            }
         }
 
         return ResolvedSendAttachments(
@@ -680,11 +745,12 @@ extension RoamingDraftSyncManager {
         let reqEpoch = GatewayRuntimeState.shared.epoch
         let ns = storageNamespace
         let devId = self.deviceId
-        let displayName = "draft_\(localHash.prefix(8)).jpg"
+        let detectedFormat = ImageAttachmentRecoveryPolicy.detectImageMimeAndExtension(for: imageData)
+        let displayName = "draft_\(localHash.prefix(8)).\(detectedFormat.fileExtension)"
 
         let uploadTask = Task<RoamingDraftAttachment?, Never> {
             let tmpURL = FileManager.default.temporaryDirectory
-                .appendingPathComponent("mgy_roam_img_\(UUID().uuidString).jpg")
+                .appendingPathComponent("mgy_roam_img_\(UUID().uuidString).\(detectedFormat.fileExtension)")
             do {
                 try imageData.write(to: tmpURL, options: .atomic)
             } catch {
@@ -704,13 +770,13 @@ extension RoamingDraftSyncManager {
                 CacheManager.shared.storeMediaData(
                     imageData,
                     forKeys: [uploaded.id.lowercased(), uploaded.path, resolvedRawURL, attURL],
-                    preferredExtension: imgExt.isEmpty ? "jpg" : imgExt
+                    preferredExtension: imgExt.isEmpty ? detectedFormat.fileExtension : imgExt
                 )
                 return RoamingDraftAttachment(
                     attachmentId: uploaded.id.lowercased(),
                     kind: "image",
                     filename: uploaded.name.isEmpty ? displayName : uploaded.name,
-                    mimeType: uploaded.mime.isEmpty ? "image/jpeg" : uploaded.mime,
+                    mimeType: uploaded.mime.isEmpty ? detectedFormat.mimeType : uploaded.mime,
                     sizeBytes: uploaded.size,
                     sha256: uploaded.sha256.lowercased(),
                     gatewayPath: uploaded.path,

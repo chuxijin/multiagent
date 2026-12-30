@@ -249,3 +249,318 @@ test("side questions never show unread state, keep active statuses, and restore 
   assert.equal(isConversationUnread(promotedStandalone), true);
   assert.equal(getConversationActiveTier(promotedStandalone), 3);
 });
+
+function loadNavRenderHarness() {
+  const storage = new Map();
+  const pushedPatches = [];
+  const listEl = {
+    innerHTML: "",
+    childElementCount: 0,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+    classList: { contains: () => false, add: () => {}, remove: () => {} },
+  };
+  const stickyEl = {
+    innerHTML: "",
+    classList: { add: () => {}, remove: () => {}, contains: () => false },
+  };
+  const sandbox = {
+    console,
+    Date,
+    RegExp,
+    Set,
+    Map,
+    Array,
+    Object,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Promise,
+    Error,
+    JSON,
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {},
+    requestAnimationFrame: (cb) => cb(),
+    window: {
+      addEventListener: () => {},
+      matchMedia: () => ({ matches: true }),
+      I18n: { isZhHans: () => true, isZh: () => true, getLang: () => "zh-CN" },
+      WorkbenchPrefs: {
+        folderCollapse: () => false,
+        filterOverflow: () => false,
+        branchBadge: () => false,
+        isFloatingComposerEnabled: () => false,
+      },
+      MgyDraftsSync: { listSessionDrafts: () => [] },
+    },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    document: {
+      getElementById: (id) => {
+        if (id === "conversations-list") return listEl;
+        if (id === "conversations-sticky-header") return stickyEl;
+        return null;
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      body: { classList: { contains: () => false, add: () => {}, remove: () => {} } },
+    },
+    navigator: { onLine: true },
+    location: { origin: "https://example.invalid", search: "", pathname: "/" },
+    fetch: (url, opts = {}) => {
+      if (url === "/gateway/conversation-order" && opts.method === "POST") {
+        pushedPatches.push(JSON.parse(opts.body));
+      }
+      return Promise.resolve({ ok: true, json: async () => ({}) });
+    },
+    t: (s) => s,
+    escapeHtml: (s) => String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;"),
+    DraftManager: { has: () => false, getDraft: () => null },
+    isConversationListActive: () => true,
+    formatConversationTitle: (ann, sum, fb) => ann?.title || sum || fb || "Untitled",
+    formatRelativeTime: () => "1m",
+    formatConvPrBadge: () => "",
+    isSubagentSummary: () => false,
+    renderCloudIconHtml: () => "",
+    renderSideQuestionIconHtml: () => "",
+    renderScheduledAlarmIconHtml: () => "",
+    renderMutedBellIconHtml: () => "",
+    scheduleWebActiveTasksPrefetch: () => {},
+    syncSplitSelectedCard: () => {},
+    syncReturnedConversationCard: () => {},
+    updateAppBadgeFromList: () => {},
+    activeCascadeId: "",
+    activeDraftSession: null,
+  };
+  sandbox.globalThis = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(navSource, sandbox, { filename: "web/js/nav.js" });
+  return { sandbox, listEl, storage, pushedPatches };
+}
+
+test("PWA grouped mode extracts cross-project pinned conversations into top Pinned section without duplicating and keeps collapse local-only", () => {
+  const { sandbox, listEl, storage, pushedPatches } = loadNavRenderHarness();
+  const orderState = sandbox.window.gatewayOrderState;
+  orderState.pinnedConversationOrder = ["pin-chat", "pin-alpha"];
+  orderState.customFolderOrder = ["project:proj-old", "project:proj-new"];
+  orderState.folderOrderAnchored = false;
+  sandbox.localStorage.setItem("mgy_group_by_workspace", "1");
+
+  const summaries = {
+    "pin-alpha": {
+      summary: "Pinned In Alpha",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      lastModifiedTime: "2026-12-26T08:00:00Z",
+      workspaceName: "AlphaRepo",
+      trajectoryMetadata: { projectId: "proj-alpha" },
+      annotations: { pinned: true, title: "Pinned In Alpha" },
+    },
+    "pin-chat": {
+      summary: "Pinned Standalone",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      lastModifiedTime: "2026-12-25T08:00:00Z",
+      workspaceName: "Chat",
+      trajectoryMetadata: { projectId: "outside-of-project" },
+      annotations: { pinned: true, title: "Pinned Standalone" },
+    },
+    "reg-new": {
+      summary: "Recent Project Conv",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      lastModifiedTime: "2026-12-26T09:00:00Z",
+      workspaceName: "NewRepo",
+      trajectoryMetadata: { projectId: "proj-new" },
+    },
+    "reg-old": {
+      summary: "Older Project Conv",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      lastModifiedTime: "2026-12-24T09:00:00Z",
+      workspaceName: "OldRepo",
+      trajectoryMetadata: { projectId: "proj-old" },
+    },
+  };
+
+  sandbox.renderConversationList(summaries, { forceReorder: true });
+  const html = listEl.innerHTML;
+
+  // 1. Top dedicated Pinned section appears first with cross-project pinnedConversationOrder.
+  const folderMatches = Array.from(html.matchAll(/<section[^>]*data-ws-folder-key="([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(folderMatches, ["__pinned__", "project:proj-new", "project:proj-old"]);
+  assert.match(html, /data-ws-folder-key="__pinned__"[^>]*data-ws-pinned-section="1"/);
+  assert.doesNotMatch(html, /data-ws-folder-pin="__pinned__"/);
+
+  // 2. Pinned conversations appear once (inside __pinned__, never duplicated in project folders below).
+  const slotMatches = Array.from(
+    html.matchAll(/data-drag-conv-id="([^"]+)"\s+data-drag-folder-key="([^"]+)"/g),
+    (m) => [m[1], m[2]]
+  );
+  assert.deepEqual(slotMatches, [
+    ["pin-chat", "__pinned__"],
+    ["pin-alpha", "__pinned__"],
+    ["reg-new", "project:proj-new"],
+    ["reg-old", "project:proj-old"],
+  ]);
+
+  // 3. Collapsing __pinned__ is strictly local-only and never pushes gateway order state.
+  sandbox.setWsFolderCollapsed("__pinned__", true);
+  assert.equal(sandbox.isWsFolderCollapsed("__pinned__"), true);
+  assert.equal(storage.get("mgy_pinned_convs_collapsed"), "1");
+  assert.equal(pushedPatches.length, 0);
+  assert.deepEqual(Array.from(orderState.collapsedFolderIds), []);
+
+  // Re-render reflects collapsed Pinned section without showing its cards.
+  sandbox.renderConversationList(summaries, { forceReorder: false });
+  assert.doesNotMatch(listEl.innerHTML, /data-drag-conv-id="pin-chat"/);
+  assert.match(listEl.innerHTML, /class="conv-ws-folder is-pinned-convs-section is-collapsed"/);
+
+  // 4. Anchoring customFolderOrder switches folder order to customFolderOrder while keeping __pinned__ first.
+  sandbox.setWsFolderCollapsed("__pinned__", false);
+  orderState.folderOrderAnchored = true;
+  sandbox.renderConversationList(summaries, { forceReorder: true });
+  const anchoredFolders = Array.from(listEl.innerHTML.matchAll(/<section[^>]*data-ws-folder-key="([^"]+)"/g), (m) => m[1]);
+  assert.deepEqual(anchoredFolders, ["__pinned__", "project:proj-old", "project:proj-new"]);
+
+  // 5. When no conversations are pinned, no Pinned section is rendered (zero UI change).
+  const unpinnedOnly = { "reg-new": summaries["reg-new"], "reg-old": summaries["reg-old"] };
+  sandbox.renderConversationList(unpinnedOnly, { forceReorder: true });
+  assert.doesNotMatch(listEl.innerHTML, /data-ws-pinned-section="1"/);
+  assert.doesNotMatch(listEl.innerHTML, /data-ws-folder-key="__pinned__"/);
+});
+
+test("Web PWA status quick filter pills match iOS count/dot styling and German label parity", () => {
+  const navSrc = fs.readFileSync(path.join(__dirname, "js/nav/03-cards-and-list-render.js"), "utf8");
+  const cssPill = fs.readFileSync(path.join(__dirname, "css/11-branch-and-stepplan.css"), "utf8");
+  const cssDot = fs.readFileSync(path.join(__dirname, "css/06-slash-git-subagents-glass.css"), "utf8");
+
+  // Counts render inside dedicated tabular span without ASCII parentheses (matching iOS/Android).
+  assert.match(navSrc, /data-conv-filter="all"><span>\$\{escapeHtml\(_tr\("全部"\)\)\}<\/span><span class="conv-filter-count">\$\{activeItems\.length\}<\/span><\/button>/);
+  assert.match(navSrc, /data-conv-filter="pending">\$\{pendingCount > 0 \? '<span class="conv-filter-dot is-pending"><\/span>' : ""\}<span>\$\{escapeHtml\(_tr\("待处理"\)\)\}<\/span>\$\{pendingCount > 0 \? `<span class="conv-filter-count">\$\{pendingCount\}<\/span>` : ""\}<\/button>/);
+  assert.doesNotMatch(navSrc, /data-conv-filter="all">[^<]*\(\$\{activeItems\.length\}\)/);
+
+  // Pill flex alignment, active weight, count opacity, and 5.5px indicator dot match iOS StatusQuickFilterBar.
+  assert.match(cssPill, /\.conv-filter-pill\s*\{[\s\S]*?display:\s*inline-flex;[\s\S]*?gap:\s*4\.5px;[\s\S]*?padding:\s*5\.5px 10px;/);
+  assert.match(cssPill, /\.conv-filter-pill\.active\s*\{[\s\S]*?font-weight:\s*600;/);
+  assert.match(cssPill, /\.conv-filter-count\s*\{[\s\S]*?font-size:\s*11px;[\s\S]*?font-variant-numeric:\s*tabular-nums;[\s\S]*?opacity:\s*0\.58;/);
+  assert.match(cssDot, /\.conv-filter-dot\s*\{[\s\S]*?width:\s*5\.5px;[\s\S]*?height:\s*5\.5px;/);
+
+  // German filter labels stay unified across Web PWA and Android (matching iOS Alle/Läuft/Offen/Fehler/Fertig).
+  const webDe = JSON.parse(fs.readFileSync(path.join(__dirname, "i18n/de.json"), "utf8")).dict;
+  const androidDe = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "android/app/src/main/assets/i18n/de.json"), "utf8"));
+  const expectedDe = { "全部": "Alle", "运行中": "Läuft", "待处理": "Offen", "异常": "Fehler", "已完成": "Fertig" };
+  for (const [k, want] of Object.entries(expectedDe)) {
+    assert.equal(webDe[k], want, `web/i18n/de.json[${k}] should be ${want}`);
+    assert.equal(androidDe[k], want, `android de.json[${k}] should be ${want}`);
+  }
+});
+
+test("last_prompt sort preserves pinned > action > running priority and sorts same-tier sessions by lastUserInputTime with fallback", () => {
+  const { sortConversationsWithBranches } = loadNavSortingHelpers();
+
+  const items = [
+    {
+      id: "bg-updated",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      lastModifiedTime: "2026-12-28T09:20:00Z",
+      lastUserInputTime: "2026-12-28T08:30:00Z",
+    },
+    {
+      id: "fresh-prompt",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      lastModifiedTime: "2026-12-28T09:16:00Z",
+      lastUserInputTime: "2026-12-28T09:15:00Z",
+    },
+    {
+      id: "fallback-no-prompt",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      lastModifiedTime: "2026-12-28T09:00:00Z",
+    },
+    {
+      id: "action-old-prompt",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      needsInput: true,
+      lastModifiedTime: "2026-12-28T09:19:00Z",
+      lastUserInputTime: "2026-12-28T08:40:00Z",
+    },
+    {
+      id: "running-old-prompt",
+      status: "CASCADE_RUN_STATUS_RUNNING",
+      lastModifiedTime: "2026-12-28T09:21:00Z",
+      lastUserInputTime: "2026-12-28T08:50:00Z",
+    },
+    {
+      id: "pinned-old",
+      status: "CASCADE_RUN_STATUS_IDLE",
+      annotations: { pinned: true },
+      lastModifiedTime: "2026-12-20T00:00:00Z",
+      lastUserInputTime: "2026-12-20T00:00:00Z",
+    },
+  ];
+
+  const sorted = sortConversationsWithBranches(items, { sortOrder: "last_prompt" });
+  assert.deepEqual(
+    Array.from(sorted, (it) => it.id),
+    ["pinned-old", "action-old-prompt", "running-old-prompt", "fresh-prompt", "fallback-no-prompt", "bg-updated"]
+  );
+});
+
+test("Web PWA gateway snapshot syncs 3-state orderMode (activity / last_prompt / creation)", () => {
+  const { sandbox } = loadNavRenderHarness();
+  assert.equal(sandbox.window.getConversationSortOrder(), "recent");
+
+  sandbox.applyGatewayOrderSnapshot({ orderMode: "last_prompt", rev: 2, updatedAtMs: 100 });
+  assert.equal(sandbox.window.getConversationSortOrder(), "last_prompt");
+
+  sandbox.applyGatewayOrderSnapshot({ orderMode: "creation", rev: 3, updatedAtMs: 200 });
+  assert.equal(sandbox.window.getConversationSortOrder(), "created");
+
+  sandbox.applyGatewayOrderSnapshot({ orderMode: "activity", rev: 4, updatedAtMs: 300 });
+  assert.equal(sandbox.window.getConversationSortOrder(), "recent");
+});
+
+test("Issue #273 sort labels (Last Updated / Last Prompt / Manual Order) match across iOS, Android, and Desktop Web", () => {
+  const iosCatalog = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "ios", "Multigravity", "Localizable.xcstrings"), "utf8")
+  ).strings;
+  const androidEn = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "android/app/src/main/assets/i18n/en.json"), "utf8")
+  );
+  const androidDe = JSON.parse(
+    fs.readFileSync(path.join(__dirname, "..", "android/app/src/main/assets/i18n/de.json"), "utf8")
+  );
+  const desktopOrderJS = fs.readFileSync(
+    path.join(__dirname, "..", "internal/proxy/desktop_conversation_order.js"),
+    "utf8"
+  );
+
+  const expectedEn = {
+    "最近更新": "Last Updated",
+    "最近提问": "Last Prompt",
+    "手动排序": "Manual Order",
+  };
+  const expectedDe = {
+    "最近更新": "Zuletzt aktualisiert",
+    "最近提问": "Letzter Prompt",
+    "手动排序": "Manuelle Reihenfolge",
+  };
+  for (const [k, enVal] of Object.entries(expectedEn)) {
+    const deVal = expectedDe[k];
+    assert.equal(iosCatalog[k]?.localizations?.en?.stringUnit?.value, enVal, `iOS en[${k}]`);
+    assert.equal(iosCatalog[k]?.localizations?.de?.stringUnit?.value, deVal, `iOS de[${k}]`);
+    assert.equal(androidEn[k], enVal, `Android en[${k}]`);
+    assert.equal(androidDe[k], deVal, `Android de[${k}]`);
+    assert.ok(desktopOrderJS.includes(enVal), `Desktop order JS includes ${enVal}`);
+    assert.ok(desktopOrderJS.includes(deVal), `Desktop order JS includes ${deVal}`);
+  }
+});

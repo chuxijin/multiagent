@@ -23,7 +23,9 @@ func TestCodexDesktopReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("MCODEX_DESKTOP_APP_SERVER_URL", ep.URL)
+	if ep.SocketPath == "" {
+		t.Setenv("MCODEX_DESKTOP_APP_SERVER_URL", ep.URL)
+	}
 	c := codex.NewClient()
 	c.Start()
 	defer c.Stop()

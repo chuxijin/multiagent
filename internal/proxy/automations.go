@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,8 +17,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"antigravity-mobile/internal/i18n"
+	"antigravity-mobile/internal/logx"
 )
 
 // AutomationSchedule represents a scheduled automation task (from schedule sidecar).
@@ -309,13 +313,66 @@ func readLocalSidecarJSON(sidecarsAnchor, localPath string) ([]byte, error) {
 	})
 }
 
+func isWindowsReservedBaseName(name string) bool {
+	base := name
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch strings.ToUpper(base) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	}
+	return false
+}
+
+// isSafeSidecarID validates an automation/sidecar directory identifier.
+// Allows ASCII [a-zA-Z0-9._-] as well as valid Unicode letters, decimal digits,
+// and non-leading combining marks (e.g. CJK "schedule-保活" and macOS NFD filenames),
+// while strictly blocking path traversal, separators, control/format/Bidi/whitespace
+// characters, invalid UTF-8, oversized names (>128 runes or >255 UTF-8 bytes),
+// leading/trailing dots, and Windows reserved device names.
 func isSafeSidecarID(id string) bool {
-	s := strings.TrimSpace(id)
-	if s == "" || len(s) > 128 || s == "." || s == ".." || strings.Contains(s, "..") {
+	if id == "" || !utf8.ValidString(id) || len(id) > 255 || utf8.RuneCountInString(id) > 128 {
 		return false
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
+	if id == "." || id == ".." || strings.Contains(id, "..") || strings.HasPrefix(id, ".") || strings.HasSuffix(id, ".") {
+		return false
+	}
+	if isWindowsReservedBaseName(id) {
+		return false
+	}
+	for i, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			continue
+		}
+		if r < 128 {
+			return false
+		}
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			continue
+		}
+		if i > 0 && (unicode.Is(unicode.Mn, r) || unicode.Is(unicode.Mc, r)) {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+// isSafeLogFilename validates a log filename within a sidecar logs directory.
+// Remains strictly ASCII [a-zA-Z0-9._-] (<=128 bytes) and rejects traversal,
+// leading/trailing dots, and Windows reserved device names.
+func isSafeLogFilename(name string) bool {
+	if name == "" || len(name) > 128 || name == "." || name == ".." || strings.Contains(name, "..") || strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") {
+		return false
+	}
+	if isWindowsReservedBaseName(name) {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
 		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
 			return false
 		}
@@ -344,14 +401,19 @@ func (p *Proxy) HandleGetAutomations(w http.ResponseWriter, r *http.Request) {
 
 	if port > 0 && p.mediumClient != nil {
 		sidecarsURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetSidecars")
-		req, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, sidecarsURL, strings.NewReader("{}"))
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Connect-Protocol-Version", "1")
-		if token != "" {
-			req.Header.Set("x-codeium-csrf-token", token)
+		req, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, sidecarsURL, strings.NewReader("{}"))
+		var res *http.Response
+		var err error
+		if reqErr == nil {
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Connect-Protocol-Version", "1")
+			if token != "" {
+				req.Header.Set("x-codeium-csrf-token", token)
+			}
+			res, err = p.mediumClient.Do(req)
 		}
 
-		if res, err := p.mediumClient.Do(req); err == nil {
+		if reqErr == nil && err == nil {
 			defer res.Body.Close()
 			body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
 			var raw struct {
@@ -389,7 +451,7 @@ func (p *Proxy) HandleGetAutomations(w http.ResponseWriter, r *http.Request) {
 					if sid == "" {
 						sid = sc.ID
 					}
-					if sid == "" {
+					if sid == "" || !isSafeSidecarID(sid) {
 						continue
 					}
 
@@ -717,7 +779,12 @@ func (p *Proxy) HandleManageAutomation(w http.ResponseWriter, r *http.Request) {
 			"sidecarId": req.SidecarID,
 			"action":    mappedAction,
 		})
-		upReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, manageURL, bytes.NewReader(bodyBytes))
+		upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, manageURL, bytes.NewReader(bodyBytes))
+		if err != nil {
+			slog.Warn("[Automations] failed to build ManageSidecar request", "sidecarId", req.SidecarID, "err", logx.SanitizeDiagnosticLine(err.Error()))
+			writeJSONError(w, "failed to build upstream manage request", http.StatusInternalServerError)
+			return
+		}
 		upReq.Header.Set("Content-Type", "application/json")
 		upReq.Header.Set("Connect-Protocol-Version", "1")
 		if token != "" {
@@ -726,14 +793,17 @@ func (p *Proxy) HandleManageAutomation(w http.ResponseWriter, r *http.Request) {
 
 		resp, err := p.mediumClient.Do(upReq)
 		if err != nil {
-			writeJSONError(w, "upstream call failed: "+err.Error(), http.StatusInternalServerError)
+			slog.Warn("[Automations] ManageSidecar upstream call failed", "sidecarId", req.SidecarID, "action", mappedAction, "err", logx.SanitizeDiagnosticLine(err.Error()))
+			writeJSONError(w, "upstream manage request failed", http.StatusBadGateway)
 			return
 		}
 		defer resp.Body.Close()
 
 		if resp.StatusCode != http.StatusOK {
 			respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-			writeJSONError(w, fmt.Sprintf("upstream error (HTTP %d): %s", resp.StatusCode, string(respBody)), resp.StatusCode)
+			annotateUpstreamErrorHeader(w.Header(), resp.StatusCode, respBody)
+			msg := extractConnectErrorMessage(respBody, fmt.Sprintf("upstream error (HTTP %d)", resp.StatusCode))
+			writeJSONError(w, fmt.Sprintf("upstream error (HTTP %d): %s", resp.StatusCode, msg), resp.StatusCode)
 			return
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -806,32 +876,33 @@ func (p *Proxy) HandleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
 		var cfgMap map[string]interface{}
 		if port > 0 && p.mediumClient != nil {
 			sidecarsURL := p.upstreamURL(port, "/exa.language_server_pb.LanguageServerService/GetSidecars")
-			upReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, sidecarsURL, strings.NewReader("{}"))
-			upReq.Header.Set("Content-Type", "application/json")
-			upReq.Header.Set("Connect-Protocol-Version", "1")
-			if token != "" {
-				upReq.Header.Set("x-codeium-csrf-token", token)
-			}
-			if res, err := p.mediumClient.Do(upReq); err == nil {
-				defer res.Body.Close()
-				if res.StatusCode == http.StatusOK {
-					body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
-					var raw struct {
-						Sidecars []struct {
-							SidecarID string                 `json:"sidecarId"`
-							ID        string                 `json:"id"`
-							Config    map[string]interface{} `json:"config"`
-						} `json:"sidecars"`
-					}
-					if json.Unmarshal(body, &raw) == nil {
-						for _, sc := range raw.Sidecars {
-							id := sc.SidecarID
-							if id == "" {
-								id = sc.ID
-							}
-							if id == sid && sc.Config != nil {
-								cfgMap = sc.Config
-								break
+			if upReq, reqErr := http.NewRequestWithContext(r.Context(), http.MethodPost, sidecarsURL, strings.NewReader("{}")); reqErr == nil {
+				upReq.Header.Set("Content-Type", "application/json")
+				upReq.Header.Set("Connect-Protocol-Version", "1")
+				if token != "" {
+					upReq.Header.Set("x-codeium-csrf-token", token)
+				}
+				if res, err := p.mediumClient.Do(upReq); err == nil {
+					defer res.Body.Close()
+					if res.StatusCode == http.StatusOK {
+						body, _ := io.ReadAll(io.LimitReader(res.Body, 4<<20))
+						var raw struct {
+							Sidecars []struct {
+								SidecarID string                 `json:"sidecarId"`
+								ID        string                 `json:"id"`
+								Config    map[string]interface{} `json:"config"`
+							} `json:"sidecars"`
+						}
+						if json.Unmarshal(body, &raw) == nil {
+							for _, sc := range raw.Sidecars {
+								id := sc.SidecarID
+								if id == "" {
+									id = sc.ID
+								}
+								if id == sid && sc.Config != nil {
+									cfgMap = sc.Config
+									break
+								}
 							}
 						}
 					}
@@ -845,7 +916,8 @@ func (p *Proxy) HandleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
 			sidecarsAnchor = filepath.Join(home, ".gemini", "config", "sidecars")
 			localPath = filepath.Join(sidecarsAnchor, sid, "sidecar.json")
 			if err := ensureNoSymlinkBelowAnchor(sidecarsAnchor, localPath); err != nil {
-				writeJSONError(w, "invalid local automation path: "+err.Error(), http.StatusForbidden)
+				slog.Warn("[Automations] rejected local automation path", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "invalid local automation path", http.StatusForbidden)
 				return
 			}
 		}
@@ -928,7 +1000,12 @@ func (p *Proxy) HandleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
 				"action":    "SIDECAR_ACTION_UPDATE",
 				"config":    cfgMap,
 			})
-			upReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, manageURL, bytes.NewReader(payload))
+			upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, manageURL, bytes.NewReader(payload))
+			if err != nil {
+				slog.Warn("[Automations] failed to build update request", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "failed to build upstream update request", http.StatusInternalServerError)
+				return
+			}
 			upReq.Header.Set("Content-Type", "application/json")
 			upReq.Header.Set("Connect-Protocol-Version", "1")
 			if token != "" {
@@ -936,20 +1013,24 @@ func (p *Proxy) HandleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
 			}
 			resp, err := p.mediumClient.Do(upReq)
 			if err != nil {
-				writeJSONError(w, "upstream update failed: "+err.Error(), http.StatusInternalServerError)
+				slog.Warn("[Automations] upstream update failed", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "upstream update failed", http.StatusBadGateway)
 				return
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-				writeJSONError(w, fmt.Sprintf("upstream error (HTTP %d): %s", resp.StatusCode, string(respBody)), resp.StatusCode)
+				annotateUpstreamErrorHeader(w.Header(), resp.StatusCode, respBody)
+				msg := extractConnectErrorMessage(respBody, fmt.Sprintf("upstream error (HTTP %d)", resp.StatusCode))
+				writeJSONError(w, fmt.Sprintf("upstream error (HTTP %d): %s", resp.StatusCode, msg), resp.StatusCode)
 				return
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		} else if localPath != "" {
 			if sidecarsAnchor != "" {
 				if err := ensureNoSymlinkBelowAnchor(sidecarsAnchor, localPath); err != nil {
-					writeJSONError(w, "invalid local automation path: "+err.Error(), http.StatusForbidden)
+					slog.Warn("[Automations] rejected local automation write path", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+					writeJSONError(w, "invalid local automation path", http.StatusForbidden)
 					return
 				}
 			}
@@ -957,11 +1038,13 @@ func (p *Proxy) HandleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
 			snakeMap := normalizeSidecarConfigToSnake(cfgMap)
 			out, err := json.MarshalIndent(snakeMap, "", "  ")
 			if err != nil {
-				writeJSONError(w, err.Error(), http.StatusInternalServerError)
+				slog.Warn("[Automations] failed to marshal local sidecar.json", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "failed to encode automation configuration", http.StatusInternalServerError)
 				return
 			}
 			if err := writeFileAtomicSync(localPath, append(out, '\n'), 0o600); err != nil {
-				writeJSONError(w, err.Error(), http.StatusInternalServerError)
+				slog.Warn("[Automations] failed to write local sidecar.json", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "failed to save local automation configuration", http.StatusInternalServerError)
 				return
 			}
 		}
@@ -977,7 +1060,12 @@ func (p *Proxy) HandleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
 				"action":    "SIDECAR_ACTION_SET_PROJECT",
 				"projectId": projID,
 			})
-			upReq, _ := http.NewRequestWithContext(r.Context(), http.MethodPost, manageURL, bytes.NewReader(payload))
+			upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, manageURL, bytes.NewReader(payload))
+			if err != nil {
+				slog.Warn("[Automations] failed to build set-project request", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "failed to build upstream set project request", http.StatusInternalServerError)
+				return
+			}
 			upReq.Header.Set("Content-Type", "application/json")
 			upReq.Header.Set("Connect-Protocol-Version", "1")
 			if token != "" {
@@ -985,19 +1073,23 @@ func (p *Proxy) HandleUpdateAutomation(w http.ResponseWriter, r *http.Request) {
 			}
 			resp, err := p.mediumClient.Do(upReq)
 			if err != nil {
-				writeJSONError(w, "upstream set project failed: "+err.Error(), http.StatusInternalServerError)
+				slog.Warn("[Automations] upstream set project failed", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "upstream set project failed", http.StatusBadGateway)
 				return
 			}
 			defer resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
 				respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-				writeJSONError(w, fmt.Sprintf("upstream error (HTTP %d): %s", resp.StatusCode, string(respBody)), resp.StatusCode)
+				annotateUpstreamErrorHeader(w.Header(), resp.StatusCode, respBody)
+				msg := extractConnectErrorMessage(respBody, fmt.Sprintf("upstream error (HTTP %d)", resp.StatusCode))
+				writeJSONError(w, fmt.Sprintf("upstream error (HTTP %d): %s", resp.StatusCode, msg), resp.StatusCode)
 				return
 			}
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		} else {
 			if err := updateLocalSidecarProject(sid, projID); err != nil {
-				writeJSONError(w, "failed to update local projectId: "+err.Error(), http.StatusInternalServerError)
+				slog.Warn("[Automations] failed to update local projectId", "sidecarId", sid, "err", logx.SanitizeDiagnosticLine(err.Error()))
+				writeJSONError(w, "failed to update local projectId", http.StatusInternalServerError)
 				return
 			}
 		}
@@ -1100,15 +1192,19 @@ func (p *Proxy) HandleGetAutomationLogs(w http.ResponseWriter, r *http.Request) 
 	if reqFile == "" {
 		reqFile = "sidecar.log"
 	}
-	if !isSafeSidecarID(reqFile) {
+	if !isSafeLogFilename(reqFile) {
 		writeJSONError(w, "invalid log filename", http.StatusBadRequest)
 		return
 	}
 
-	agDir := p.resolveAntigravityHomeDir()
 	logsDir := p.resolveAntigravitySubPath("sidecar_data", sid, "logs")
-	if agDir == "" || logsDir == "" {
+	agDir := matchingAntigravityAnchor(p.antigravityHomeCandidatesFresh(), logsDir)
+	if logsDir == "" {
 		writeJSONError(w, "cannot determine user home", http.StatusInternalServerError)
+		return
+	}
+	if agDir == "" {
+		writeJSONError(w, "access restricted", http.StatusForbidden)
 		return
 	}
 	if err := ensureNoSymlinkBelowAnchor(agDir, logsDir); err != nil {
@@ -1507,18 +1603,57 @@ func readLocalSidecarEventsForLang(sidecarID, displayName string, limit int, lan
 	return out
 }
 
+func matchingAntigravityAnchor(candidates []string, target string) string {
+	if target == "" {
+		return ""
+	}
+	cleanTarget := filepath.Clean(target)
+	for _, cand := range candidates {
+		cand = strings.TrimSpace(cand)
+		if cand == "" {
+			continue
+		}
+		cleanCand := filepath.Clean(cand)
+		if isPathUnderDirForOS(runtime.GOOS, cleanTarget, cleanCand) {
+			return cleanCand
+		}
+	}
+	return ""
+}
+
+const maxSidecarEventFileBytes = 256 * 1024
+
 func readLocalSidecarEventRecordsForLang(sidecarID, displayName string, limit int, lang string) []sidecarEventWithTS {
-	return readLocalSidecarEventRecordsInDirForLang(resolveAntigravitySubPath("sidecar_data", sidecarID, "events"), sidecarID, displayName, limit, lang)
+	if !isSafeSidecarID(sidecarID) {
+		return make([]sidecarEventWithTS, 0)
+	}
+	eventsDir := resolveAntigravitySubPath("sidecar_data", sidecarID, "events")
+	anchor := matchingAntigravityAnchor(antigravityHomeCandidates(), eventsDir)
+	if anchor == "" || ensureNoSymlinkBelowAnchor(anchor, eventsDir) != nil {
+		return make([]sidecarEventWithTS, 0)
+	}
+	return readLocalSidecarEventRecordsInDirForLang(eventsDir, sidecarID, displayName, limit, lang)
 }
 
 func (p *Proxy) readLocalSidecarEventRecordsForLang(sidecarID, displayName string, limit int, lang string) []sidecarEventWithTS {
-	return readLocalSidecarEventRecordsInDirForLang(p.resolveAntigravitySubPath("sidecar_data", sidecarID, "events"), sidecarID, displayName, limit, lang)
+	if !isSafeSidecarID(sidecarID) {
+		return make([]sidecarEventWithTS, 0)
+	}
+	eventsDir := p.resolveAntigravitySubPath("sidecar_data", sidecarID, "events")
+	anchor := matchingAntigravityAnchor(p.antigravityHomeCandidatesFresh(), eventsDir)
+	if anchor == "" || ensureNoSymlinkBelowAnchor(anchor, eventsDir) != nil {
+		return make([]sidecarEventWithTS, 0)
+	}
+	return readLocalSidecarEventRecordsInDirForLang(eventsDir, sidecarID, displayName, limit, lang)
 }
 
 func readLocalSidecarEventRecordsInDirForLang(eventsDir, sidecarID, displayName string, limit int, lang string) []sidecarEventWithTS {
 	resolvedLang := i18n.ResolveLang(lang)
 	events := make([]sidecarEventWithTS, 0)
 	if eventsDir == "" {
+		return events
+	}
+	if fi, err := os.Lstat(eventsDir); err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return events
 	}
 	entries, err := os.ReadDir(eventsDir)
@@ -1529,7 +1664,7 @@ func readLocalSidecarEventRecordsInDirForLang(eventsDir, sidecarID, displayName 
 	// Filter and sort entries by filename descending (filenames start with YYYYMMDD_HHMMSS)
 	var jsonFiles []os.DirEntry
 	for _, e := range entries {
-		if !e.IsDir() && strings.HasSuffix(e.Name(), ".json") {
+		if !e.IsDir() && e.Type()&os.ModeSymlink == 0 && strings.HasSuffix(e.Name(), ".json") {
 			jsonFiles = append(jsonFiles, e)
 		}
 	}
@@ -1547,9 +1682,16 @@ func readLocalSidecarEventRecordsInDirForLang(eventsDir, sidecarID, displayName 
 		friendlyName = sidecarID
 	}
 
+	resolvedEventsDir, err := filepath.EvalSymlinks(eventsDir)
+	if err != nil || resolvedEventsDir == "" {
+		resolvedEventsDir = filepath.Clean(eventsDir)
+	}
+
 	for _, f := range jsonFiles {
 		filePath := filepath.Join(eventsDir, f.Name())
-		data, err := os.ReadFile(filePath)
+		data, err := readRegularFileLimitedNoFollowWithValidator(filePath, maxSidecarEventFileBytes, func(finalPath string) bool {
+			return isPathUnderDirForOS(runtime.GOOS, finalPath, resolvedEventsDir)
+		})
 		if err != nil {
 			continue
 		}
@@ -1904,10 +2046,16 @@ var nextRunRegex = regexp.MustCompile(`\(at\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\
 // stale log entries after editing a schedule). If cronExpr cannot be parsed, it falls back
 // to sidecar.log only when the logged timestamp is still in the future.
 func resolveNextRunAt(sidecarID, cronExpr string, now time.Time) string {
+	if !isSafeSidecarID(sidecarID) {
+		return resolveNextRunAtFromLogPath("", cronExpr, now)
+	}
 	return resolveNextRunAtFromLogPath(resolveAntigravitySubPath("sidecar_data", sidecarID, "logs", "sidecar.log"), cronExpr, now)
 }
 
 func (p *Proxy) resolveNextRunAt(sidecarID, cronExpr string, now time.Time) string {
+	if !isSafeSidecarID(sidecarID) {
+		return resolveNextRunAtFromLogPath("", cronExpr, now)
+	}
 	return resolveNextRunAtFromLogPath(p.resolveAntigravitySubPath("sidecar_data", sidecarID, "logs", "sidecar.log"), cronExpr, now)
 }
 
@@ -1931,6 +2079,9 @@ func extractNextRunFromLog(sidecarID string) string {
 }
 
 func extractNextRunFromLogTime(sidecarID string) (time.Time, bool) {
+	if !isSafeSidecarID(sidecarID) {
+		return time.Time{}, false
+	}
 	return extractNextRunFromLogPathTime(resolveAntigravitySubPath("sidecar_data", sidecarID, "logs", "sidecar.log"))
 }
 

@@ -54,6 +54,35 @@ window.selectCascadeConversation = function (cascadeId) {
 let lastRenderedScopeKey = "";
 let lastReturnedCascadeId = "";
 
+const WEB_STALE_CACHE_REVEAL_GRACE_MS = 360;
+let webStaleCacheRevealTimer = null;
+
+function cancelStaleCacheRevealTimer() {
+  if (webStaleCacheRevealTimer) {
+    clearTimeout(webStaleCacheRevealTimer);
+    webStaleCacheRevealTimer = null;
+  }
+}
+if (typeof window !== "undefined") {
+  window.cancelStaleCacheRevealTimer = cancelStaleCacheRevealTimer;
+}
+
+function scheduleStaleCacheRevealFallback(cascadeId, cachedSnapshot, delayMs = WEB_STALE_CACHE_REVEAL_GRACE_MS) {
+  cancelStaleCacheRevealTimer();
+  if (!cascadeId || !cachedSnapshot || !Array.isArray(cachedSnapshot.steps) || cachedSnapshot.steps.length === 0) {
+    return;
+  }
+  webStaleCacheRevealTimer = setTimeout(() => {
+    webStaleCacheRevealTimer = null;
+    if (activeCascadeId !== cascadeId) return;
+    const streamEl = document.getElementById("messages-stream");
+    if (streamEl && streamEl.querySelector(".message-row")) return;
+    if (typeof hasInitiallyAligned === "boolean" && hasInitiallyAligned) return;
+    renderMessages(cachedSnapshot.steps, Boolean(cachedSnapshot.isRunning), { isFromCache: true });
+    if (typeof setChatSyncPillState === "function") setChatSyncPillState("syncing");
+  }, Math.max(0, Number(delayMs) || 0));
+}
+
 function isDraftHash(hash) {
   return hash === "#draft" || hash.startsWith("#draft=");
 }
@@ -152,7 +181,9 @@ function renderRoute() {
   }
   const scopeChanged = Boolean(lastRenderedScopeKey && lastRenderedScopeKey !== incomingScopeKey);
   if (scopeChanged || leavingCascade) {
+    if (typeof cancelStaleCacheRevealTimer === "function") cancelStaleCacheRevealTimer();
     window.Phase3?.abortDictationOnScopeChange?.();
+    window.MgyComposerExtras?.stopAudioClipRecording?.(true);
   }
   if (scopeChanged) {
     if (typeof syncCurrentComposerToDraft === "function") {
@@ -180,6 +211,8 @@ function renderRoute() {
     lastRenderedScopeKey = targetScopeKey;
     if (changed) {
       SubagentManager.reset(); // 切换会话时清掉上一个会话的子代理 / 只读状态
+      window.CIRunsManager?.reset?.();
+      window.GuestShareHost?.reset?.();
       window.MgyTurnOutline?.reset?.();
       hasUserManuallySelectedModel = false;
       hasResolvedSessionModel = false;
@@ -284,13 +317,35 @@ function renderRoute() {
 
       // Per-session queue / background-task cards (previously only re-initialised by loadChat).
       LocalQueueManager.init(activeCascadeId);
+      if (typeof ScheduledQueueManager !== "undefined") ScheduledQueueManager.init(activeCascadeId);
       RunningTasksManager.init(activeCascadeId);
 
       const streamEl = document.getElementById("messages-stream");
       const cached = sessionStepsCache[activeCascadeId];
+      const entryOpenedAt = Date.now();
+      const entrySummary = currentTrajectories?.[activeCascadeId] || null;
+      const isWarmCacheStale = Boolean(
+        cached &&
+        cached.steps &&
+        cached.steps.length > 0 &&
+        typeof isCachedStepsKnownStale === "function" &&
+        isCachedStepsKnownStale(cached, entrySummary)
+      );
       if (cached && cached.steps && cached.steps.length > 0) {
-        renderMessages(cached.steps, cached.isRunning, { isFromCache: true });
-        if (typeof setChatSyncPillState === "function") setChatSyncPillState("syncing");
+        if (isWarmCacheStale) {
+          if (typeof chatEntryScrollContext === "object" && chatEntryScrollContext && chatEntryScrollContext.cascadeId === activeCascadeId) {
+            chatEntryScrollContext.isCacheKnownStale = true;
+          }
+          if (streamEl) {
+            streamEl.innerHTML = "";
+            streamEl.__currentCascadeId = null;
+            streamEl.classList.remove("is-syncing-cached");
+          }
+          scheduleStaleCacheRevealFallback(newCascadeId, cached, WEB_STALE_CACHE_REVEAL_GRACE_MS);
+        } else {
+          renderMessages(cached.steps, cached.isRunning, { isFromCache: true });
+          if (typeof setChatSyncPillState === "function") setChatSyncPillState("syncing");
+        }
       } else {
         // P1 / B-3: Query IndexedDB persistent cache first to eliminate loading spinner on cold visits
         PersistentStepsCache.get(activeCascadeId).then(persisted => {
@@ -303,6 +358,23 @@ function renderRoute() {
           if (alreadyLoadedLive) return;
           if (persisted && persisted.steps && persisted.steps.length > 0) {
             setSessionStepsCache(newCascadeId, persisted);
+            const isColdStale = typeof isCachedStepsKnownStale === "function" &&
+              isCachedStepsKnownStale(persisted, currentTrajectories?.[newCascadeId] || null);
+            if (isColdStale) {
+              if (typeof chatEntryScrollContext === "object" && chatEntryScrollContext && chatEntryScrollContext.cascadeId === newCascadeId) {
+                chatEntryScrollContext.isCacheKnownStale = true;
+              }
+              const remainingGrace = Math.max(0, WEB_STALE_CACHE_REVEAL_GRACE_MS - (Date.now() - entryOpenedAt));
+              if (remainingGrace > 16) {
+                if (streamEl) {
+                  streamEl.innerHTML = "";
+                  streamEl.__currentCascadeId = null;
+                  streamEl.classList.remove("is-syncing-cached");
+                }
+                scheduleStaleCacheRevealFallback(newCascadeId, persisted, remainingGrace);
+                return;
+              }
+            }
             renderMessages(persisted.steps, persisted.isRunning, { isFromCache: true });
             if (typeof setChatSyncPillState === "function") setChatSyncPillState("syncing");
           } else if (streamEl && (!streamEl.children.length || streamEl.querySelector(".loading-state"))) {
@@ -367,6 +439,8 @@ function renderRoute() {
     lastRenderedScopeKey = targetScopeKey;
     closeActiveWs(true);
     SubagentManager.reset();
+    window.CIRunsManager?.reset?.();
+    window.GuestShareHost?.reset?.();
     if (typeof SwarmManager !== "undefined" && SwarmManager.reset) SwarmManager.reset();
     window.MgyTurnOutline?.reset?.();
     lastReturnedCascadeId = "";
@@ -374,6 +448,7 @@ function renderRoute() {
     syncReturnedConversationCard();
     RunningTasksManager.init(null);
     LocalQueueManager.init(null);
+    if (typeof ScheduledQueueManager !== "undefined") ScheduledQueueManager.init(null);
     currentCanProceed = false;
     currentProceedArtifactUri = null;
     updateProceedButton(false);
@@ -510,6 +585,8 @@ function renderRoute() {
     lastRenderedScopeKey = "";
     closeActiveWs(true);
     SubagentManager.reset();
+    window.CIRunsManager?.reset?.();
+    window.GuestShareHost?.reset?.();
     if (typeof SwarmManager !== "undefined" && SwarmManager.reset) SwarmManager.reset();
     window.MgyTurnOutline?.reset?.();
     const isInWorkspaceFolders = Boolean(document.querySelector("#conversations-list .conv-ws-folder"));
@@ -518,6 +595,7 @@ function renderRoute() {
     syncReturnedConversationCard(isInWorkspaceFolders);
     RunningTasksManager.init(null);
     LocalQueueManager.init(null);
+    if (typeof ScheduledQueueManager !== "undefined") ScheduledQueueManager.init(null);
     currentCanProceed = false;
     currentProceedArtifactUri = null;
     updateProceedButton(false);
@@ -1153,7 +1231,7 @@ function isConversationError(item) {
   if (item.errorDismissed) return false;
   const st = String(item.status || "").toUpperCase();
   const term = String(item.latestExecutorTerminationReason || "").toUpperCase();
-  return Boolean(item.hasError) || st === "CASCADE_RUN_STATUS_ERROR" || st === "ERROR" || st === "CASCADE_RUN_STATUS_FAILED" || term === "EXECUTOR_TERMINATION_REASON_ERROR";
+  return Boolean(item.hasError) || Number(item.scheduledErrorCount || 0) > 0 || st === "CASCADE_RUN_STATUS_ERROR" || st === "ERROR" || st === "CASCADE_RUN_STATUS_FAILED" || term === "EXECUTOR_TERMINATION_REASON_ERROR";
 }
 
 function isConversationCancelled(item) {
@@ -1180,6 +1258,13 @@ function getConversationLastModifiedMs(item) {
   const raw = item?.lastModifiedTime || 0;
   const ms = raw ? new Date(raw).getTime() : 0;
   return Number.isFinite(ms) ? ms : 0;
+}
+
+function getConversationLastPromptMs(item) {
+  const raw = item?.lastUserInputTime || 0;
+  const ms = raw ? new Date(raw).getTime() : 0;
+  if (Number.isFinite(ms) && ms > 0) return ms;
+  return getConversationLastModifiedMs(item);
 }
 
 function groupConversationsForSorting(items) {
@@ -1248,6 +1333,8 @@ function sortConversationsWithBranches(items, { sortOrder = "recent", pinnedConv
   if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? items.slice() : [];
   const groups = groupConversationsForSorting(items);
   const isCreated = sortOrder === "created";
+  const isLastPrompt = sortOrder === "last_prompt";
+  const getActivityTimeMs = (it) => (isLastPrompt ? getConversationLastPromptMs(it) : getConversationLastModifiedMs(it));
   const isPinnedRoot = (it) => !it.isSideQuestion && Boolean(it.annotations?.pinned);
 
   const compareBranches = (a, b) => {
@@ -1262,6 +1349,8 @@ function sortConversationsWithBranches(items, { sortOrder = "recent", pinnedConv
       const bRunning = isConversationRunning(b);
       if (aRunning !== bRunning) return aRunning ? -1 : 1;
     }
+    const diffTime = getActivityTimeMs(b) - getActivityTimeMs(a);
+    if (diffTime !== 0) return diffTime;
     const diffMod = getConversationLastModifiedMs(b) - getConversationLastModifiedMs(a);
     if (diffMod !== 0) return diffMod;
     return String(a.id).localeCompare(String(b.id));
@@ -1271,9 +1360,9 @@ function sortConversationsWithBranches(items, { sortOrder = "recent", pinnedConv
     const sortedBranches = g.branches.length > 1 ? g.branches.slice().sort(compareBranches) : g.branches.slice();
     const hasAction = isConversationNeedsAction(g.root) || sortedBranches.some(isConversationNeedsAction);
     const isWorking = isConversationRunning(g.root) || sortedBranches.some(isConversationRunning);
-    let latestActivityMs = getConversationLastModifiedMs(g.root);
+    let latestActivityMs = getActivityTimeMs(g.root);
     for (const b of sortedBranches) {
-      const bms = getConversationLastModifiedMs(b);
+      const bms = getActivityTimeMs(b);
       if (bms > latestActivityMs) latestActivityMs = bms;
     }
     return {
@@ -1302,7 +1391,9 @@ function sortConversationsWithBranches(items, { sortOrder = "recent", pinnedConv
     } else {
       if (a.hasAction !== b.hasAction) return a.hasAction ? -1 : 1;
       if (a.isWorking !== b.isWorking) return a.isWorking ? -1 : 1;
-      const diffMod = b.latestActivityMs - a.latestActivityMs;
+      const diffTime = b.latestActivityMs - a.latestActivityMs;
+      if (diffTime !== 0) return diffTime;
+      const diffMod = getConversationLastModifiedMs(b.root) - getConversationLastModifiedMs(a.root);
       if (diffMod !== 0) return diffMod;
     }
     return String(a.root.id).localeCompare(String(b.root.id));
@@ -1317,14 +1408,22 @@ function sortConversationsWithBranches(items, { sortOrder = "recent", pinnedConv
 }
 
 const CONV_SORT_STORAGE_KEY = "mgy_conversation_sort_order";
+let currentConversationSortOrder = "recent";
 
-function getConversationSortOrder() {
-  // Web 端不暴露会话排序入口，统一默认按最近活跃排序，避免历史本地缓存锁死在创建时间
+function normalizeConversationSortOrder(raw) {
+  const s = String(raw || "").trim().toLowerCase();
+  if (s === "created" || s === "creation" || s === "manual" || s === "custom") return "created";
+  if (s === "last_prompt" || s === "last_user_prompt" || s === "lastprompt" || s === "prompt") return "last_prompt";
   return "recent";
 }
 
+function getConversationSortOrder() {
+  return currentConversationSortOrder;
+}
+
 function setConversationSortOrder(order, skipGatewaySync = false) {
-  const normalized = order === "created" ? "created" : "recent";
+  const normalized = normalizeConversationSortOrder(order);
+  currentConversationSortOrder = normalized;
   try {
     localStorage.setItem(CONV_SORT_STORAGE_KEY, normalized);
   } catch (_) {}
@@ -1332,7 +1431,8 @@ function setConversationSortOrder(order, skipGatewaySync = false) {
     renderConversationList(currentTrajectories, { forceReorder: true });
   }
   if (!skipGatewaySync && typeof fetch === "function") {
-    pushGatewayOrderPatch({ orderMode: normalized === "created" ? "creation" : "activity" });
+    const gatewayMode = normalized === "created" ? "creation" : (normalized === "last_prompt" ? "last_prompt" : "activity");
+    pushGatewayOrderPatch({ orderMode: gatewayMode });
   }
 }
 window.getConversationSortOrder = getConversationSortOrder;
@@ -1340,6 +1440,28 @@ window.setConversationSortOrder = setConversationSortOrder;
 
 const CONV_GROUP_STORAGE_KEY = "mgy_group_by_workspace";
 const CONV_COLLAPSED_FOLDERS_KEY = "mgy_collapsed_ws_folders";
+const PINNED_CONVS_SECTION_KEY = "__pinned__";
+const PINNED_CONVS_COLLAPSED_STORAGE_KEY = "mgy_pinned_convs_collapsed";
+let pinnedConvsSectionCollapsed = false;
+try {
+  pinnedConvsSectionCollapsed = localStorage.getItem(PINNED_CONVS_COLLAPSED_STORAGE_KEY) === "1";
+} catch (_) {}
+function isPinnedConvsSectionKey(folderKey) {
+  return folderKey === PINNED_CONVS_SECTION_KEY;
+}
+function isPinnedConvsSectionCollapsed() {
+  return Boolean(pinnedConvsSectionCollapsed);
+}
+function setPinnedConvsSectionCollapsed(collapsed) {
+  pinnedConvsSectionCollapsed = Boolean(collapsed);
+  try {
+    if (pinnedConvsSectionCollapsed) {
+      localStorage.setItem(PINNED_CONVS_COLLAPSED_STORAGE_KEY, "1");
+    } else {
+      localStorage.removeItem(PINNED_CONVS_COLLAPSED_STORAGE_KEY);
+    }
+  } catch (_) {}
+}
 const gatewayOrderState = {
   folderOrderAnchored: false,
   pinnedFolderIds: [],

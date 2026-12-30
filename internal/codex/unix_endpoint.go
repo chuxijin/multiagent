@@ -26,6 +26,7 @@ func defaultCLIEndpoint() (*EndpointInfo, error) {
 		return nil, fmt.Errorf("Codex app-server socket path must be absolute: %q", socketPath)
 	}
 	ep := unixSocketEndpoint(socketPath)
+	ep.Source = "mcg-managed-cli"
 	ep.ManagedCLI = true
 	return ep, nil
 }

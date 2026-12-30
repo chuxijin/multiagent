@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -18,6 +21,9 @@ import (
 type EndpointInfo struct {
 	URL        string
 	SocketPath string
+	CLIPath    string
+	Source     string
+	Home       string
 	ManagedCLI bool
 	PID        int
 	Port       int
@@ -29,36 +35,195 @@ var listenWSRegex = regexp.MustCompile(`--listen(?:=|\s+)(wss?://[^\s"']+)`)
 // Priority:
 //  1. Explicit MCODEX_DESKTOP_APP_SERVER_URL override
 //  2. CODEX_APP_SERVER_WS_URL shared by Codex Desktop and MCG
-//  3. A Codex Desktop-owned `app-server --listen ws://...` process
+//  3. The active codex-bridge AF_UNIX socket
+//  4. A Codex Desktop-owned `app-server --listen ws://...` process
 func DiscoverEndpoint(ctx context.Context) (*EndpointInfo, error) {
+	if socketPath := strings.TrimSpace(os.Getenv("MCODEX_CODEX_APP_SERVER_SOCKET")); socketPath != "" {
+		ep := unixSocketEndpoint(socketPath)
+		ep.Source = "configured-socket"
+		ep.ManagedCLI = runtime.GOOS != "windows"
+		return ep, nil
+	}
+	if socketPath := discoverManagedSocket(); socketPath != "" {
+		ep := unixSocketEndpoint(socketPath)
+		ep.Source = "mcg-desktop-bridge"
+		ep.ManagedCLI = runtime.GOOS != "windows"
+		return ep, nil
+	}
+	// Prefer the active shared socket over a stale user-level WebSocket URL.
+	// The shared launch path creates a fresh socket for the exact Desktop
+	// process that the mobile gateway is meant to control.
 	for _, name := range []string{"MCODEX_DESKTOP_APP_SERVER_URL", "CODEX_APP_SERVER_WS_URL"} {
 		envURL := strings.TrimSpace(os.Getenv(name))
 		if envURL == "" {
 			continue
 		}
 		port := extractPort(envURL)
-		return &EndpointInfo{URL: envURL, Port: port}, nil
+		return &EndpointInfo{URL: envURL, Port: port, Source: "configured-websocket"}, nil
 	}
-	if socketPath := strings.TrimSpace(os.Getenv("MCODEX_CODEX_APP_SERVER_SOCKET")); socketPath != "" {
-		ep := unixSocketEndpoint(socketPath)
-		ep.ManagedCLI = strings.TrimSpace(os.Getenv("MCODEX_CODEX_CLI_PATH")) != ""
-		return ep, nil
-	}
-	if cliPath := strings.TrimSpace(os.Getenv("MCODEX_CODEX_CLI_PATH")); cliPath != "" {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("MCODEX_CODEX_MODE")))
+	if mode == "cli" {
 		return defaultCLIEndpoint()
 	}
 
 	if runtime.GOOS == "windows" {
-		if ep, err := discoverWindows(ctx); err == nil && ep != nil {
+		preferredHome := strings.TrimSpace(os.Getenv("MCODEX_CODEX_HOME"))
+		if ep, err := discoverWindows(ctx, mode, preferredHome); err == nil && ep != nil {
 			return ep, nil
+		}
+		if mode != "desktop" && preferredHome == "" {
+			if ep, err := defaultCLIEndpoint(); err == nil && ep != nil {
+				return ep, nil
+			}
 		}
 	} else {
 		if ep, err := discoverPOSIX(ctx); err == nil && ep != nil {
 			return ep, nil
 		}
+		if mode == "cli" || strings.TrimSpace(os.Getenv("MCODEX_CODEX_CLI_PATH")) != "" {
+			if ep, err := defaultCLIEndpoint(); err == nil && ep != nil {
+				return ep, nil
+			}
+		}
 	}
 
 	return nil, fmt.Errorf("no running codex app-server found")
+}
+
+// DiscoverEndpoints returns every distinct app-server that should participate in
+// the mobile Codex view. MCODEX_CODEX_HOME controls preference for new threads;
+// it does not hide other active Codex homes from the merged session list.
+func DiscoverEndpoints(ctx context.Context) ([]*EndpointInfo, error) {
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("MCODEX_CODEX_MODE")))
+	preferredHome := strings.TrimSpace(os.Getenv("MCODEX_CODEX_HOME"))
+	var endpoints []*EndpointInfo
+	add := func(ep *EndpointInfo) {
+		if ep == nil {
+			return
+		}
+		key := endpointKey(ep)
+		for _, existing := range endpoints {
+			if endpointKey(existing) == key {
+				return
+			}
+		}
+		endpoints = append(endpoints, ep)
+	}
+
+	if socket := strings.TrimSpace(os.Getenv("MCODEX_CODEX_APP_SERVER_SOCKET")); socket != "" {
+		ep := unixSocketEndpoint(socket)
+		ep.Source = "configured-socket"
+		add(ep)
+	}
+	if socket := discoverManagedSocket(); socket != "" {
+		ep := unixSocketEndpoint(socket)
+		ep.Source = "mcg-desktop-bridge"
+		add(ep)
+	}
+	for _, name := range []string{"MCODEX_DESKTOP_APP_SERVER_URL", "CODEX_APP_SERVER_WS_URL"} {
+		if raw := strings.TrimSpace(os.Getenv(name)); raw != "" {
+			add(&EndpointInfo{URL: raw, Port: extractPort(raw), Source: "configured-websocket"})
+		}
+	}
+
+	if runtime.GOOS == "windows" {
+		found, err := discoverWindowsEndpoints(ctx)
+		if err == nil {
+			for _, ep := range found {
+				if mode == "desktop" && ep.Source != "codex-desktop" {
+					continue
+				}
+				if mode == "cli" && ep.Source == "codex-desktop" {
+					continue
+				}
+				add(ep)
+			}
+		}
+	} else {
+		if ep, err := discoverPOSIX(ctx); err == nil {
+			add(ep)
+		}
+	}
+
+	if preferredHome != "" {
+		sort.SliceStable(endpoints, func(i, j int) bool {
+			return strings.EqualFold(filepath.Clean(endpoints[i].Home), filepath.Clean(preferredHome)) &&
+				!strings.EqualFold(filepath.Clean(endpoints[j].Home), filepath.Clean(preferredHome))
+		})
+	}
+	if len(endpoints) == 0 && mode != "desktop" && preferredHome == "" {
+		if runtime.GOOS == "windows" || mode == "cli" || strings.TrimSpace(os.Getenv("MCODEX_CODEX_CLI_PATH")) != "" {
+			if ep, err := defaultCLIEndpoint(); err == nil {
+				add(ep)
+			}
+		}
+	}
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no running Codex app-server found")
+	}
+	return endpoints, nil
+}
+
+func endpointKey(ep *EndpointInfo) string {
+	if ep.SocketPath != "" {
+		return "unix:" + strings.ToLower(filepath.Clean(ep.SocketPath))
+	}
+	return strings.ToLower(strings.TrimRight(ep.URL, "/"))
+}
+
+// discoverManagedSocket finds the newest run socket created by codex-bridge.
+// The directory is selected by MCG and inherited by the official Desktop, so
+// this keeps the mobile gateway on the same App Server without a guessed TCP
+// port or a second daemon.
+func discoverManagedSocket() string {
+	roots := make([]string, 0, 3)
+	if root := strings.TrimSpace(os.Getenv("MCODEX_CODEX_RUNTIME_DIR")); root != "" {
+		roots = append(roots, root)
+	}
+	if data := strings.TrimSpace(os.Getenv("MULTIGRAVITY_DATA_DIR")); data != "" {
+		roots = append(roots, filepath.Join(data, "codex", "run"))
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		roots = append(roots,
+			filepath.Join(home, ".multiagent", "codex", "run"),
+			filepath.Join(home, ".multigravity", "codex", "run"),
+		)
+	}
+	seen := make(map[string]struct{}, len(roots))
+	for _, root := range roots {
+		root = filepath.Clean(root)
+		if _, ok := seen[root]; ok {
+			continue
+		}
+		seen[root] = struct{}{}
+		paths, err := filepath.Glob(filepath.Join(root, "run-*", "rpc.sock"))
+		if err != nil || len(paths) == 0 {
+			continue
+		}
+		sort.Slice(paths, func(i, j int) bool {
+			a, aErr := os.Stat(paths[i])
+			b, bErr := os.Stat(paths[j])
+			if aErr != nil || bErr != nil {
+				return paths[i] > paths[j]
+			}
+			return a.ModTime().After(b.ModTime())
+		})
+		for _, path := range paths {
+			if managedSocketAlive(path) {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+func managedSocketAlive(path string) bool {
+	conn, err := net.DialTimeout("unix", path, 150*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func extractPort(rawURL string) int {
@@ -81,7 +246,37 @@ type winProcRow struct {
 	CommandLine    string `json:"CommandLine"`
 }
 
-func discoverWindows(ctx context.Context) (*EndpointInfo, error) {
+func discoverWindows(ctx context.Context, mode, preferredHome string) (*EndpointInfo, error) {
+	endpoints, err := discoverWindowsEndpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if preferredHome != "" {
+		for _, ep := range endpoints {
+			if strings.EqualFold(filepath.Clean(ep.Home), filepath.Clean(preferredHome)) {
+				return ep, nil
+			}
+		}
+		return nil, fmt.Errorf("no running Codex app-server daemon for configured CODEX_HOME %s", preferredHome)
+	}
+	if mode != "cli" {
+		for _, ep := range endpoints {
+			if ep.Source == "codex-desktop" {
+				return ep, nil
+			}
+		}
+	}
+	if mode != "desktop" {
+		for _, ep := range endpoints {
+			if ep.Source != "codex-desktop" {
+				return ep, nil
+			}
+		}
+	}
+	return nil, fmt.Errorf("no matching Codex app-server found")
+}
+
+func discoverWindowsEndpoints(ctx context.Context) ([]*EndpointInfo, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
 	defer cancel()
 
@@ -106,21 +301,52 @@ func discoverWindows(ctx context.Context) (*EndpointInfo, error) {
 		}
 	}
 
+	var endpoints []*EndpointInfo
 	for _, r := range rows {
-		if !strings.Contains(r.CommandLine, "app-server") || !isCodexDesktopPath(r.ExecutablePath) {
+		if home := managedDaemonHome(r.ExecutablePath, r.CommandLine); home != "" {
+			socketPath := filepath.Join(home, "app-server-control", "app-server-control.sock")
+			if managedSocketAlive(socketPath) {
+				endpoints = append(endpoints, &EndpointInfo{
+					URL: "ws://localhost/", SocketPath: socketPath, Source: "codex-cli-daemon", Home: home, PID: r.ProcessID,
+				})
+			}
 			continue
 		}
-		m := listenWSRegex.FindStringSubmatch(r.CommandLine)
-		if len(m) > 1 {
+		if !strings.Contains(r.CommandLine, "app-server") {
+			continue
+		}
+		if m := listenWSRegex.FindStringSubmatch(r.CommandLine); len(m) > 1 {
 			wsURL := strings.TrimSpace(m[1])
-			return &EndpointInfo{
-				URL:  wsURL,
-				PID:  r.ProcessID,
-				Port: extractPort(wsURL),
-			}, nil
+			source := "codex-cli"
+			if isCodexDesktopPath(r.ExecutablePath) {
+				source = "codex-desktop"
+			} else if !strings.Contains(strings.ToLower(r.ExecutablePath), "codex") {
+				continue
+			}
+			endpoints = append(endpoints, &EndpointInfo{
+				URL: wsURL, Source: source, PID: r.ProcessID, Port: extractPort(wsURL),
+			})
 		}
 	}
-	return nil, fmt.Errorf("no codex app-server with --listen ws:// found")
+
+	if len(endpoints) == 0 {
+		return nil, fmt.Errorf("no Codex app-server process found")
+	}
+	return endpoints, nil
+}
+
+func managedDaemonHome(executablePath, commandLine string) string {
+	command := strings.ToLower(commandLine)
+	if !strings.Contains(command, "app-server") || !strings.Contains(command, "--managed-daemon") {
+		return ""
+	}
+	path := strings.ToLower(strings.ReplaceAll(executablePath, "/", `\`))
+	const marker = `\packages\app-server-daemon\`
+	idx := strings.Index(path, marker)
+	if idx <= 1 {
+		return ""
+	}
+	return filepath.Clean(executablePath[:idx])
 }
 
 func isCodexDesktopPath(path string) bool {

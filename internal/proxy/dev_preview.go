@@ -22,12 +22,18 @@ import (
 	"sync"
 	"time"
 
+	"antigravity-mobile/internal/auth"
 	"antigravity-mobile/internal/i18n"
 )
 
 const (
-	devPreviewPathPrefix = "/gateway/dev-preview/"
-	devPreviewCacheTTL   = 2 * time.Second
+	devPreviewPathPrefix               = "/gateway/dev-preview/"
+	devPreviewCacheTTL                 = 2 * time.Second
+	devPreviewMountHeader              = "X-Mgy-Dev-Preview-Mount"
+	devPreviewUpstreamSetCookiesHeader = "X-Mgy-Upstream-Set-Cookies"
+	devPreviewMaxRewriteBytes          = 16 << 20
+	devPreviewMaxUpstreamSetCookies    = 16
+	devPreviewMaxUpstreamSetCookieLen  = 8192
 )
 
 type devPreviewPortRange struct {
@@ -78,11 +84,18 @@ var (
 	reDevPreviewHTMLRootAttr = regexp.MustCompile(`(?i)\b(src|href|action|poster)(\s*=\s*)(["'])(/[^"']*)(["'])`)
 	reDevPreviewHTMLTitle    = regexp.MustCompile(`(?is)<title\b[^>]*>(.*?)</title>`)
 	// Matches static & dynamic ES module specifiers starting with a single "/":
-	//   from "/src/App.tsx", import "/@vite/client", import("/src/chunk.js")
-	reDevPreviewJSImport = regexp.MustCompile(`(\b(?:from|import)\s*(?:\(\s*)?)(["'])(/[^"'\\\r\n]*)(["'])`)
+	//   from "/src/App.tsx", import "/@vite/client", import("/src/chunk.js"),
+	//   import(/* @vite-ignore */ "/src/chunk.js")
+	reDevPreviewJSImport = regexp.MustCompile(`(\b(?:from|import)\s*(?:\(\s*(?:/\*[^*]*\*+(?:[^/*][^*]*\*+)*/\s*)*)?)(["'])(/[^"'\\\r\n]*)(["'])`)
+	// Matches dynamic template-literal imports starting with a single "/":
+	//   import(`/src/${page}.tsx`)
+	reDevPreviewJSImportTpl = regexp.MustCompile(`(\bimport\s*\(\s*(?:/\*[^*]*\*+(?:[^/*][^*]*\*+)*/\s*)*)(` + "`" + `)(/[^` + "`" + `\\\r\n]*)(` + "`" + `)`)
 	// Matches CSS url("/...") / url('/...') / url(/...) and @import "/..."
 	reDevPreviewCSSURL    = regexp.MustCompile(`(?i)(url\(\s*)(["']?)(/[^)"'\r\n]*)(["']?\s*\))`)
 	reDevPreviewCSSImport = regexp.MustCompile(`(?i)(@import\s+)(["'])(/[^"'\r\n]*)(["'])`)
+	// Matches CSS url(...) embedded inside Vite dev CSS-in-JS modules (__vite__css / __vite__updateStyle),
+	// including JS-escaped quotes such as url(\"/assets/bg.png\") and unquoted url(/node_modules/.pnpm/...).
+	reDevPreviewViteCSSInJSURL = regexp.MustCompile(`(?i)(url\(\s*)((?:\\?["'])?)(/[^)"'\\\r\n]*)((?:\\?["'])?\s*\))`)
 )
 
 // dialLoopbackOnly connects strictly to IPv4 127.0.0.1:<port>, falling back to IPv6 [::1]:<port>
@@ -345,6 +358,68 @@ func shouldIncludeDevPreviewProbe(statusCode int, headers http.Header, snippetLo
 	return true
 }
 
+var devPreviewProbeHTTPClient = &http.Client{
+	Transport: devPreviewLoopbackTransport,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// stripLoopbackProxySensitiveHeaders strips gateway authentication credentials, internal
+// routing headers, proxy/CDN forwarding/host-smuggling headers, and gateway-scoped cookies
+// before reverse-proxying to an untrusted local dev server or sidecar UI process.
+func stripLoopbackProxySensitiveHeaders(req *http.Request) {
+	if req == nil || req.Header == nil {
+		return
+	}
+	for k := range req.Header {
+		lk := strings.ToLower(k)
+		switch {
+		case lk == "authorization",
+			lk == "proxy-authorization",
+			lk == "x-device-token",
+			lk == "x-auth-token",
+			lk == "x-admin-token",
+			lk == "x-codeium-csrf-token",
+			lk == "x-sidecar-token",
+			lk == "forwarded",
+			lk == "x-forwarded-for",
+			lk == "x-forwarded-host",
+			lk == "x-forwarded-proto",
+			lk == "x-forwarded-port",
+			lk == "x-real-ip",
+			lk == "true-client-ip",
+			lk == "cdn-loop",
+			lk == "x-original-url",
+			lk == "x-rewrite-url",
+			strings.HasPrefix(lk, "x-mgy-"),
+			strings.HasPrefix(lk, "x-antigravity-"),
+			strings.HasPrefix(lk, "x-gateway-"),
+			strings.HasPrefix(lk, "x-relay-"),
+			strings.HasPrefix(lk, "x-hub-"),
+			strings.HasPrefix(lk, "x-forwarded-"),
+			strings.HasPrefix(lk, "cf-"):
+			delete(req.Header, k)
+		}
+	}
+	// Prevent httputil.ReverseProxy from synthesizing X-Forwarded-For after Director returns.
+	req.Header["X-Forwarded-For"] = nil
+
+	if cookies := req.Cookies(); len(cookies) > 0 {
+		req.Header.Del("Cookie")
+		for _, c := range cookies {
+			lowerName := strings.ToLower(strings.TrimSpace(c.Name))
+			if lowerName == "csrftoken" || lowerName == "csrf_token" ||
+				strings.HasPrefix(lowerName, "agy_") ||
+				strings.HasPrefix(lowerName, "mgy_") ||
+				strings.HasPrefix(lowerName, "__mgy_") {
+				continue
+			}
+			req.AddCookie(c)
+		}
+	}
+}
+
 func probeLocalDevServerPort(ctx context.Context, port int) (DevPreviewPortItem, bool) {
 	conn, err := dialLoopbackOnly(ctx, port, 180*time.Millisecond)
 	if err != nil {
@@ -355,12 +430,6 @@ func probeLocalDevServerPort(ctx context.Context, port int) (DevPreviewPortItem,
 	probeCtx, cancel := context.WithTimeout(ctx, 450*time.Millisecond)
 	defer cancel()
 
-	client := &http.Client{
-		Transport: devPreviewLoopbackTransport,
-		CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
-	}
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/", port), nil)
 	if err != nil {
 		return DevPreviewPortItem{}, false
@@ -369,13 +438,14 @@ func probeLocalDevServerPort(ctx context.Context, port int) (DevPreviewPortItem,
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
 	req.Header.Set("User-Agent", "Multigravity-DevPreview-Probe/1.0")
 
-	resp, err := client.Do(req)
+	resp, err := devPreviewProbeHTTPClient.Do(req)
 	if err != nil {
 		return DevPreviewPortItem{}, false
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 600 || isIgnoredDevPreviewSystemServer(resp.Header) {
+		drainResponseBody(resp.Body)
 		return DevPreviewPortItem{}, false
 	}
 	snippetBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 24*1024))
@@ -561,22 +631,35 @@ func (p *Proxy) HandleDevPreviewProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Capture gateway credentials from the incoming request before ReverseProxy strips them,
+	// so stripDevPreviewRawQuery can strip leaked Multigravity tokens without clobbering
+	// upstream app/Vite query tokens (e.g. Vite 6 HMR WebSocket ?token=<wsToken>).
+	reqBearer := auth.BearerToken(r)
+	var reqCookieToken string
+	if c, err := r.Cookie(auth.DeviceCookieName); err == nil {
+		reqCookieToken = strings.TrimSpace(c.Value)
+	}
+	authenticatedByQueryToken := auth.TokenSourceFromContext(r.Context()) == auth.TokenSourceQuery
+	shouldStripTokenVal := func(val string) bool {
+		return isDevPreviewGatewayTokenParam(val, authenticatedByQueryToken, reqBearer, reqCookieToken)
+	}
+
 	// Ensure bare "/gateway/dev-preview/<port>" redirects to "<port>/" so relative assets resolve properly.
 	if rest == "" && !hasTrailingSlash && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
-		q := r.URL.Query()
-		stripSidecarSensitiveQueryParams(q)
 		redir := r.URL.Path + "/"
-		if encoded := q.Encode(); encoded != "" {
-			redir += "?" + encoded
+		if cleanQuery := stripDevPreviewRawQuery(r.URL.RawQuery, shouldStripTokenVal); cleanQuery != "" {
+			redir += "?" + cleanQuery
 		}
 		http.Redirect(w, r, redir, http.StatusTemporaryRedirect)
 		return
 	}
 
+	rootMount := isDevPreviewRootMountRequest(r)
 	subPath := "/"
 	if rest != "" {
 		subPath = "/" + rest
 	}
+	subRawPath := extractDevPreviewSubRawPath(r.URL.RawPath, port, subPath)
 	basePrefix := fmt.Sprintf("/gateway/dev-preview/%d", port)
 	proxyTarget := &url.URL{
 		Scheme: "http",
@@ -590,40 +673,15 @@ func (p *Proxy) HandleDevPreviewProxy(w http.ResponseWriter, r *http.Request) {
 	rp.FlushInterval = -1
 	origDirector := rp.Director
 	rp.Director = func(req *http.Request) {
-		clientQuery := req.URL.Query()
-		stripSidecarSensitiveQueryParams(clientQuery)
-		clientQuery.Del("mgy_node")
+		cleanRawQuery := stripDevPreviewRawQuery(req.URL.RawQuery, shouldStripTokenVal)
 
 		origDirector(req)
 		req.URL.Path = subPath
-		req.URL.RawPath = ""
-		req.URL.RawQuery = clientQuery.Encode()
+		req.URL.RawPath = subRawPath
+		req.URL.RawQuery = cleanRawQuery
 
-		// Strip gateway auth & internal headers before forwarding to the user's dev server.
-		req.Header.Del("Authorization")
-		req.Header.Del("Proxy-Authorization")
-		req.Header.Del("X-Mgy-Hub-Token")
-		req.Header.Del("X-Mgy-Hub-Forwarded")
-		req.Header.Del("X-Mgy-E2EE-Device")
-		req.Header.Del("X-Codeium-Csrf-Token")
-		for k := range req.Header {
-			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "x-mgy-") || strings.HasPrefix(lk, "x-antigravity-") {
-				req.Header.Del(k)
-			}
-		}
-		// Strip gateway auth/session cookies while preserving the user's own app cookies if any.
-		if cookies := req.Cookies(); len(cookies) > 0 {
-			req.Header.Del("Cookie")
-			for _, c := range cookies {
-				lowerName := strings.ToLower(strings.TrimSpace(c.Name))
-				if lowerName == "csrftoken" || lowerName == "csrf_token" ||
-					strings.HasPrefix(lowerName, "agy_") || strings.HasPrefix(lowerName, "mgy_") {
-					continue
-				}
-				req.AddCookie(c)
-			}
-		}
+		// Strip gateway auth, forwarding/smuggling headers, and gateway cookies before forwarding.
+		stripLoopbackProxySensitiveHeaders(req)
 		if req.Header.Get("Origin") != "" {
 			req.Header.Set("Origin", localOrigin)
 		}
@@ -645,6 +703,12 @@ func (p *Proxy) HandleDevPreviewProxy(w http.ResponseWriter, r *http.Request) {
 		req.Host = localHostHeader
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
+		resp.Header.Del(devPreviewUpstreamSetCookiesHeader)
+		if rootMount {
+			if encodedCookies := encodeSafeUpstreamSetCookies(resp.Header.Values("Set-Cookie")); encodedCookies != "" {
+				resp.Header.Set(devPreviewUpstreamSetCookiesHeader, encodedCookies)
+			}
+		}
 		resp.Header.Del("Set-Cookie")
 		resp.Header.Del("Service-Worker-Allowed")
 		resp.Header.Del("Access-Control-Allow-Origin")
@@ -664,17 +728,24 @@ func (p *Proxy) HandleDevPreviewProxy(w http.ResponseWriter, r *http.Request) {
 			resp.StatusCode >= 200 && resp.StatusCode < 300 &&
 			resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusResetContent {
 			ct := strings.ToLower(resp.Header.Get("Content-Type"))
-			switch {
-			case strings.Contains(ct, "text/html"):
-				injectedShimHash = rewriteDevPreviewHTMLResponse(resp, port, basePrefix)
-			case isDevPreviewJSContentType(ct):
-				rewriteDevPreviewTextBody(resp, func(src string) string {
-					return rewriteDevPreviewJSModuleImports(src, basePrefix)
-				})
-			case strings.Contains(ct, "text/css"):
-				rewriteDevPreviewTextBody(resp, func(src string) string {
-					return rewriteDevPreviewCSSPaths(src, basePrefix)
-				})
+			if rootMount {
+				if strings.Contains(ct, "text/html") {
+					injectedShimHash = rewriteDevPreviewRootMountHTMLResponse(resp, port)
+				}
+			} else {
+				switch {
+				case strings.Contains(ct, "text/html"):
+					injectedShimHash = rewriteDevPreviewHTMLResponse(resp, port, basePrefix)
+				case isDevPreviewJSContentType(ct):
+					rewriteDevPreviewTextBody(resp, func(src string) string {
+						rewritten := rewriteDevPreviewJSModuleImports(src, basePrefix)
+						return rewriteDevPreviewViteCSSInJS(rewritten, basePrefix)
+					})
+				case strings.Contains(ct, "text/css"):
+					rewriteDevPreviewTextBody(resp, func(src string) string {
+						return rewriteDevPreviewCSSPaths(src, basePrefix)
+					})
+				}
 			}
 		}
 
@@ -701,6 +772,186 @@ func (p *Proxy) HandleDevPreviewProxy(w http.ResponseWriter, r *http.Request) {
 		http.Error(rw, msg, http.StatusBadGateway)
 	}
 	rp.ServeHTTP(w, r)
+}
+
+func isDevPreviewRootMountRequest(r *http.Request) bool {
+	return r != nil && strings.EqualFold(strings.TrimSpace(r.Header.Get(devPreviewMountHeader)), "root")
+}
+
+func extractDevPreviewSubRawPath(rawPath string, port int, subPath string) string {
+	if rawPath == "" {
+		return ""
+	}
+	prefix := fmt.Sprintf("/gateway/dev-preview/%d", port)
+	var candidate string
+	switch {
+	case rawPath == prefix:
+		candidate = "/"
+	case strings.HasPrefix(rawPath, prefix+"/"):
+		candidate = rawPath[len(prefix):]
+	default:
+		return ""
+	}
+	if unescaped, err := url.PathUnescape(candidate); err == nil && unescaped == subPath {
+		return candidate
+	}
+	return ""
+}
+
+func isDevPreviewGatewayTokenParam(val string, authenticatedByQueryToken bool, reqBearer, reqCookieToken string) bool {
+	if authenticatedByQueryToken {
+		return true
+	}
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "tok_") ||
+		strings.HasPrefix(trimmed, auth.GuestTokenPrefix) ||
+		strings.HasPrefix(trimmed, "mgy_") ||
+		strings.HasPrefix(trimmed, "mgyr1.") {
+		return true
+	}
+	if adminTok := auth.GetAdminToken(); adminTok != "" && auth.ConstantTimeTokenEquals(trimmed, adminTok) {
+		return true
+	}
+	if reqBearer != "" && auth.ConstantTimeTokenEquals(trimmed, reqBearer) {
+		return true
+	}
+	if reqCookieToken != "" && auth.ConstantTimeTokenEquals(trimmed, reqCookieToken) {
+		return true
+	}
+	return false
+}
+
+// stripDevPreviewRawQuery removes gateway-only parameters (ticket, auth_token, mgy_node, and
+// Multigravity-owned ?token= values) from rawQuery WITHOUT re-sorting or mutating surviving
+// segments. Preserving key order and valueless flags is mandatory for Vite dev servers, whose
+// Vue SFC style requests (?vue&type=style&index=0&scoped=...&lang.css) and asset queries
+// (?raw, ?url, ?worker, ?html-proxy&index=0.js) break if url.Values.Encode() reorders keys or
+// appends '=' after valueless flags.
+func stripDevPreviewRawQuery(rawQuery string, shouldStripToken func(val string) bool) string {
+	if rawQuery == "" {
+		return ""
+	}
+	parts := strings.Split(rawQuery, "&")
+	var kept []string
+	changed := false
+	for i, seg := range parts {
+		rawKey := seg
+		rawVal := ""
+		hasEq := false
+		if eq := strings.IndexByte(seg, '='); eq >= 0 {
+			rawKey = seg[:eq]
+			rawVal = seg[eq+1:]
+			hasEq = true
+		}
+		unescKey, err := url.QueryUnescape(rawKey)
+		if err != nil {
+			unescKey = rawKey
+		}
+		normKey := strings.ToLower(strings.TrimSpace(unescKey))
+		strip := false
+		switch normKey {
+		case "ticket", "auth_token", "mgy_node":
+			strip = true
+		case "token":
+			if hasEq && shouldStripToken != nil {
+				unescVal, vErr := url.QueryUnescape(rawVal)
+				if vErr != nil {
+					unescVal = rawVal
+				}
+				strip = shouldStripToken(unescVal)
+			}
+		}
+		if strip {
+			if !changed {
+				kept = make([]string, 0, len(parts)-1)
+				kept = append(kept, parts[:i]...)
+				changed = true
+			}
+			continue
+		}
+		if changed {
+			kept = append(kept, seg)
+		}
+	}
+	if !changed {
+		return rawQuery
+	}
+	return strings.Join(kept, "&")
+}
+
+func rewriteDevPreviewViteCSSInJS(src, basePrefix string) string {
+	if !strings.Contains(src, "__vite__css") && !strings.Contains(src, "__vite__updateStyle") {
+		return src
+	}
+	return reDevPreviewViteCSSInJSURL.ReplaceAllStringFunc(src, func(m string) string {
+		sub := reDevPreviewViteCSSInJSURL.FindStringSubmatch(m)
+		if len(sub) != 5 {
+			return m
+		}
+		openQuote := sub[2]
+		closeQuote := strings.TrimSpace(strings.TrimSuffix(sub[4], ")"))
+		if openQuote != closeQuote {
+			return m
+		}
+		p := sub[3]
+		if strings.HasPrefix(p, "//") || strings.HasPrefix(p, devPreviewPathPrefix) {
+			return m
+		}
+		return sub[1] + sub[2] + basePrefix + p + sub[4]
+	})
+}
+
+func isReservedDevPreviewCookieName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	if lower == "" {
+		return true
+	}
+	return lower == "csrftoken" ||
+		lower == "csrf_token" ||
+		lower == "__mgy_loopback_sid" ||
+		strings.HasPrefix(lower, "agy_") ||
+		strings.HasPrefix(lower, "mgy_")
+}
+
+func encodeSafeUpstreamSetCookies(values []string) string {
+	if len(values) == 0 {
+		return ""
+	}
+	safe := make([]string, 0, len(values))
+	totalBytes := 0
+	for _, raw := range values {
+		if len(safe) >= devPreviewMaxUpstreamSetCookies {
+			break
+		}
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsAny(trimmed, "\r\n\x00") {
+			continue
+		}
+		eq := strings.IndexByte(trimmed, '=')
+		if eq <= 0 {
+			continue
+		}
+		name := strings.TrimSpace(trimmed[:eq])
+		if isReservedDevPreviewCookieName(name) {
+			continue
+		}
+		if totalBytes+len(trimmed) > devPreviewMaxUpstreamSetCookieLen {
+			break
+		}
+		safe = append(safe, trimmed)
+		totalBytes += len(trimmed)
+	}
+	if len(safe) == 0 {
+		return ""
+	}
+	b, err := json.Marshal(safe)
+	if err != nil {
+		return ""
+	}
+	return string(b)
 }
 
 func isDevPreviewJSContentType(ct string) bool {
@@ -746,8 +997,19 @@ func rewriteDevPreviewLocation(loc string, port int, basePrefix string) string {
 }
 
 func rewriteDevPreviewJSModuleImports(src, basePrefix string) string {
-	return reDevPreviewJSImport.ReplaceAllStringFunc(src, func(m string) string {
+	out := reDevPreviewJSImport.ReplaceAllStringFunc(src, func(m string) string {
 		sub := reDevPreviewJSImport.FindStringSubmatch(m)
+		if len(sub) != 5 || sub[2] != sub[4] {
+			return m
+		}
+		spec := sub[3]
+		if strings.HasPrefix(spec, "//") || strings.HasPrefix(spec, devPreviewPathPrefix) {
+			return m
+		}
+		return sub[1] + sub[2] + basePrefix + spec + sub[4]
+	})
+	return reDevPreviewJSImportTpl.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reDevPreviewJSImportTpl.FindStringSubmatch(m)
 		if len(sub) != 5 || sub[2] != sub[4] {
 			return m
 		}
@@ -793,7 +1055,7 @@ func readAndRewriteResponseBody(resp *http.Response, transform func(body string)
 	if enc != "" && enc != "identity" && enc != "gzip" {
 		return ""
 	}
-	const maxRewriteBytes = 4 << 20
+	const maxRewriteBytes = devPreviewMaxRewriteBytes
 	origBody := resp.Body
 	raw, err := io.ReadAll(io.LimitReader(origBody, maxRewriteBytes+1))
 	if err != nil || len(raw) > maxRewriteBytes {
@@ -868,24 +1130,40 @@ func rewriteDevPreviewHTMLResponse(resp *http.Response, port int, basePrefix str
 		shim := `<script data-mgy-dev-preview-base>` + shimCode + `</script>`
 		sum := sha256.Sum256([]byte(shimCode))
 		shimHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+		return insertDevPreviewHeadShim(htmlStr, shim), shimHash
+	})
+}
 
-		if loc := reSidecarHTMLHeadOpen.FindStringIndex(htmlStr); loc != nil {
-			insertPos := loc[1]
-			scanEnd := insertPos + 512
-			if scanEnd > len(htmlStr) {
-				scanEnd = len(htmlStr)
-			}
-			headPrefix := htmlStr[insertPos:scanEnd]
-			if stopLoc := reSidecarHTMLHeadTagStop.FindStringIndex(headPrefix); stopLoc != nil {
-				headPrefix = headPrefix[:stopLoc[0]]
-			}
-			if metaLoc := reSidecarHTMLMetaCharset.FindStringIndex(headPrefix); metaLoc != nil {
-				insertPos += metaLoc[1]
-			}
-			htmlStr = htmlStr[:insertPos] + shim + htmlStr[insertPos:]
-		} else {
-			htmlStr = shim + htmlStr
+func insertDevPreviewHeadShim(htmlStr, shim string) string {
+	if loc := reSidecarHTMLHeadOpen.FindStringIndex(htmlStr); loc != nil {
+		insertPos := loc[1]
+		scanEnd := insertPos + 512
+		if scanEnd > len(htmlStr) {
+			scanEnd = len(htmlStr)
 		}
-		return htmlStr, shimHash
+		headPrefix := htmlStr[insertPos:scanEnd]
+		if stopLoc := reSidecarHTMLHeadTagStop.FindStringIndex(headPrefix); stopLoc != nil {
+			headPrefix = headPrefix[:stopLoc[0]]
+		}
+		if metaLoc := reSidecarHTMLMetaCharset.FindStringIndex(headPrefix); metaLoc != nil {
+			insertPos += metaLoc[1]
+		}
+		return htmlStr[:insertPos] + shim + htmlStr[insertPos:]
+	}
+	return shim + htmlStr
+}
+
+// rewriteDevPreviewRootMountHTMLResponse serves native loopback-mounted WebViews running directly
+// at http://127.0.0.1:<ephemeral>/. It preserves all HTML/JS/CSS paths and History/Location SPA
+// routing verbatim, injecting only a minimal shim that redirects hardcoded localhost:<port>
+// fetch/XHR/EventSource/WebSocket calls (e.g. Vite directSocketHost) to the active loopback origin.
+func rewriteDevPreviewRootMountHTMLResponse(resp *http.Response, port int) string {
+	return readAndRewriteResponseBody(resp, func(htmlStr string) (string, string) {
+		portStr := strconv.Itoa(port)
+		shimCode := `(function(){var PORT=` + strconv.Quote(portStr) + `;function isLocalDevHost(h,p){var lh=String(h||"").toLowerCase();return (lh==="localhost"||lh==="127.0.0.1"||lh==="[::1]"||lh==="::1")&&String(p||"")===PORT;}function rwHttp(u){if(typeof u!=="string")return u;if(!/^(?:https?:)?\/\//i.test(u.trim()))return u;try{var p=new URL(u,location.href);if((p.protocol==="http:"||p.protocol==="https:")&&isLocalDevHost(p.hostname,p.port)){return location.origin+p.pathname+p.search+p.hash;}}catch(_){}return u;}function rwWs(u){var s=String(u);if(!/^(?:(?:wss?|https?):)?\/\//i.test(s.trim()))return s;try{var p=new URL(s,location.href);if(p.protocol==="http:")p.protocol="ws:";else if(p.protocol==="https:")p.protocol="wss:";if((p.protocol==="ws:"||p.protocol==="wss:")&&isLocalDevHost(p.hostname,p.port)){var proto=location.protocol==="https:"?"wss:":"ws:";return proto+"//"+location.host+p.pathname+p.search+p.hash;}}catch(_){}return s;}if(typeof window.fetch==="function"){var bf=window.fetch.bind(window);window.fetch=function(i,n){var isReq=!!(i&&typeof Request!=="undefined"&&i instanceof Request);var raw=typeof i==="string"?i:(isReq?i.url:(i&&typeof i.href==="string"?i.href:null));if(raw!==null){var nu=rwHttp(raw);if(nu!==raw){if(typeof i==="string")i=nu;else if(isReq)i=new Request(nu,i);else i=nu;}}return bf(i,n);};}if(typeof XMLHttpRequest!=="undefined"){var bo=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u){var a=Array.prototype.slice.call(arguments);var raw=typeof u==="string"?u:(u&&typeof u.href==="string"?u.href:null);if(raw!==null){var nu=rwHttp(raw);if(nu!==raw)a[1]=nu;}return bo.apply(this,a);};}if(typeof EventSource!=="undefined"){var BE=EventSource;var WE=function(u,o){return new BE(rwHttp(String(u)),o);};WE.prototype=BE.prototype;WE.CONNECTING=BE.CONNECTING!==undefined?BE.CONNECTING:0;WE.OPEN=BE.OPEN!==undefined?BE.OPEN:1;WE.CLOSED=BE.CLOSED!==undefined?BE.CLOSED:2;window.EventSource=WE;}if(typeof WebSocket!=="undefined"){var BW=WebSocket;var WW=function(u,pr){var nu=rwWs(u);return pr!==undefined?new BW(nu,pr):new BW(nu);};WW.prototype=BW.prototype;WW.CONNECTING=BW.CONNECTING!==undefined?BW.CONNECTING:0;WW.OPEN=BW.OPEN!==undefined?BW.OPEN:1;WW.CLOSED=BW.CLOSED!==undefined?BW.CLOSED:3;WW.CLOSING=BW.CLOSING!==undefined?BW.CLOSING:2;window.WebSocket=WW;}})();`
+		shim := `<script data-mgy-dev-preview-root>` + shimCode + `</script>`
+		sum := sha256.Sum256([]byte(shimCode))
+		shimHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
+		return insertDevPreviewHeadShim(htmlStr, shim), shimHash
 	})
 }

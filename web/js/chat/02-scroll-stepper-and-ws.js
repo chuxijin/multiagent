@@ -135,6 +135,8 @@ function initScrollListener() {
 
   // 桌面端滚轮上滚：毫秒级中断自动跟底（即便距底不足 120px）
   streamEl.addEventListener("wheel", (e) => {
+    if (e.defaultPrevented || e.shiftKey) return;
+    if (Math.abs(e.deltaX || 0) > Math.abs(e.deltaY || 0) && e.target?.closest?.(".table-wrapper")) return;
     if (Math.abs(e.deltaY) > 2 && chatEntryScrollContext) {
       chatEntryScrollContext.hasUserManuallyScrolled = true;
     }
@@ -428,7 +430,8 @@ function updateChatControls(isRunning, wsUri, hasAction = false) {
     const isImmediateStrategy = typeof LocalQueueManager !== "undefined"
       && typeof LocalQueueManager.isImmediateDeliveryStrategy === "function"
       && LocalQueueManager.isImmediateDeliveryStrategy();
-    const ctrlSig = `${inVoiceCall ? 1 : 0}|${hasContent ? 1 : 0}|${isRunning ? 1 : 0}|${hasQueue ? 1 : 0}|${isImmediateStrategy ? 1 : 0}|${voiceEnabled ? 1 : 0}|${stopGuarded ? 1 : 0}|${activeLang}`;
+    const hasCascade = Boolean(activeCascadeId);
+    const ctrlSig = `${inVoiceCall ? 1 : 0}|${hasContent ? 1 : 0}|${isRunning ? 1 : 0}|${hasQueue ? 1 : 0}|${isImmediateStrategy ? 1 : 0}|${voiceEnabled ? 1 : 0}|${stopGuarded ? 1 : 0}|${hasCascade ? 1 : 0}|${activeLang}`;
     if (!sendBtn.dataset || sendBtn.dataset.ctrlSig !== ctrlSig) {
       if (sendBtn.dataset) sendBtn.dataset.ctrlSig = ctrlSig;
       const iconSend = sendBtn.querySelector(".icon-send");
@@ -460,8 +463,8 @@ function updateChatControls(isRunning, wsUri, hasAction = false) {
         const trFn = typeof t === "function" ? t : (s) => s;
         if (isBusyOrQueued) {
           sendBtn.title = isImmediateStrategy
-            ? trFn("立即发送（长按或 Ctrl/⌘+Enter 加入队列）")
-            : trFn("加入待发送队列（长按或 Ctrl/⌘+Enter 立即发送）");
+            ? trFn("立即发送（长按或 Ctrl/⌘+Shift+Enter 加入队列）")
+            : trFn("加入待发送队列（长按或 Ctrl/⌘+Shift+Enter 立即发送）");
         } else {
           sendBtn.title = trFn("发送");
         }
@@ -520,6 +523,17 @@ function setStepsWindowState(cascadeId, patch) {
 
 // Track cascades that experienced a delta=2 base-length mismatch so reconnect immediately falls back to delta=1.
 const delta2FallbackCascades = new Set();
+const MAX_DELTA2_FALLBACK_CASCADES = 128;
+function markDelta2FallbackCascade(cascadeId) {
+  if (!cascadeId) return;
+  if (delta2FallbackCascades.has(cascadeId)) delta2FallbackCascades.delete(cascadeId);
+  while (delta2FallbackCascades.size >= MAX_DELTA2_FALLBACK_CASCADES) {
+    const oldest = delta2FallbackCascades.values().next().value;
+    if (oldest === undefined) break;
+    delta2FallbackCascades.delete(oldest);
+  }
+  delta2FallbackCascades.add(cascadeId);
+}
 
 function reconstructDelta2Message(prev, incoming) {
   if (!incoming || typeof incoming !== "object") return { ok: true, msg: incoming };
@@ -886,6 +900,8 @@ function updateLoadEarlierStepsBanner(streamEl, cascadeId) {
 
 let chatSyncState = "live"; // "live" | "syncing" | "error" | "retrying"
 let chatJustSyncedTimer = null;
+let chatSyncDimTimer = null;
+const WEB_CACHED_SYNC_DIM_DELAY_MS = 280;
 function setChatSyncPillState(state) {
   const prevState = chatSyncState;
   const activeSend = Boolean(
@@ -900,9 +916,24 @@ function setChatSyncPillState(state) {
   chatSyncState = state;
   const pill = document.getElementById("chat-sync-pill");
   const streamEl = document.getElementById("messages-stream");
+  if (chatSyncDimTimer) {
+    clearTimeout(chatSyncDimTimer);
+    chatSyncDimTimer = null;
+  }
   if (streamEl) {
     const dimCached = !activeSend && (state === "syncing" || state === "retrying") && Boolean(streamEl.querySelector(".message-row"));
-    streamEl.classList.toggle("is-syncing-cached", dimCached);
+    if (dimCached) {
+      if (!streamEl.classList.contains("is-syncing-cached")) {
+        chatSyncDimTimer = setTimeout(() => {
+          chatSyncDimTimer = null;
+          if ((chatSyncState === "syncing" || chatSyncState === "retrying") && streamEl.querySelector(".message-row")) {
+            streamEl.classList.add("is-syncing-cached");
+          }
+        }, WEB_CACHED_SYNC_DIM_DELAY_MS);
+      }
+    } else {
+      streamEl.classList.remove("is-syncing-cached");
+    }
   }
   if (state === "live" && (prevState === "syncing" || prevState === "retrying") && streamEl && streamEl.querySelector(".message-row")) {
     const ctx = chatEntryScrollContext;
@@ -1109,18 +1140,37 @@ async function connectStreamWs(cascadeId, opts = {}) {
         }
 
         if (data.type === "noop") {
+          if (typeof cancelStaleCacheRevealTimer === "function") cancelStaleCacheRevealTimer();
+          if (typeof chatEntryScrollContext === "object" && chatEntryScrollContext && chatEntryScrollContext.cascadeId === cascadeId) {
+            chatEntryScrollContext.isCacheKnownStale = false;
+          }
           setChatSyncPillState("live");
           if (typeof data.rev === "number" && data.rev > 0) {
             saveStreamResumeState(cascadeId, data.rev, ws.__steps, ws.__messages);
           }
+          const noopStreamEl = document.getElementById("messages-stream");
+          if (noopStreamEl && !noopStreamEl.querySelector(".message-row")) {
+            const cachedSteps = ws.__steps || (typeof getSessionStepsCache === "function" ? getSessionStepsCache(cascadeId)?.steps : null);
+            if (Array.isArray(cachedSteps) && cachedSteps.length > 0) {
+              const noopRunning = typeof isCascadeRunning === "function" ? isCascadeRunning(cascadeId) : false;
+              renderMessages(cachedSteps, noopRunning);
+            }
+          }
+          if (typeof ScheduledQueueManager !== "undefined" && !ScheduledQueueManager.hasSyncedCascade?.(cascadeId)) {
+            ScheduledQueueManager.fetchFromServer?.(cascadeId);
+          }
           return;
+        }
+        if (typeof cancelStaleCacheRevealTimer === "function") cancelStaleCacheRevealTimer();
+        if (typeof chatEntryScrollContext === "object" && chatEntryScrollContext && chatEntryScrollContext.cascadeId === cascadeId) {
+          chatEntryScrollContext.isCacheKnownStale = false;
         }
         setChatSyncPillState("live");
 
         if (!applyStreamDelta(ws, data)) {
           // Baseline mismatch: clear cached rev, fall back to delta=1 if delta=2 append drifted, and reconnect for a fresh "init".
           if (ws.__delta2Mismatch) {
-            delta2FallbackCascades.add(cascadeId);
+            markDelta2FallbackCascade(cascadeId);
           }
           console.warn("[WS] Delta baseline mismatch, resyncing");
           streamResumeCache.delete(cascadeId);
@@ -1179,7 +1229,7 @@ async function connectStreamWs(cascadeId, opts = {}) {
         }
 
         if (data.isScheduledTask) {
-          scheduledTaskCascadeMap.set(cascadeId, true);
+          markScheduledTaskCascade(cascadeId);
           if (currentTrajectories[cascadeId]) {
             currentTrajectories[cascadeId].isScheduledTask = true;
           }
@@ -1206,6 +1256,9 @@ async function connectStreamWs(cascadeId, opts = {}) {
           LocalQueueManager.syncFromServer(data.queuedMessages, data.steps || data.messages);
         } else if (data.steps) {
           LocalQueueManager.syncFromServer(null, data.steps);
+        }
+        if (typeof ScheduledQueueManager !== "undefined") {
+          ScheduledQueueManager.syncFromServer(cascadeId, data.scheduledMessages || []);
         }
 
         RunningTasksManager.syncFromServer(data.runningTasks);
@@ -1354,6 +1407,10 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
     if (isBackgroundPoll && activeWs && activeWs.readyState === WebSocket.OPEN && activeWs.__cascadeId === cascadeId && activeWs.__steps) {
       return;
     }
+    if (typeof cancelStaleCacheRevealTimer === "function") cancelStaleCacheRevealTimer();
+    if (typeof chatEntryScrollContext === "object" && chatEntryScrollContext && chatEntryScrollContext.cascadeId === cascadeId) {
+      chatEntryScrollContext.isCacheKnownStale = false;
+    }
     setChatSyncPillState("live");
     const traj = data.trajectory || {};
     const steps = traj.steps || [];
@@ -1371,7 +1428,7 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
       const scCfg = trajSidecar.config || {};
       const hasWebUi = Boolean(scCfg.hasWebUi || scCfg.has_web_ui || scCfg.uiConfig || scCfg.ui_config);
       if (scId && !hasWebUi && !scId.includes("/")) {
-        scheduledTaskCascadeMap.set(cascadeId, true);
+        markScheduledTaskCascade(cascadeId);
         if (currentTrajectories[cascadeId]) {
           currentTrajectories[cascadeId].isScheduledTask = true;
         }
@@ -1394,6 +1451,7 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
     updateChatControls(isRunning, wsUri);
     window.V233?.checkWorkspaceTrust?.(cascadeId, wsUri);
     LocalQueueManager.init(cascadeId);
+    if (typeof ScheduledQueueManager !== "undefined") ScheduledQueueManager.init(cascadeId);
     RunningTasksManager.init(cascadeId);
     renderMessages(steps, isRunning);
 
@@ -1408,7 +1466,7 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
           if (info && activeCascadeId === cascadeId && reqSeq === loadChatSeq && wsStreamSyncGen === metaWsGen) {
             if (info.isScheduledTask) {
               const wasScheduled = isCascadeScheduledTask(cascadeId);
-              scheduledTaskCascadeMap.set(cascadeId, true);
+              markScheduledTaskCascade(cascadeId);
               if (currentTrajectories[cascadeId]) {
                 currentTrajectories[cascadeId].isScheduledTask = true;
               }
@@ -1441,6 +1499,9 @@ async function loadChat(cascadeId, isBackgroundPoll = false) {
               LocalQueueManager.syncFromServer(info.queuedMessages, info.messages || info.steps);
             } else if (info.messages) {
               LocalQueueManager.syncFromServer(null, info.messages);
+            }
+            if (typeof ScheduledQueueManager !== "undefined") {
+              ScheduledQueueManager.syncFromServer(cascadeId, info.scheduledMessages || []);
             }
             RunningTasksManager.syncFromServer(info.runningTasks);
             if (window.CIRunsManager?.syncFromServer) window.CIRunsManager.syncFromServer(cascadeId, info.ciRuns || []);

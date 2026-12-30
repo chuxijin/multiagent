@@ -9,6 +9,11 @@ import (
 	"antigravity-mobile/internal/proxy"
 )
 
+var (
+	maxDeferredEscalationRetries = 3
+	deferredEscalationRetryDelay = 15 * time.Second
+)
+
 type deferredApproval struct {
 	dedupKey     string
 	cascadeID    string
@@ -17,6 +22,7 @@ type deferredApproval struct {
 	suppressedAt time.Time
 	dueAt        time.Time
 	reason       string
+	retryCount   int
 	timer        *time.Timer
 }
 
@@ -258,11 +264,15 @@ func (n *Notifier) isApprovalDeferredOrInFlight(dedupKey string) bool {
 	return deferred || inflight
 }
 
-func (n *Notifier) claimApprovalDispatch(dedupKey string) (func(), bool) {
+func (n *Notifier) claimApprovalDispatch(dedupKey, cascadeID, approvalKey string) (func(), bool) {
 	if n == nil || dedupKey == "" {
 		return func() {}, true
 	}
 	n.deferredMu.Lock()
+	if n.deferredClosed {
+		n.deferredMu.Unlock()
+		return nil, false
+	}
 	if n.dedup.IsNotified(dedupKey, 2*time.Hour) {
 		n.deferredMu.Unlock()
 		return nil, false
@@ -278,12 +288,23 @@ func (n *Notifier) claimApprovalDispatch(dedupKey string) (func(), bool) {
 	if n.inFlightApprovals == nil {
 		n.inFlightApprovals = make(map[string]struct{})
 	}
+	if n.inFlightDeferredMeta == nil {
+		n.inFlightDeferredMeta = make(map[string]*deferredApproval)
+	}
 	n.inFlightApprovals[dedupKey] = struct{}{}
+	n.inFlightDeferredMeta[dedupKey] = &deferredApproval{
+		dedupKey:    dedupKey,
+		cascadeID:   cascadeID,
+		approvalKey: approvalKey,
+	}
+	delete(n.cancelledInFlight, dedupKey)
 	n.deferredMu.Unlock()
 
 	return func() {
 		n.deferredMu.Lock()
 		delete(n.inFlightApprovals, dedupKey)
+		delete(n.inFlightDeferredMeta, dedupKey)
+		delete(n.cancelledInFlight, dedupKey)
 		n.deferredMu.Unlock()
 	}, true
 }
@@ -337,15 +358,28 @@ func (n *Notifier) clearEscalatedApproval(cascadeID string) {
 // dispatchApprovalPush handles NotifyAction and NotifyProceed with desktop foreground awareness
 // and delayed fallback push escalation.
 func (n *Notifier) dispatchApprovalPush(dedupKey, cascadeID, approvalKey string, payload PushPayload) error {
-	releaseClaim, claimed := n.claimApprovalDispatch(dedupKey)
+	releaseClaim, claimed := n.claimApprovalDispatch(dedupKey, cascadeID, approvalKey)
 	if !claimed {
 		return nil
 	}
-	defer releaseClaim()
+	claimReleased := false
+	defer func() {
+		if !claimReleased {
+			releaseClaim()
+		}
+	}()
 
 	decision := n.evaluateApprovalDesktopSuppressionForCascade(false, cascadeID)
 	if !decision.suppressed {
-		if !n.dedup.TryNotify(dedupKey, 2*time.Hour) {
+		n.deferredMu.Lock()
+		_, cancelled := n.cancelledInFlight[dedupKey]
+		if n.deferredClosed || cancelled {
+			n.deferredMu.Unlock()
+			return nil
+		}
+		ok := n.dedup.TryNotify(dedupKey, 2*time.Hour)
+		n.deferredMu.Unlock()
+		if !ok {
 			return nil
 		}
 		if err := n.sendToAllWithOptions(context.Background(), payload, sendDispatchOptions{skipDesktopMute: true}); err != nil {
@@ -360,7 +394,15 @@ func (n *Notifier) dispatchApprovalPush(dedupKey, cascadeID, approvalKey string,
 
 	// delaySec == 0 -> permanent mute while desktop active (no delayed fallback push).
 	if delaySec == 0 {
-		if !n.dedup.TryNotify(dedupKey, 2*time.Hour) {
+		n.deferredMu.Lock()
+		_, cancelled := n.cancelledInFlight[dedupKey]
+		if n.deferredClosed || cancelled {
+			n.deferredMu.Unlock()
+			return nil
+		}
+		ok := n.dedup.TryNotify(dedupKey, 2*time.Hour)
+		n.deferredMu.Unlock()
+		if !ok {
 			return nil
 		}
 		slog.Info(
@@ -391,7 +433,8 @@ func (n *Notifier) dispatchApprovalPush(dedupKey, cascadeID, approvalKey string,
 	}
 
 	n.deferredMu.Lock()
-	if n.dedup.IsNotified(dedupKey, 2*time.Hour) {
+	_, cancelled := n.cancelledInFlight[dedupKey]
+	if n.deferredClosed || cancelled || n.dedup.IsNotified(dedupKey, 2*time.Hour) {
 		n.deferredMu.Unlock()
 		return nil
 	}
@@ -405,6 +448,10 @@ func (n *Notifier) dispatchApprovalPush(dedupKey, cascadeID, approvalKey string,
 	entry.timer = time.AfterFunc(delay, func() {
 		n.fireDeferredApproval(dedupKey, "timeout")
 	})
+	delete(n.inFlightApprovals, dedupKey)
+	delete(n.inFlightDeferredMeta, dedupKey)
+	delete(n.cancelledInFlight, dedupKey)
+	claimReleased = true
 	n.deferredApprovals[dedupKey] = entry
 	n.deferredMu.Unlock()
 
@@ -458,7 +505,7 @@ func (n *Notifier) fireDeferredApproval(dedupKey, trigger string) {
 		n.deferredMu.Unlock()
 	}()
 
-	if !n.IsEnabled() || proxy.IsCascadeMuted(entry.cascadeID) {
+	if !n.IsEnabled() || !n.AlertPreferences().TaskApproval || proxy.IsCascadeMuted(entry.cascadeID) {
 		return
 	}
 
@@ -488,7 +535,6 @@ func (n *Notifier) fireDeferredApproval(dedupKey, trigger string) {
 		return
 	}
 
-	n.markApprovalEscalated(entry.cascadeID)
 	slog.Info(
 		"[Notifier] 🔔 Escalating deferred approval push to mobile",
 		"trigger", trigger,
@@ -503,9 +549,41 @@ func (n *Notifier) fireDeferredApproval(dedupKey, trigger string) {
 		skipSideChannels: true,
 	}); err != nil {
 		n.dedup.Remove(dedupKey)
-		slog.Warn("[Notifier] Escalated deferred approval push failed", "cascade_id", shortID(entry.cascadeID), "err", err)
+		slog.Warn("[Notifier] Escalated deferred approval push failed", "cascade_id", shortID(entry.cascadeID), "retry", entry.retryCount, "err", err)
+		if entry.retryCount < maxDeferredEscalationRetries {
+			delay := deferredEscalationRetryDelay
+			if delay <= 0 {
+				delay = 15 * time.Second
+			}
+			n.deferredMu.Lock()
+			_, cancelledNow := n.cancelledInFlight[dedupKey]
+			if !n.deferredClosed && !cancelledNow {
+				if n.deferredApprovals == nil {
+					n.deferredApprovals = make(map[string]*deferredApproval)
+				}
+				if _, exists := n.deferredApprovals[dedupKey]; !exists {
+					retryEntry := &deferredApproval{
+						dedupKey:     entry.dedupKey,
+						cascadeID:    entry.cascadeID,
+						approvalKey:  entry.approvalKey,
+						payload:      entry.payload,
+						suppressedAt: entry.suppressedAt,
+						dueAt:        n.now().Add(delay),
+						reason:       entry.reason,
+						retryCount:   entry.retryCount + 1,
+					}
+					retryEntry.timer = time.AfterFunc(delay, func() {
+						n.fireDeferredApproval(dedupKey, "retry")
+					})
+					n.deferredApprovals[dedupKey] = retryEntry
+				}
+			}
+			n.deferredMu.Unlock()
+		}
 		return
 	}
+
+	n.markApprovalEscalated(entry.cascadeID)
 
 	if details != nil && n.HasLiveActivityTargets() {
 		n.EmitLiveUpdate(details)
@@ -525,16 +603,28 @@ func (n *Notifier) CheckDeferredApprovals() {
 		return
 	}
 	type candidate struct {
-		dedupKey string
-		dueAt    time.Time
+		dedupKey   string
+		dueAt      time.Time
+		retryCount int
 	}
 	items := make([]candidate, 0, len(n.deferredApprovals))
 	for k, e := range n.deferredApprovals {
-		items = append(items, candidate{dedupKey: k, dueAt: e.dueAt})
+		items = append(items, candidate{dedupKey: k, dueAt: e.dueAt, retryCount: e.retryCount})
 	}
 	n.deferredMu.Unlock()
 
 	prefs := n.AlertPreferences()
+	if !prefs.TaskApproval {
+		n.deferredMu.Lock()
+		for k, e := range n.deferredApprovals {
+			if e.timer != nil {
+				e.timer.Stop()
+			}
+			delete(n.deferredApprovals, k)
+		}
+		n.deferredMu.Unlock()
+		return
+	}
 	now := n.now()
 
 	// Determine whether desktop suppression still holds right now.
@@ -565,7 +655,14 @@ func (n *Notifier) CheckDeferredApprovals() {
 
 	for _, item := range items {
 		trigger := wakeTrigger
-		if trigger == "" && !item.dueAt.IsZero() && !now.Before(item.dueAt) {
+		if item.retryCount > 0 {
+			// Entries already in escalation-retry backoff must wait for their retry deadline
+			// rather than tight-looping on every watcher tick while desktop remains away.
+			trigger = ""
+			if !item.dueAt.IsZero() && !now.Before(item.dueAt) {
+				trigger = "retry"
+			}
+		} else if trigger == "" && !item.dueAt.IsZero() && !now.Before(item.dueAt) {
 			trigger = "timeout"
 		}
 		if trigger != "" {
@@ -660,12 +757,23 @@ func (n *Notifier) cancelDeferredApprovalsForCascade(cascadeID, dismissKey strin
 	return cancelled, !broad && cancelled > 0 && allUnpushed
 }
 
+// reopenDeferredApprovals re-enables deferred approval dispatch when a Watcher is restarted.
+func (n *Notifier) reopenDeferredApprovals() {
+	if n == nil {
+		return
+	}
+	n.deferredMu.Lock()
+	n.deferredClosed = false
+	n.deferredMu.Unlock()
+}
+
 // CloseDeferredApprovals stops all active deferred approval timers cleanly (e.g. on gateway shutdown).
 func (n *Notifier) CloseDeferredApprovals() {
 	if n == nil {
 		return
 	}
 	n.deferredMu.Lock()
+	n.deferredClosed = true
 	for dk, entry := range n.deferredApprovals {
 		if entry.timer != nil {
 			entry.timer.Stop()
@@ -679,6 +787,9 @@ func (n *Notifier) CloseDeferredApprovals() {
 		n.cancelledInFlight[dk] = struct{}{}
 	}
 	n.deferredMu.Unlock()
+	if la := n.LiveActivity(); la != nil {
+		la.StopRetainedTimers()
+	}
 }
 
 // CleanupDeferredState prunes aged escalated-approval markers and expired deferred entries.

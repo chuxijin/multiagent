@@ -210,7 +210,7 @@ public final class AppSettings {
 
     /// Guard flag set during atomic gateway profile switches so intermediate property assignments
     /// do not recursively write back or trigger redundant route-change broadcasts.
-    private var isApplyingGatewayProfile: Bool = false
+    @ObservationIgnored private var isApplyingGatewayProfile: Bool = false
 
     private func mirrorToActiveGatewayProfileIfNeeded() {
         guard !isApplyingGatewayProfile, !isDemoMode else { return }
@@ -257,14 +257,32 @@ public final class AppSettings {
 
     public enum ConversationSortOrder: String, CaseIterable, Identifiable, Sendable {
         case recent = "recent"
+        case lastPrompt = "last_prompt"
         case created = "created"
 
         public var id: String { rawValue }
 
         public var displayName: String {
             switch self {
-            case .recent: return String(localized: "最近活跃")
-            case .created: return String(localized: "创建时间")
+            case .recent: return String(localized: "最近更新")
+            case .lastPrompt: return String(localized: "最近提问")
+            case .created: return String(localized: "手动排序")
+            }
+        }
+
+        public var shortDisplayName: String {
+            switch self {
+            case .recent: return String(localized: "sort.short.updated", defaultValue: "更新")
+            case .lastPrompt: return String(localized: "sort.short.prompt", defaultValue: "提问")
+            case .created: return String(localized: "sort.short.manual", defaultValue: "手动")
+            }
+        }
+
+        public var iconName: String {
+            switch self {
+            case .recent: return "clock.arrow.circlepath"
+            case .lastPrompt: return "text.bubble"
+            case .created: return "arrow.up.arrow.down"
             }
         }
     }
@@ -511,14 +529,27 @@ public final class AppSettings {
 
     public enum ConversationListOrder: String, Hashable, Sendable {
         case recentActivity
+        case lastPrompt
         case creationTime
     }
 
     /// Unified compatibility bridge over upstream `conversationSortOrder` so both Settings,
-    /// gear long-press toggle, and manual folder drag-reorder stay in complete sync.
+    /// toolbar menus, and manual folder drag-reorder stay in complete sync.
     public var conversationListOrder: ConversationListOrder {
-        get { conversationSortOrder == .created ? .creationTime : .recentActivity }
-        set { conversationSortOrder = (newValue == .creationTime) ? .created : .recent }
+        get {
+            switch conversationSortOrder {
+            case .created: return .creationTime
+            case .lastPrompt: return .lastPrompt
+            case .recent: return .recentActivity
+            }
+        }
+        set {
+            switch newValue {
+            case .creationTime: conversationSortOrder = .created
+            case .lastPrompt: conversationSortOrder = .lastPrompt
+            case .recentActivity: conversationSortOrder = .recent
+            }
+        }
     }
 
     public enum ConversationGroupBy: String, CaseIterable, Identifiable, Sendable {
@@ -556,6 +587,7 @@ public final class AppSettings {
     private let groupConversationsByWorkspaceKey = "antigravity.group_conversations_by_workspace"
     private let sortProjectFoldersByRecentActivityKey = "antigravity.sort_project_folders_by_recent_activity"
     private let showHomeStatusFilterBarKey = "antigravity.show_home_status_filter_bar"
+    private let duoNotificationTapBehaviorKey = "antigravity.duo_notification_tap_behavior"
     private let showConversationBranchBadgeKey = "antigravity.show_conversation_branch_badge"
     private let cardIconWorkspaceFilterEnabledKey = "antigravity.card_icon_workspace_filter_enabled"
     private let showActiveHostAsHomeTitleKey = "antigravity.show_active_host_as_home_title"
@@ -629,6 +661,13 @@ public final class AppSettings {
         }
     }
 
+    /// iPhone Duo 点击系统推送通知的跳转目标（直达对应会话 / 打开通知中心；默认直达对应会话）
+    public var duoNotificationTapBehavior: DuoNotificationTapBehavior {
+        didSet {
+            UserDefaults.standard.set(duoNotificationTapBehavior.rawValue, forKey: duoNotificationTapBehaviorKey)
+        }
+    }
+
     /// 首页会话卡片 Git 分支标签（如 main；本机偏好，默认关闭）
     public var showConversationBranchBadge: Bool {
         didSet {
@@ -643,7 +682,7 @@ public final class AppSettings {
         }
     }
 
-    /// 多主机首页大标题显示当前活跃主机名（本机偏好，默认关闭；仅在已配对 ≥ 2 台主机且非演示模式时生效）
+    /// 首页大标题显示当前主机名（本机偏好，默认关闭；开启后首页大标题直接显示当前已连接主机名称）
     public var showActiveHostAsHomeTitle: Bool {
         didSet {
             UserDefaults.standard.set(showActiveHostAsHomeTitle, forKey: showActiveHostAsHomeTitleKey)
@@ -764,11 +803,48 @@ public final class AppSettings {
 
     public enum FontSizeScale: String, CaseIterable, Identifiable, Sendable {
         case compact = "compact"
+        case scale95 = "scale95"
         case standard = "standard"
+        case scale105 = "scale105"
+        case scale110 = "scale110"
         case comfortable = "comfortable"
+        case scale120 = "scale120"
+        case scale125 = "scale125"
         case large = "large"
 
         public var id: String { rawValue }
+
+        public var percent: Int {
+            switch self {
+            case .compact: return 90
+            case .scale95: return 95
+            case .standard: return 100
+            case .scale105: return 105
+            case .scale110: return 110
+            case .comfortable: return 115
+            case .scale120: return 120
+            case .scale125: return 125
+            case .large: return 130
+            }
+        }
+
+        public var stepIndex: Int {
+            Self.allCases.firstIndex(of: self) ?? 2
+        }
+
+        public static func from(stepIndex: Int) -> FontSizeScale {
+            let cases = Self.allCases
+            let clamped = max(0, min(cases.count - 1, stepIndex))
+            return cases[clamped]
+        }
+
+        public static func fromPersisted(_ raw: String?) -> FontSizeScale {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+                return .standard
+            }
+            if trimmed == "default" { return .standard }
+            return FontSizeScale(rawValue: trimmed) ?? .standard
+        }
 
         public var displayName: String {
             switch self {
@@ -776,38 +852,44 @@ public final class AppSettings {
             case .standard: return String(localized: "标准 (100%)")
             case .comfortable: return String(localized: "舒适 (115%)")
             case .large: return String(localized: "大号 (130%)")
+            case .scale95, .scale105, .scale110, .scale120, .scale125:
+                return "\(percent)%"
             }
         }
 
         public var bodyScale: CGFloat {
-            switch self {
-            case .compact: return 0.90
-            case .standard: return 1.00
-            case .comfortable: return 1.15
-            case .large: return 1.30
-            }
+            CGFloat(percent) / 100.0
         }
 
         public var codeScale: CGFloat {
             switch self {
             case .compact: return 0.88
+            case .scale95: return 0.94
             case .standard: return 1.00
+            case .scale105: return 1.04
+            case .scale110: return 1.08
             case .comfortable: return 1.12
+            case .scale120: return 1.16
+            case .scale125: return 1.20
             case .large: return 1.24
             }
         }
     }
     
+    public nonisolated static func normalizedGatewayPlatform(_ raw: String?) -> String? {
+        ConnectionRoutePolicy.normalizedGatewayPlatform(raw)
+    }
+
+    public func updateGatewayPlatformIfChanged(_ raw: String?) {
+        guard let normalized = Self.normalizedGatewayPlatform(raw) else { return }
+        if gatewayPlatform != normalized {
+            gatewayPlatform = normalized
+        }
+    }
+
     public var gatewayPlatform: String? {
         didSet {
-            if let val = gatewayPlatform?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
-                let normalized: String
-                switch val {
-                case "darwin", "macos", "mac": normalized = "darwin"
-                case "windows", "win": normalized = "windows"
-                case "linux": normalized = "linux"
-                default: normalized = val
-                }
+            if let normalized = Self.normalizedGatewayPlatform(gatewayPlatform) {
                 UserDefaults.standard.set(normalized, forKey: gatewayPlatformKey)
             } else {
                 UserDefaults.standard.removeObject(forKey: gatewayPlatformKey)
@@ -817,10 +899,10 @@ public final class AppSettings {
     }
 
     public var gatewayPlatformDisplayName: String {
-        switch gatewayPlatform?.lowercased() {
-        case "windows", "win":
+        switch Self.normalizedGatewayPlatform(gatewayPlatform) {
+        case "windows":
             return String(localized: "Windows 网关")
-        case "darwin", "macos", "mac":
+        case "darwin":
             return String(localized: "Mac 网关")
         case "linux":
             return String(localized: "Linux 网关")
@@ -1044,7 +1126,7 @@ public final class AppSettings {
         }
     }
 
-    /// 是否开启渐进式独立语音输入按钮（微信按住说话模式，挂载于「实时语音对话」下方，默认关闭）
+    /// 是否开启独立语音输入按钮（按住说话长条模式，挂载于「实时语音对话」下方，默认开启；严格受父开关 `enableVoiceMode` 约束）
     public var enableWeChatHoldToTalk: Bool {
         didSet {
             UserDefaults.standard.set(enableWeChatHoldToTalk, forKey: enableWeChatHoldToTalkKey)
@@ -2161,7 +2243,8 @@ public final class AppSettings {
         if self.customServerURL != profile.customServerURL { self.customServerURL = profile.customServerURL }
         let nextActiveURL = profile.activeServerURL ?? (profile.rawServerURL.isEmpty ? nil : profile.rawServerURL)
         if self.activeServerURL != nextActiveURL { self.activeServerURL = nextActiveURL }
-        if self.gatewayPlatform != profile.platform { self.gatewayPlatform = profile.platform }
+        let normalizedProfilePlatform = Self.normalizedGatewayPlatform(profile.platform)
+        if self.gatewayPlatform != normalizedProfilePlatform { self.gatewayPlatform = normalizedProfilePlatform }
         if self.workspaceNotes != profile.workspaceNotes { self.workspaceNotes = profile.workspaceNotes }
         if self.cachedPermissionPreset != profile.cachedPermissionPreset { self.cachedPermissionPreset = profile.cachedPermissionPreset }
         if self.lastRemoteUIPrefsUpdatedAtMs != 0 { self.lastRemoteUIPrefsUpdatedAtMs = 0 }
@@ -2322,6 +2405,19 @@ public final class AppSettings {
         let cfId = cfOrigin != nil ? cfAccessClientId : nil
         let cfSecret = cfOrigin != nil ? cfAccessClientSecret : nil
         let hasValidCF = (cfOrigin != nil && cfId != nil && cfSecret != nil)
+        let activeGwId = isDemoMode ? nil : (GatewayRuntimeState.shared.activeGatewayId ?? GatewayRuntimeState.shared.activeProfileId)
+        let hostSummaries: [WidgetGatewayHostSummary] = isDemoMode ? [] : GatewayRuntimeState.shared.allProfilesSnapshot()
+            .sorted { $0.createdAt < $1.createdAt }
+            .map { profile in
+                let resolvedGw = profile.gatewayId?.trimmingCharacters(in: .whitespacesAndNewlines)
+                return WidgetGatewayHostSummary(
+                    id: profile.id,
+                    gatewayId: (resolvedGw?.isEmpty == false ? resolvedGw! : profile.id),
+                    displayName: profile.resolvedDisplayName,
+                    platform: profile.platform,
+                    isActive: profile.id == GatewayRuntimeState.shared.activeProfileId
+                )
+            }
         let config = QuotaWidgetEndpointConfig(
             candidateBaseURLs: urls,
             deviceToken: isDemoMode ? nil : deviceToken,
@@ -2336,7 +2432,8 @@ public final class AppSettings {
             paceCursorEnabled: shouldShowWeeklyPaceCursor,
             isEmailMasked: isEmailMasked,
             isDemoMode: isDemoMode,
-            isPaired: isPaired
+            isPaired: isPaired,
+            activeGatewayId: activeGwId
         )
         let demoMode = isDemoMode
         let syncGeneration = Self.widgetSyncGenerationLock.withLock { gen -> UInt64 in
@@ -2346,6 +2443,7 @@ public final class AppSettings {
         Self.widgetSyncQueue.async {
             guard Self.widgetSyncGenerationLock.withLock({ $0 }) == syncGeneration else { return }
             QuotaWidgetStore.shared.saveConfig(config)
+            QuotaWidgetStore.shared.saveGatewayHosts(hostSummaries)
             if demoMode {
                 let now = Date()
                 QuotaWidgetStore.shared.saveSnapshot(QuotaWidgetSnapshot.demoPlaceholder(now: now))
@@ -2498,7 +2596,11 @@ public final class AppSettings {
         self.activeModel = savedModel
         
         self.enableVoiceMode = UserDefaults.standard.bool(forKey: enableVoiceModeKey)
-        self.enableWeChatHoldToTalk = UserDefaults.standard.bool(forKey: enableWeChatHoldToTalkKey)
+        if UserDefaults.standard.object(forKey: enableWeChatHoldToTalkKey) == nil {
+            self.enableWeChatHoldToTalk = true
+        } else {
+            self.enableWeChatHoldToTalk = UserDefaults.standard.bool(forKey: enableWeChatHoldToTalkKey)
+        }
         self.suggestedReplyTapToSend = UserDefaults.standard.bool(forKey: suggestedReplyTapToSendKey)
         self.dictationHoldToTalkAutoSend = UserDefaults.standard.bool(forKey: dictationHoldToTalkAutoSendKey)
         self.wechatVoiceBarActive = UserDefaults.standard.bool(forKey: wechatVoiceBarActiveKey)
@@ -2534,8 +2636,8 @@ public final class AppSettings {
         self.shareCardSkinID = UserDefaults.standard.string(forKey: shareCardSkinKey) ?? "auto"
         self.displayCurrency = DisplayCurrencyFormatter.normalize(UserDefaults.standard.string(forKey: displayCurrencyKey))
         self.tokenHistoryChartType = UserDefaults.standard.string(forKey: tokenHistoryChartKey) ?? ""
-        let savedScale = UserDefaults.standard.string(forKey: fontSizeScaleKey) ?? "standard"
-        self.fontSizeScale = FontSizeScale(rawValue: savedScale) ?? .standard
+        let savedScale = UserDefaults.standard.string(forKey: fontSizeScaleKey)
+        self.fontSizeScale = FontSizeScale.fromPersisted(savedScale)
         let savedSortOrder = UserDefaults.standard.string(forKey: conversationSortOrderKey) ?? ConversationSortOrder.recent.rawValue
         self.conversationSortOrder = ConversationSortOrder(rawValue: savedSortOrder) ?? .recent
         let defaults = UserDefaults.standard
@@ -2567,7 +2669,7 @@ public final class AppSettings {
         self.showAlwaysContextMeter = defaults.object(forKey: showAlwaysContextMeterKey) == nil
             ? true
             : defaults.bool(forKey: showAlwaysContextMeterKey)
-        self.gatewayPlatform = UserDefaults.standard.string(forKey: gatewayPlatformKey)
+        self.gatewayPlatform = Self.normalizedGatewayPlatform(UserDefaults.standard.string(forKey: gatewayPlatformKey))
         self.workspaceNotes = (UserDefaults.standard.dictionary(forKey: workspaceNotesKey) as? [String: String]) ?? [:]
         self.cachedPermissionPreset = UserDefaults.standard.string(forKey: cachedPermissionPresetKey) ?? "strict"
         self.showInputBarPermissionChip = UserDefaults.standard.bool(forKey: showInputBarPermissionChipKey)
@@ -2620,8 +2722,13 @@ public final class AppSettings {
             self.conversationGroupBy = savedGroupedBool ? savedLastActiveGroupBy : .none
             self.groupConversationsByWorkspace = savedGroupedBool
         }
-        self.sortProjectFoldersByRecentActivity = defaults.bool(forKey: sortProjectFoldersByRecentActivityKey)
+        if defaults.object(forKey: sortProjectFoldersByRecentActivityKey) == nil {
+            self.sortProjectFoldersByRecentActivity = true
+        } else {
+            self.sortProjectFoldersByRecentActivity = defaults.bool(forKey: sortProjectFoldersByRecentActivityKey)
+        }
         self.showHomeStatusFilterBar = defaults.bool(forKey: showHomeStatusFilterBarKey)
+        self.duoNotificationTapBehavior = DuoNotificationTapBehavior.normalized(defaults.string(forKey: duoNotificationTapBehaviorKey))
         self.showConversationBranchBadge = defaults.bool(forKey: showConversationBranchBadgeKey)
         if defaults.object(forKey: cardIconWorkspaceFilterEnabledKey) == nil {
             self.cardIconWorkspaceFilterEnabled = true

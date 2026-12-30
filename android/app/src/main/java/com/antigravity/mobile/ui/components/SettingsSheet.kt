@@ -21,7 +21,8 @@ import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -51,6 +52,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.Layout
 import androidx.compose.ui.layout.layoutId
@@ -204,7 +206,18 @@ fun SettingsSheet(
     var showClearCacheAlert by remember { mutableStateOf(false) }
     var showMcpSkillsSheet by remember { mutableStateOf(false) }
     var showLicensesDialog by remember { mutableStateOf(false) }
-    var alertPrefs by remember { mutableStateOf(ApiClient.AlertPreferencesPayload()) }
+    var alertPrefs by remember {
+        mutableStateOf(
+            if (!prefs.isPaired() || DemoGateway.isEnabled) {
+                ApiClient.AlertPreferencesPayload(
+                    supportsTaskApproval = true,
+                    supportsTaskError = true
+                )
+            } else {
+                ApiClient.AlertPreferencesPayload()
+            }
+        )
+    }
     var alertPrefsError by remember { mutableStateOf<String?>(null) }
     var pushChannels by remember { mutableStateOf<List<ExternalPushChannel>>(emptyList()) }
     var pushChannelsLoading by remember { mutableStateOf(false) }
@@ -256,6 +269,7 @@ fun SettingsSheet(
         val saved = permPrefs.getString("cached_permission_preset", "strict") ?: "strict"
         mutableStateOf(com.antigravity.mobile.data.model.PermissionStateResponse.canonicalMode(saved))
     }
+    var permShowSandboxLabels by remember { mutableStateOf(true) }
     var permSyncError by remember { mutableStateOf<String?>(null) }
 
     fun applyGlobalPermissionMode(key: String) {
@@ -266,8 +280,10 @@ fun SettingsSheet(
         sheetScope.launch {
             val res = ApiClient.defaultInstance?.updatePermissionPreset(key)
             if (res != null && res.isSuccess) {
-                val resolved = res.getOrThrow().effectiveGlobalMode
+                val state = res.getOrThrow()
+                val resolved = state.effectiveGlobalMode
                 permMode = resolved
+                permShowSandboxLabels = state.showSandboxLabels
                 permPrefs.edit().putString("cached_permission_preset", resolved).apply()
             } else if (res != null) {
                 permMode = prev
@@ -319,7 +335,9 @@ fun SettingsSheet(
                 val res = ApiClient.defaultInstance?.updateAlertPreference(key, value)
                 if (res != null && res.isSuccess) {
                     val decoded = res.getOrThrow()
-                    val unsupported = (key.startsWith("desktop_") && !decoded.supportsDesktopActiveMute) ||
+                    val unsupported = (key == "task_approval" && !decoded.supportsTaskApproval) ||
+                        (key == "task_error" && !decoded.supportsTaskError) ||
+                        (key.startsWith("desktop_") && !decoded.supportsDesktopActiveMute) ||
                         (key == "mute_app_push_when_external_active" && !decoded.supportsMuteAppPushWhenExternalActive)
                     if (unsupported) {
                         alertPrefs = prev
@@ -356,6 +374,7 @@ fun SettingsSheet(
                 ApiClient.defaultInstance?.fetchPermissionSettings()?.onSuccess {
                     if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch != taskEpoch) return@onSuccess
                     permMode = it.effectiveGlobalMode
+                    permShowSandboxLabels = it.showSandboxLabels
                     permPrefs.edit().putString("cached_permission_preset", it.effectiveGlobalMode).apply()
                 }
             }
@@ -495,6 +514,34 @@ fun SettingsSheet(
 
     val latestNavStack by rememberUpdatedState(navStack)
     val latestPushEditorBusy by rememberUpdatedState(pushEditorBusy)
+    val keyboardCoordinator = com.antigravity.mobile.ui.util.LocalHardwareKeyboardCoordinator.current
+    DisposableEffect(keyboardCoordinator) {
+        if (keyboardCoordinator == null) {
+            onDispose {}
+        } else {
+            val handler: () -> Boolean = {
+                if (isDismissing) {
+                    true
+                } else {
+                    val editorLocked = latestNavStack.current == SettingsSubpage.EXTERNAL_PUSH_CHANNEL_EDITOR && latestPushEditorBusy
+                    if (!editorLocked) {
+                        if (latestNavStack.canPop) {
+                            commitPopAnimated(fromProgress = 0f)
+                        } else {
+                            dismissWithAnimation()
+                        }
+                    }
+                    true
+                }
+            }
+            keyboardCoordinator.settingsEscapeHandler = handler
+            onDispose {
+                if (keyboardCoordinator.settingsEscapeHandler === handler) {
+                    keyboardCoordinator.settingsEscapeHandler = null
+                }
+            }
+        }
+    }
     PredictiveBackHandler(enabled = !isDismissing) { backEvents ->
         val editorLocked = latestNavStack.current == SettingsSubpage.EXTERNAL_PUSH_CHANNEL_EDITOR && latestPushEditorBusy
         val poppingSubpage = latestNavStack.canPop
@@ -634,27 +681,106 @@ fun SettingsSheet(
 
                         val isLockedPushEditor = page == SettingsSubpage.EXTERNAL_PUSH_CHANNEL_EDITOR && pushEditorBusy
                         val dragModifier = if (isTop && lastIndex > 0 && !isLockedPushEditor) {
-                            Modifier.pointerInput(page, widthPx, navIsRtl) {
-                                var totalDragX = 0f
-                                detectHorizontalDragGestures(
-                                    onDragStart = { totalDragX = 0f },
-                                    onHorizontalDrag = { change, dragAmount ->
-                                        val nextDrag = (totalDragX + dragAmount * navDirSign).coerceIn(0f, widthPx)
-                                        if (nextDrag > 0f || totalDragX > 0f) {
-                                            change.consume()
-                                            totalDragX = nextDrag
-                                            if (widthPx > 0f) {
-                                                sheetScope.launch {
-                                                    topEnterProgress.snapTo(1f)
-                                                    popProgress.snapTo((totalDragX / widthPx).coerceIn(0f, 1f))
-                                                }
-                                            }
+                            Modifier.pointerInput(page, widthPx, heightPx, navIsRtl) {
+                                val policy = resolveSettingsSwipeBackPolicy(
+                                    page = page,
+                                    systemTouchSlopPx = viewConfiguration.touchSlop,
+                                    density = this.density
+                                )
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    if (isDismissing || isPopCommitting) return@awaitEachGesture
+                                    val downPos = down.position
+                                    if (!isSettingsSwipeBackStartAllowed(page = page, startY = downPos.y, heightPx = heightPx)) {
+                                        return@awaitEachGesture
+                                    }
+
+                                    var locked = false
+                                    var lockOriginX = downPos.x
+                                    var latestDragPx = 0f
+
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Main)
+                                        if (event.changes.count { it.pressed } > 1) {
+                                            return@awaitEachGesture
                                         }
-                                    },
-                                    onDragEnd = {
-                                        if (widthPx > 0f && totalDragX > widthPx * 0.28f) {
-                                            commitPopAnimated(fromProgress = (totalDragX / widthPx).coerceIn(0f, 1f))
+                                        val change = event.changes.firstOrNull { it.id == down.id } ?: return@awaitEachGesture
+                                        if (!change.pressed || change.isConsumed || isDismissing || isPopCommitting) {
+                                            return@awaitEachGesture
+                                        }
+                                        val signedDx = (change.position.x - downPos.x) * navDirSign
+                                        val totalDy = change.position.y - downPos.y
+                                        when (
+                                            classifySettingsSwipeBackLock(
+                                                signedDx = signedDx,
+                                                totalDy = totalDy,
+                                                policy = policy
+                                            )
+                                        ) {
+                                            SettingsSwipeBackLock.LOCK_BACK -> {
+                                                locked = true
+                                                lockOriginX = downPos.x + navDirSign * policy.horizontalSlopPx
+                                                latestDragPx = ((change.position.x - lockOriginX) * navDirSign)
+                                                    .coerceIn(0f, widthPx)
+                                                change.consume()
+                                                break
+                                            }
+                                            SettingsSwipeBackLock.YIELD -> return@awaitEachGesture
+                                            SettingsSwipeBackLock.UNDECIDED -> Unit
+                                        }
+                                    }
+
+                                    if (!locked) return@awaitEachGesture
+
+                                    var dragSyncJob: Job? = null
+                                    fun syncDragProgress(dragPx: Float) {
+                                        if (widthPx <= 0f) return
+                                        val targetProgress = (dragPx / widthPx).coerceIn(0f, 1f)
+                                        dragSyncJob?.cancel()
+                                        dragSyncJob = sheetScope.launch {
+                                            topEnterProgress.snapTo(1f)
+                                            popProgress.snapTo(targetProgress)
+                                        }
+                                    }
+
+                                    syncDragProgress(latestDragPx)
+
+                                    var cancelled = false
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Main)
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                            if (change == null) {
+                                                cancelled = true
+                                                break
+                                            }
+                                            if (!change.pressed) {
+                                                change.consume()
+                                                break
+                                            }
+                                            if (change.isConsumed || isDismissing || isPopCommitting) {
+                                                cancelled = true
+                                                break
+                                            }
+                                            latestDragPx = ((change.position.x - lockOriginX) * navDirSign)
+                                                .coerceIn(0f, widthPx)
+                                            change.consume()
+                                            syncDragProgress(latestDragPx)
+                                        }
+                                    } catch (e: CancellationException) {
+                                        cancelled = true
+                                        throw e
+                                    } finally {
+                                        dragSyncJob?.cancel()
+                                        dragSyncJob = null
+                                        val finalProgress = if (widthPx > 0f) {
+                                            (latestDragPx / widthPx).coerceIn(0f, 1f)
                                         } else {
+                                            0f
+                                        }
+                                        if (!cancelled && shouldCommitSettingsSwipeBack(latestDragPx, widthPx, policy)) {
+                                            commitPopAnimated(fromProgress = finalProgress)
+                                        } else if (!isDismissing && !isPopCommitting) {
                                             sheetScope.launch {
                                                 popProgress.animateTo(
                                                     targetValue = 0f,
@@ -662,18 +788,8 @@ fun SettingsSheet(
                                                 )
                                             }
                                         }
-                                        totalDragX = 0f
-                                    },
-                                    onDragCancel = {
-                                        totalDragX = 0f
-                                        sheetScope.launch {
-                                            popProgress.animateTo(
-                                                targetValue = 0f,
-                                                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
-                                            )
-                                        }
                                     }
-                                )
+                                }
                             }
                         } else {
                             Modifier
@@ -682,6 +798,7 @@ fun SettingsSheet(
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
+                                .then(dragModifier)
                                 .graphicsLayer {
                                     translationX = navDirSign * when {
                                         lastIndex == 0 -> 0f
@@ -692,7 +809,6 @@ fun SettingsSheet(
                                     alpha = if (isHiddenAncestor) 0f else 1f
                                 }
                                 .background(colors.background)
-                                .then(dragModifier)
                                 .clickable(
                                     interactionSource = remember { MutableInteractionSource() },
                                     indication = null,
@@ -825,6 +941,7 @@ fun SettingsSheet(
                                             onThemeModeChange = onThemeModeChange,
                                             onOpenPairedHosts = { openSubpage(SettingsSubpage.PAIRED_HOSTS) },
                                             onOpenNetworkDiagnostics = { openSubpage(SettingsSubpage.NETWORK_DIAGNOSTICS) },
+                                            onOpenFontSize = { openSubpage(SettingsSubpage.FONT_SIZE) },
                                             onOpenHomeList = { openSubpage(SettingsSubpage.HOME_LIST) },
                                             onOpenChatInterface = { openSubpage(SettingsSubpage.CHAT_INTERFACE) },
                                             onOpenInputInteraction = { openSubpage(SettingsSubpage.INPUT_INTERACTION) },
@@ -836,6 +953,7 @@ fun SettingsSheet(
                                                     sheetScope.launch {
                                                         ApiClient.defaultInstance?.fetchPermissionSettings()?.onSuccess {
                                                             permMode = it.effectiveGlobalMode
+                                                            permShowSandboxLabels = it.showSandboxLabels
                                                             permPrefs.edit().putString("cached_permission_preset", it.effectiveGlobalMode).apply()
                                                         }
                                                     }
@@ -868,6 +986,9 @@ fun SettingsSheet(
                                                             alertPrefs = it
                                                             alertPrefsError = null
                                                         }
+                                                    }
+                                                    sheetScope.launch {
+                                                        com.antigravity.mobile.data.service.AIAssistCache.refresh(ApiClient.defaultInstance)
                                                     }
                                                 }
                                                 refreshPushChannels()
@@ -923,7 +1044,14 @@ fun SettingsSheet(
                                             onLaunchUpstream = onLaunchUpstream,
                                             onUpstreamLaunched = onUpstreamLaunched
                                         )
+                                        SettingsSubpage.FONT_SIZE -> FontSizeSubpageContent(
+                                            prefs = prefs
+                                        )
                                         SettingsSubpage.HOME_LIST -> HomeListSubpageContent(
+                                            prefs = prefs,
+                                            onOpenQuickNewChatTarget = { openSubpage(SettingsSubpage.QUICK_NEW_CHAT_TARGET) }
+                                        )
+                                        SettingsSubpage.QUICK_NEW_CHAT_TARGET -> QuickNewChatTargetSubpageContent(
                                             prefs = prefs
                                         )
                                         SettingsSubpage.CHAT_INTERFACE -> ChatInterfaceSubpageContent(
@@ -1015,6 +1143,23 @@ fun SettingsSheet(
                                                 pushChannelsStatusBanner = null
                                                 openSubpage(SettingsSubpage.EXTERNAL_PUSH_CHANNELS)
                                                 refreshPushChannels()
+                                            },
+                                            aiAssistPrefs = aiAssistStatus.prefs,
+                                            onPatchAutoCompact = { optimistic, patch ->
+                                                val prev = aiAssistStatus.prefs
+                                                com.antigravity.mobile.data.service.AIAssistCache.updatePrefs(optimistic)
+                                                alertPrefsError = null
+                                                if (prefs.isPaired() && !DemoGateway.isEnabled) {
+                                                    sheetScope.launch {
+                                                        val res = ApiClient.defaultInstance?.patchAIAssistPrefs(patch)
+                                                        if (res != null && res.isSuccess) {
+                                                            com.antigravity.mobile.data.service.AIAssistCache.update(res.getOrThrow())
+                                                        } else {
+                                                            com.antigravity.mobile.data.service.AIAssistCache.updatePrefs(prev)
+                                                            alertPrefsError = alertPrefSyncFailedError()
+                                                        }
+                                                    }
+                                                }
                                             }
                                         )
                                         SettingsSubpage.EXTERNAL_PUSH_CHANNELS -> ExternalPushChannelsSubpageContent(
@@ -1138,6 +1283,7 @@ fun SettingsSheet(
                                         SettingsSubpage.AGENT_PERMISSIONS -> AgentPermissionsSubpageContent(
                                             prefs = prefs,
                                             globalPermMode = permMode,
+                                            showSandboxLabels = permShowSandboxLabels,
                                             syncError = permSyncError,
                                             onApplyGlobalMode = { applyGlobalPermissionMode(it) }
                                         )
@@ -1334,9 +1480,12 @@ fun SettingsSheet(
                         com.antigravity.mobile.data.service.GatewayProfileStore.sharedOrNull()
                             ?.clearActiveLocalCache(context)
                             ?: run {
-                                com.antigravity.mobile.data.service.CacheManager.shared(context).clearAllSessions()
-                                com.antigravity.mobile.data.service.DocumentCacheManager(context).clearCache()
                                 com.antigravity.mobile.data.service.AIAssistCache.clearStepDetailCache()
+                                val appCtx = context.applicationContext
+                                com.antigravity.mobile.MultigravityApplication.appScope.launch {
+                                    runCatching { com.antigravity.mobile.data.service.CacheManager.shared(appCtx).clearAllSessions() }
+                                    runCatching { com.antigravity.mobile.data.service.DocumentCacheManager(appCtx).clearCache() }
+                                }
                             }
                         Toast.makeText(context, "本地缓存已清空".loc, Toast.LENGTH_SHORT).show()
                     },

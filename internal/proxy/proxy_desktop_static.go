@@ -160,7 +160,7 @@ type desktopBundleCache struct {
 
 func getDesktopBundle() *desktopBundleCache {
 	desktopBundleOnce.Do(func() {
-		raw := []byte(desktopAIAssistScriptRaw + "\n" + desktopPowerToolsScriptRaw + "\n" + desktopDraftsSyncScriptRaw + "\n")
+		raw := []byte(desktopAIAssistScriptRaw + "\n" + desktopPowerToolsScriptRaw + "\n" + desktopDraftsSyncScriptRaw + "\n" + desktopScheduledPromptsScriptRaw + "\n")
 		sum := sha256.Sum256(raw)
 		ver := fmt.Sprintf("%x", sum[:4])
 		etag := fmt.Sprintf(`"%x"`, sum[:8])
@@ -864,8 +864,8 @@ func (p *Proxy) HandleDesktopStatic(w http.ResponseWriter, r *http.Request) {
 
 				// For Antigravity 2.41.1+, when the workbench fetches /i18n/en.json (because upstream
 				// enable-i18n is gated off), prefer the official native /i18n/<locale>.json embedded
-				// inside the user's local language_server (~90% coverage across 14 non-English languages)
-				// and fall back seamlessly to /i18n/en.json + dictionary translation on 404/invalid payload.
+				// inside the user's local language_server (30 locales covering 18 of our 20 languages,
+				// ~99% translated) and fall back seamlessly to /i18n/en.json + ar/he fallback catalog on 404.
 				if isEnglishI18n && lang != i18n.LangEn && !l10nDisabled("bundle") {
 					if nativeLocale := upstreamDesktopI18nLocale(lang); nativeLocale != "" && nativeLocale != "en" {
 						nativePath := "/i18n/" + nativeLocale + ".json"
@@ -935,7 +935,8 @@ func (p *Proxy) HandleDesktopStatic(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if fl.err != nil {
-			http.Error(w, fl.err.Error(), fl.status)
+			slog.Warn("[DesktopStatic] upstream fetch failed", "path", reqPath, "status", fl.status, "err", fl.err)
+			http.Error(w, "failed to fetch upstream static asset", fl.status)
 			return
 		}
 		if fl.item == nil {

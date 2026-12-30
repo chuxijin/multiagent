@@ -8,7 +8,9 @@ import UIKit
 import UserNotifications
 
 public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
+    public var taskApproval: Bool
     public var taskCompletion: Bool
+    public var taskError: Bool
     public var taskStall: Bool
     public var cacheMiss: Bool
     public var cacheMissMode: String
@@ -20,6 +22,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     public var desktopIdleSeconds: Int
     public var desktopActiveMuteApprovals: Bool
     public var desktopApprovalDelaySeconds: Int
+    public var supportsTaskApproval: Bool
+    public var supportsTaskError: Bool
     public var supportsDesktopActiveMute: Bool
     public var supportsDesktopApprovalDelay: Bool
     public var desktopPresenceSupported: Bool
@@ -34,7 +38,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     public var supportsQuietHours: Bool
 
     public static let defaultValue = GatewayAlertPreferences(
+        taskApproval: true,
         taskCompletion: true,
+        taskError: true,
         taskStall: true,
         cacheMiss: true,
         cacheMissMode: "shadow",
@@ -46,6 +52,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         desktopIdleSeconds: 60,
         desktopActiveMuteApprovals: false,
         desktopApprovalDelaySeconds: 30,
+        supportsTaskApproval: true,
+        supportsTaskError: true,
         supportsDesktopActiveMute: true,
         supportsDesktopApprovalDelay: true,
         desktopPresenceSupported: true,
@@ -65,11 +73,21 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     }
 
     public var visibleTotalCount: Int {
-        isCacheMissLive ? 6 : 5
+        var total = 5
+        if supportsTaskApproval { total += 1 }
+        if supportsTaskError { total += 1 }
+        if isCacheMissLive { total += 1 }
+        return total
     }
 
     public var enabledCount: Int {
         var flags = [taskCompletion, taskStall, quotaLow, quotaBonusReset, quotaAnomaly]
+        if supportsTaskApproval {
+            flags.append(taskApproval)
+        }
+        if supportsTaskError {
+            flags.append(taskError)
+        }
         if isCacheMissLive {
             flags.append(cacheMiss)
         }
@@ -78,7 +96,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
 
     public mutating func apply(key: String, value: Bool) {
         switch key {
+        case "task_approval": taskApproval = value
         case "task_completion": taskCompletion = value
+        case "task_error": taskError = value
         case "task_stall": taskStall = value
         case "cache_miss": cacheMiss = value
         case "quota_low": quotaLow = value
@@ -100,7 +120,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
+        case taskApproval = "task_approval"
         case taskCompletion = "task_completion"
+        case taskError = "task_error"
         case taskStall = "task_stall"
         case cacheMiss = "cache_miss"
         case cacheMissMode = "cache_miss_mode"
@@ -123,7 +145,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
     }
 
     public init(
+        taskApproval: Bool = true,
         taskCompletion: Bool,
+        taskError: Bool = true,
         taskStall: Bool,
         cacheMiss: Bool,
         cacheMissMode: String = "shadow",
@@ -135,6 +159,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         desktopIdleSeconds: Int = 60,
         desktopActiveMuteApprovals: Bool = false,
         desktopApprovalDelaySeconds: Int = 30,
+        supportsTaskApproval: Bool = true,
+        supportsTaskError: Bool = true,
         supportsDesktopActiveMute: Bool = true,
         supportsDesktopApprovalDelay: Bool = true,
         desktopPresenceSupported: Bool = true,
@@ -148,7 +174,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         quietHoursTZ: String = "",
         supportsQuietHours: Bool = true
     ) {
+        self.taskApproval = taskApproval
         self.taskCompletion = taskCompletion
+        self.taskError = taskError
         self.taskStall = taskStall
         self.cacheMiss = cacheMiss
         self.cacheMissMode = cacheMissMode
@@ -160,6 +188,8 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
         self.desktopIdleSeconds = desktopIdleSeconds
         self.desktopActiveMuteApprovals = desktopActiveMuteApprovals
         self.desktopApprovalDelaySeconds = desktopApprovalDelaySeconds
+        self.supportsTaskApproval = supportsTaskApproval
+        self.supportsTaskError = supportsTaskError
         self.supportsDesktopActiveMute = supportsDesktopActiveMute
         self.supportsDesktopApprovalDelay = supportsDesktopApprovalDelay
         self.desktopPresenceSupported = desktopPresenceSupported
@@ -176,7 +206,13 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        let hasTaskApprovalKey = c.contains(.taskApproval)
+        let hasTaskErrorKey = c.contains(.taskError)
+        self.supportsTaskApproval = hasTaskApprovalKey
+        self.supportsTaskError = hasTaskErrorKey
+        self.taskApproval = try c.decodeIfPresent(Bool.self, forKey: .taskApproval) ?? true
         self.taskCompletion = try c.decodeIfPresent(Bool.self, forKey: .taskCompletion) ?? true
+        self.taskError = try c.decodeIfPresent(Bool.self, forKey: .taskError) ?? self.taskCompletion
         self.taskStall = try c.decodeIfPresent(Bool.self, forKey: .taskStall) ?? true
         self.cacheMiss = try c.decodeIfPresent(Bool.self, forKey: .cacheMiss) ?? true
         self.cacheMissMode = try c.decodeIfPresent(String.self, forKey: .cacheMissMode) ?? "shadow"
@@ -211,7 +247,9 @@ public struct GatewayAlertPreferences: Codable, Equatable, Sendable {
 
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(taskApproval, forKey: .taskApproval)
         try c.encode(taskCompletion, forKey: .taskCompletion)
+        try c.encode(taskError, forKey: .taskError)
         try c.encode(taskStall, forKey: .taskStall)
         try c.encode(cacheMiss, forKey: .cacheMiss)
         try c.encode(cacheMissMode, forKey: .cacheMissMode)
@@ -296,15 +334,50 @@ public final class PushNotificationManager: NSObject {
     public enum NotificationRoute: Equatable, Sendable {
         case cascade(cascadeId: String, gatewayId: String? = nil)
         case quota(gatewayId: String? = nil)
+        case notificationCenter(highlightCascadeId: String? = nil, gatewayId: String? = nil)
         case deepLink(URL)
     }
 
     public private(set) var authorizationStatus: UNAuthorizationStatus = .notDetermined
+    /// Cached iOS system Live Activity authorization (`nil` until initial off-MainActor hydration).
+    /// Updated strictly via `ActivityManager` callbacks so `@MainActor` never calls ActivityKit APIs.
+    public private(set) var liveActivityAuthorizationEnabled: Bool? = nil
     public private(set) var deviceTokenHex: String?
     public private(set) var liveActivityStartTokenHex: String?
     public private(set) var alertPreferences: GatewayAlertPreferences = .defaultValue
     public private(set) var isLoadingAlertPreferences: Bool = false
     public private(set) var alertPreferencesSyncError: String? = nil
+
+    private static func mapNotificationAuthorization(_ status: UNAuthorizationStatus) -> SystemNotificationAuthorization {
+        switch status {
+        case .notDetermined:
+            return .notDetermined
+        case .denied:
+            return .denied
+        case .authorized:
+            return .authorized
+        case .provisional:
+            return .provisional
+        case .ephemeral:
+            return .ephemeral
+        @unknown default:
+            return .authorized
+        }
+    }
+
+    public var effectiveNotificationsEnabled: Bool {
+        PushPermissionSyncPolicy.effectiveNotificationsEnabled(
+            userPreference: AppSettings.shared.enablePushNotifications,
+            systemStatus: Self.mapNotificationAuthorization(authorizationStatus)
+        )
+    }
+
+    public var effectiveLiveActivitiesEnabled: Bool {
+        PushPermissionSyncPolicy.effectiveLiveActivitiesEnabled(
+            userPreference: AppSettings.shared.enableLiveActivities,
+            systemEnabled: liveActivityAuthorizationEnabled
+        )
+    }
 
     public var alertPreferencesSummary: String {
         let count = alertPreferences.enabledCount
@@ -333,6 +406,7 @@ public final class PushNotificationManager: NSObject {
     private var activeLiveActivityTokens: [String: (token: String, gatewayId: String?)] = [:] // cascadeId -> (tokenHex, gatewayId)
     private var lastSyncedAlertSignaturesByProfile: [String: String] = [:]
     private var lastSyncedStartSignaturesByProfile: [String: String] = [:]
+    private var lastSyncedPreferencesSignaturesByProfile: [String: String] = [:]
     private var lastSyncedActivitySignatures: [String: String] = [:]
     private var inFlightTokenRequests: [String: InFlightTokenRequest] = [:]
     private var nextPushTokenRequestID: UInt64 = 0
@@ -570,16 +644,47 @@ public final class PushNotificationManager: NSObject {
         ])
     }
 
-    public func refreshAuthorizationStatus() async {
-        let settings = await UNUserNotificationCenter.current().notificationSettings()
-        if self.authorizationStatus != settings.authorizationStatus {
-            self.authorizationStatus = settings.authorizationStatus
+    public func handleLiveActivityAuthorizationChange(_ enabled: Bool) {
+        let previous = self.liveActivityAuthorizationEnabled
+        guard previous != enabled else { return }
+        self.liveActivityAuthorizationEnabled = enabled
+
+        let settings = AppSettings.shared
+        guard settings.isPaired, !settings.isDemoMode else { return }
+        if PushPermissionSyncPolicy.shouldSyncOnLiveActivityAuthChange(
+            previous: previous,
+            current: enabled,
+            userPreference: settings.enableLiveActivities
+        ) {
+            Task {
+                await syncTokensAndPreferencesToPairedGateways(force: false)
+            }
         }
+    }
+
+    public func refreshAuthorizationStatus(syncIfChanged: Bool = true) async {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        let previousStatus = self.authorizationStatus
+        let newStatus = settings.authorizationStatus
+        if previousStatus != newStatus {
+            self.authorizationStatus = newStatus
+        }
+        let appSettings = AppSettings.shared
         // If already authorized and paired (outside Demo Mode), ensure APNs token is fresh.
-        if (settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional),
-           AppSettings.shared.isPaired,
-           !AppSettings.shared.isDemoMode {
+        if (newStatus == .authorized || newStatus == .provisional),
+           appSettings.isPaired,
+           !appSettings.isDemoMode {
             UIApplication.shared.registerForRemoteNotifications()
+        }
+        if syncIfChanged,
+           appSettings.isPaired,
+           !appSettings.isDemoMode,
+           PushPermissionSyncPolicy.shouldSyncOnNotificationStatusChange(
+               previous: Self.mapNotificationAuthorization(previousStatus),
+               current: Self.mapNotificationAuthorization(newStatus),
+               userPreference: appSettings.enablePushNotifications
+           ) {
+            await syncTokensAndPreferencesToPairedGateways(force: false)
         }
     }
 
@@ -611,44 +716,57 @@ public final class PushNotificationManager: NSObject {
         guard settings.isPaired, !settings.isDemoMode else { return }
 
         Task {
-            await refreshAuthorizationStatus()
-            let contexts = GatewayProfileStore.shared.allRequestContexts()
-            let showLabel = contexts.count > 1
+            await refreshAuthorizationStatus(syncIfChanged: false)
+            await syncTokensAndPreferencesToPairedGateways(force: force)
+        }
+    }
 
-            for ctx in contexts {
-                if let alertTok = deviceTokenHex {
-                    await uploadToken(
-                        context: ctx,
-                        tokenType: "alert",
-                        token: alertTok,
-                        cascadeId: nil,
-                        showGatewayLabel: showLabel,
-                        force: force
-                    )
-                }
-                if let startTok = liveActivityStartTokenHex {
-                    await uploadToken(
-                        context: ctx,
-                        tokenType: "live_activity_start",
-                        token: startTok,
-                        cascadeId: nil,
-                        showGatewayLabel: showLabel,
-                        force: force
-                    )
-                }
+    private func syncTokensAndPreferencesToPairedGateways(force: Bool) async {
+        let contexts = GatewayProfileStore.shared.allRequestContexts()
+        let showLabel = contexts.count > 1
+
+        for ctx in contexts {
+            if let alertTok = deviceTokenHex {
+                await uploadToken(
+                    context: ctx,
+                    tokenType: "alert",
+                    token: alertTok,
+                    cascadeId: nil,
+                    showGatewayLabel: showLabel,
+                    force: force
+                )
+            } else {
+                // When Notifications are denied on cold start, registerForRemoteNotifications()
+                // is skipped so deviceTokenHex is nil; still sync effective preferences so the
+                // gateway suppresses wasted APNs alert/Live Activity pushes for any stored token.
+                await uploadPreferences(
+                    context: ctx,
+                    showGatewayLabel: showLabel,
+                    force: force
+                )
             }
-            for (cid, entry) in activeLiveActivityTokens {
-                let targetCtx = resolveContext(forGatewayId: entry.gatewayId) ?? GatewayProfileStore.shared.activeProfileId.flatMap { GatewayProfileStore.shared.requestContext(for: $0) }
-                if let targetCtx {
-                    await uploadToken(
-                        context: targetCtx,
-                        tokenType: "live_activity_update",
-                        token: entry.token,
-                        cascadeId: cid,
-                        showGatewayLabel: showLabel,
-                        force: force
-                    )
-                }
+            if let startTok = liveActivityStartTokenHex {
+                await uploadToken(
+                    context: ctx,
+                    tokenType: "live_activity_start",
+                    token: startTok,
+                    cascadeId: nil,
+                    showGatewayLabel: showLabel,
+                    force: force
+                )
+            }
+        }
+        for (cid, entry) in activeLiveActivityTokens {
+            let targetCtx = resolveContext(forGatewayId: entry.gatewayId) ?? GatewayProfileStore.shared.activeProfileId.flatMap { GatewayProfileStore.shared.requestContext(for: $0) }
+            if let targetCtx {
+                await uploadToken(
+                    context: targetCtx,
+                    tokenType: "live_activity_update",
+                    token: entry.token,
+                    cascadeId: cid,
+                    showGatewayLabel: showLabel,
+                    force: force
+                )
             }
         }
     }
@@ -660,21 +778,10 @@ public final class PushNotificationManager: NSObject {
         let showLabel = contexts.count > 1
         Task {
             for ctx in contexts {
-                await sendPushTokenRequest(
+                await uploadPreferences(
                     context: ctx,
-                    body: [
-                        "platform": "ios",
-                        "token_type": "preferences",
-                        "notifications_enabled": settings.enablePushNotifications,
-                        "live_activities_enabled": settings.enableLiveActivities,
-                        "sound_complete": settings.notificationCompleteSound,
-                        "sound_action": settings.notificationActionSound,
-                        "sound_error": settings.notificationErrorSound,
-                        "lang": Self.currentLanguageCode,
-                        "device_id": ctx.deviceID ?? "",
-                        "show_gateway_label": showLabel,
-                        "gateway_label": ctx.displayName
-                    ]
+                    showGatewayLabel: showLabel,
+                    force: true
                 )
             }
         }
@@ -689,8 +796,8 @@ public final class PushNotificationManager: NSObject {
             body: [
                 "platform": "ios",
                 "token_type": "preferences",
-                "notifications_enabled": settings.enablePushNotifications,
-                "live_activities_enabled": settings.enableLiveActivities,
+                "notifications_enabled": effectiveNotificationsEnabled,
+                "live_activities_enabled": effectiveLiveActivitiesEnabled,
                 "lang": Self.currentLanguageCode,
                 "device_id": context.deviceID ?? "",
                 "show_gateway_label": showLabel,
@@ -772,6 +879,77 @@ public final class PushNotificationManager: NSObject {
         }
     }
 
+    private func uploadLiveActivityTokenWithBackgroundProtection(
+        context: GatewayRequestContext,
+        token: String,
+        cascadeId: String,
+        showGatewayLabel: Bool
+    ) async {
+        let app = UIApplication.shared
+        let bgState = OSAllocatedUnfairLock<(id: UIBackgroundTaskIdentifier, expired: Bool)>(initialState: (.invalid, false))
+        let endBgTaskOnce: @Sendable () -> Void = {
+            let id = bgState.withLock { state -> UIBackgroundTaskIdentifier in
+                let prev = state.id
+                state.id = .invalid
+                return prev
+            }
+            guard id != .invalid else { return }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            } else {
+                Task { @MainActor in
+                    UIApplication.shared.endBackgroundTask(id)
+                }
+            }
+        }
+        let startedId = app.beginBackgroundTask(withName: "multigravity.liveActivityTokenUpload") {
+            bgState.withLock { $0.expired = true }
+            endBgTaskOnce()
+        }
+        let alreadyExpired = bgState.withLock { state -> Bool in
+            if state.expired {
+                return true
+            }
+            state.id = startedId
+            return false
+        }
+        if alreadyExpired && startedId != .invalid {
+            app.endBackgroundTask(startedId)
+        }
+        defer { endBgTaskOnce() }
+
+        let maxAttempts = 2
+        for attempt in 1...maxAttempts {
+            let synced = await uploadToken(
+                context: context,
+                tokenType: "live_activity_update",
+                token: token,
+                cascadeId: cascadeId,
+                showGatewayLabel: showGatewayLabel,
+                force: false
+            )
+            if synced {
+                return
+            }
+            guard let delayNs = LiveActivityUploadPolicy.retryDelayNanoseconds(attempt: attempt, maxAttempts: maxAttempts) else {
+                return
+            }
+            guard !bgState.withLock({ $0.expired }),
+                  activeLiveActivityTokens[cascadeId]?.token == token else {
+                return
+            }
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !bgState.withLock({ $0.expired }),
+                  AppSettings.shared.isPaired,
+                  !AppSettings.shared.isDemoMode,
+                  activeLiveActivityTokens[cascadeId]?.token == token else {
+                return
+            }
+        }
+    }
+
     public func updateLiveActivityToken(cascadeId: String, tokenHex: String, gatewayId: String? = nil) {
         let cid = cascadeId.trimmingCharacters(in: .whitespacesAndNewlines)
         let tok = tokenHex.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -785,7 +963,12 @@ public final class PushNotificationManager: NSObject {
         guard let targetCtx else { return }
         let showLabel = GatewayProfileStore.shared.hasMultipleGateways
         Task {
-            await uploadToken(context: targetCtx, tokenType: "live_activity_update", token: tok, cascadeId: cid, showGatewayLabel: showLabel, force: false)
+            await uploadLiveActivityTokenWithBackgroundProtection(
+                context: targetCtx,
+                token: tok,
+                cascadeId: cid,
+                showGatewayLabel: showLabel
+            )
         }
     }
 
@@ -827,6 +1010,7 @@ public final class PushNotificationManager: NSObject {
     public func unregisterFromGateway(context: GatewayRequestContext) async {
         lastSyncedAlertSignaturesByProfile.removeValue(forKey: context.profileId)
         lastSyncedStartSignaturesByProfile.removeValue(forKey: context.profileId)
+        lastSyncedPreferencesSignaturesByProfile.removeValue(forKey: context.profileId)
         let profilePrefix = "\(context.profileId):"
         lastSyncedActivitySignatures = lastSyncedActivitySignatures.filter { key, _ in
             !key.hasPrefix(profilePrefix)
@@ -841,6 +1025,7 @@ public final class PushNotificationManager: NSObject {
     public func unregisterFromGateway(baseURL: URL?, authToken: String?, deviceId: String?) async {
         lastSyncedAlertSignaturesByProfile.removeAll()
         lastSyncedStartSignaturesByProfile.removeAll()
+        lastSyncedPreferencesSignaturesByProfile.removeAll()
         lastSyncedActivitySignatures.removeAll()
         inFlightTokenRequests.removeAll()
         activeLiveActivityTokens.removeAll()
@@ -951,6 +1136,73 @@ public final class PushNotificationManager: NSObject {
         DeviceTitleTargetLanguage.current().bcp47Tag
     }
 
+    private func preferencesSignature(
+        context: GatewayRequestContext,
+        showGatewayLabel: Bool
+    ) -> String {
+        let settings = AppSettings.shared
+        let langCode = Self.currentLanguageCode
+        return "\(context.profileId)|preferences|\(effectiveNotificationsEnabled)|\(effectiveLiveActivitiesEnabled)|\(settings.notificationCompleteSound)|\(settings.notificationActionSound)|\(settings.notificationErrorSound)|\(langCode)|\(showGatewayLabel)|\(context.displayName)"
+    }
+
+    private func uploadPreferences(
+        context: GatewayRequestContext,
+        showGatewayLabel: Bool,
+        force: Bool
+    ) async {
+        let settings = AppSettings.shared
+        let langCode = Self.currentLanguageCode
+        let notifEnabled = effectiveNotificationsEnabled
+        let liveEnabled = effectiveLiveActivitiesEnabled
+        let signature = preferencesSignature(context: context, showGatewayLabel: showGatewayLabel)
+        let inFlightKey = "\(context.profileId)|preferences|"
+
+        if !force {
+            if inFlightTokenRequests[inFlightKey]?.signature == signature { return }
+            if lastSyncedPreferencesSignaturesByProfile[context.profileId] == signature { return }
+        }
+
+        nextPushTokenRequestID &+= 1
+        let requestID = nextPushTokenRequestID
+        inFlightTokenRequests[inFlightKey] = InFlightTokenRequest(id: requestID, signature: signature)
+        defer {
+            if inFlightTokenRequests[inFlightKey]?.id == requestID {
+                inFlightTokenRequests.removeValue(forKey: inFlightKey)
+            }
+        }
+
+        let body: [String: Any] = [
+            "platform": "ios",
+            "token_type": "preferences",
+            "notifications_enabled": notifEnabled,
+            "live_activities_enabled": liveEnabled,
+            "sound_complete": settings.notificationCompleteSound,
+            "sound_action": settings.notificationActionSound,
+            "sound_error": settings.notificationErrorSound,
+            "lang": langCode,
+            "device_id": context.deviceID ?? "",
+            "show_gateway_label": showGatewayLabel,
+            "gateway_label": context.displayName
+        ]
+
+        let ok = await sendPushTokenRequest(context: context, body: body)
+        if ok && inFlightTokenRequests[inFlightKey]?.id == requestID {
+            let previousSignature = lastSyncedPreferencesSignaturesByProfile[context.profileId]
+            lastSyncedPreferencesSignaturesByProfile[context.profileId] = signature
+            if PushPermissionSyncPolicy.shouldInvalidateTokenSignaturesAfterPreferencesSync(
+                previousPreferencesSignature: previousSignature,
+                newPreferencesSignature: signature
+            ) {
+                // Gateway preferences changed via token_type="preferences"; invalidate cached
+                // alert / push-to-start token signatures so a subsequent offline toggle-back
+                // still retries on foreground resume instead of matching a stale pre-toggle cache.
+                lastSyncedAlertSignaturesByProfile.removeValue(forKey: context.profileId)
+                lastSyncedStartSignaturesByProfile.removeValue(forKey: context.profileId)
+            }
+        }
+    }
+
+    @discardableResult
     private func uploadToken(
         context: GatewayRequestContext,
         tokenType: String,
@@ -958,22 +1210,25 @@ public final class PushNotificationManager: NSObject {
         cascadeId: String?,
         showGatewayLabel: Bool,
         force: Bool
-    ) async {
+    ) async -> Bool {
         let settings = AppSettings.shared
         let langCode = Self.currentLanguageCode
-        let signature = "\(context.profileId)|\(tokenType)|\(token)|\(Self.apnsEnvironment)|\(settings.enablePushNotifications)|\(settings.enableLiveActivities)|\(settings.notificationCompleteSound)|\(settings.notificationActionSound)|\(settings.notificationErrorSound)|\(langCode)|\(showGatewayLabel)|\(context.displayName)"
+        let notifEnabled = effectiveNotificationsEnabled
+        let liveEnabled = effectiveLiveActivitiesEnabled
+        let signature = "\(context.profileId)|\(tokenType)|\(token)|\(Self.apnsEnvironment)|\(notifEnabled)|\(liveEnabled)|\(settings.notificationCompleteSound)|\(settings.notificationActionSound)|\(settings.notificationErrorSound)|\(langCode)|\(showGatewayLabel)|\(context.displayName)"
+        let prefSignature = preferencesSignature(context: context, showGatewayLabel: showGatewayLabel)
 
         let inFlightKey = "\(context.profileId)|\(tokenType)|\(cascadeId ?? "")"
 
         if !force {
-            if inFlightTokenRequests[inFlightKey]?.signature == signature { return }
+            if inFlightTokenRequests[inFlightKey]?.signature == signature { return false }
             switch tokenType {
             case "alert":
-                if lastSyncedAlertSignaturesByProfile[context.profileId] == signature { return }
+                if lastSyncedAlertSignaturesByProfile[context.profileId] == signature { return true }
             case "live_activity_start":
-                if lastSyncedStartSignaturesByProfile[context.profileId] == signature { return }
+                if lastSyncedStartSignaturesByProfile[context.profileId] == signature { return true }
             case "live_activity_update":
-                if let cid = cascadeId, lastSyncedActivitySignatures["\(context.profileId):\(cid)"] == signature { return }
+                if let cid = cascadeId, lastSyncedActivitySignatures["\(context.profileId):\(cid)"] == signature { return true }
             default:
                 break
             }
@@ -993,8 +1248,8 @@ public final class PushNotificationManager: NSObject {
             "token_type": tokenType,
             "token": token,
             "apns_env": Self.apnsEnvironment,
-            "notifications_enabled": settings.enablePushNotifications,
-            "live_activities_enabled": settings.enableLiveActivities,
+            "notifications_enabled": notifEnabled,
+            "live_activities_enabled": liveEnabled,
             "lang": langCode,
             "show_gateway_label": showGatewayLabel,
             "gateway_label": context.displayName
@@ -1016,6 +1271,7 @@ public final class PushNotificationManager: NSObject {
             switch tokenType {
             case "alert":
                 lastSyncedAlertSignaturesByProfile[context.profileId] = signature
+                lastSyncedPreferencesSignaturesByProfile[context.profileId] = prefSignature
             case "live_activity_start":
                 lastSyncedStartSignaturesByProfile[context.profileId] = signature
             case "live_activity_update":
@@ -1025,7 +1281,9 @@ public final class PushNotificationManager: NSObject {
             default:
                 break
             }
+            return true
         }
+        return false
     }
 
     @discardableResult
@@ -1033,11 +1291,35 @@ public final class PushNotificationManager: NSObject {
         guard let data = try? JSONSerialization.data(withJSONObject: body) else { return false }
         let isCell = !NetworkStatus.shared.isDirectWifi
         let allowVpnLan = NetworkStatus.shared.isVpnActive
-        for baseURL in context.candidateURLs(isCellular: isCell, allowVpnLan: allowVpnLan) {
+        let isBackground = UIApplication.shared.applicationState == .background
+        let activeKey = NetworkStatus.normalizedEndpointKey(context.activeURL?.absoluteString)
+        let rawCandidates = context.candidateURLs(isCellular: isCell, allowVpnLan: allowVpnLan).map { url in
+            let isLanOnly = NetworkTransport.isLanOnlyHost(url.host ?? "")
+            let isVerifiedLan = isLanOnly && NetworkStatus.shared.isVerifiedLanEndpoint(url.absoluteString)
+            let isActiveURL: Bool = {
+                guard let activeKey,
+                      let candidateKey = NetworkStatus.normalizedEndpointKey(url.absoluteString) else {
+                    return false
+                }
+                return candidateKey == activeKey
+            }()
+            return PushEndpointCandidate(
+                url: url,
+                isLanOnly: isLanOnly,
+                isVerifiedLan: isVerifiedLan,
+                isActiveURL: isActiveURL
+            )
+        }
+        let orderedCandidates = LiveActivityUploadPolicy.prioritizeCandidates(rawCandidates, isBackground: isBackground)
+        for candidate in orderedCandidates {
+            let baseURL = candidate.url
             let endpoint = baseURL.appendingPathComponent("api/v1/device/push-token")
             var request = URLRequest(url: endpoint)
             request.httpMethod = "POST"
-            request.timeoutInterval = NetworkTransport.isLanOnlyHost(baseURL.host ?? "") ? 2.5 : 10.0
+            request.timeoutInterval = LiveActivityUploadPolicy.requestTimeout(
+                isLanOnly: candidate.isLanOnly,
+                isBackground: isBackground
+            )
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             if let authTok = context.deviceToken, !authTok.isEmpty {
                 request.setValue("Bearer \(authTok)", forHTTPHeaderField: "Authorization")
@@ -1203,10 +1485,17 @@ public final class PushNotificationManager: NSObject {
             let (respData, response) = try await NetworkTransport.shared.send(request: request)
             if let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) {
                 if let decoded = try? JSONDecoder().decode(GatewayAlertPreferences.self, from: respData) {
+                    let hasTaskApprovalKey = fields["task_approval"] != nil
+                    let hasTaskErrorKey = fields["task_error"] != nil
                     let hasDesktopKey = fields.keys.contains { $0.hasPrefix("desktop_") }
                     let hasDelayKey = fields["desktop_approval_delay_seconds"] != nil
                     let hasMuteExternalKey = fields["mute_app_push_when_external_active"] != nil
                     let hasQuietHoursKey = fields.keys.contains { $0.hasPrefix("quiet_hours_") }
+                    if (hasTaskApprovalKey && !decoded.supportsTaskApproval) || (hasTaskErrorKey && !decoded.supportsTaskError) {
+                        self.alertPreferences = previous
+                        self.alertPreferencesSyncError = String(localized: "当前网关版本暂不支持此选项，请升级网关")
+                        return
+                    }
                     if hasDesktopKey && !decoded.supportsDesktopActiveMute {
                         self.alertPreferences = previous
                         self.alertPreferencesSyncError = String(localized: "当前网关版本暂不支持此选项，请升级网关")
@@ -1272,18 +1561,24 @@ public final class PushNotificationManager: NSObject {
         _ = try? await NetworkTransport.shared.send(request: request)
     }
 
-    nonisolated private static func extractCascadeId(from userInfo: [AnyHashable: Any]) -> String? {
-        if let cid = userInfo["cascadeId"] as? String, !cid.isEmpty {
-            return cid
+    nonisolated public static func extractCascadeId(from userInfo: [AnyHashable: Any]) -> String? {
+        if let raw = userInfo["cascadeId"] as? String {
+            let cid = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if CacheManager.isValidCascadeId(cid) {
+                return cid
+            }
         }
-        if let cid = userInfo["cascade_id"] as? String, !cid.isEmpty {
-            return cid
+        if let raw = userInfo["cascade_id"] as? String {
+            let cid = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if CacheManager.isValidCascadeId(cid) {
+                return cid
+            }
         }
         if let urlStr = userInfo["url"] as? String,
-           let url = URL(string: urlStr),
+           let url = URL(string: urlStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            url.host?.lowercased() == "cascade" {
             let trimmed = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            if !trimmed.isEmpty { return trimmed }
+            if CacheManager.isValidCascadeId(trimmed) { return trimmed }
         }
         return nil
     }
@@ -1409,11 +1704,11 @@ public final class PushNotificationManager: NSObject {
         }
 
         let app = UIApplication.shared
-        let bgBox = OSAllocatedUnfairLock<UIBackgroundTaskIdentifier>(initialState: .invalid)
+        let bgState = OSAllocatedUnfairLock<(id: UIBackgroundTaskIdentifier, expired: Bool)>(initialState: (.invalid, false))
         let endBgTaskOnce: @Sendable () -> Void = {
-            let id = bgBox.withLock { current -> UIBackgroundTaskIdentifier in
-                let prev = current
-                current = .invalid
+            let id = bgState.withLock { state -> UIBackgroundTaskIdentifier in
+                let prev = state.id
+                state.id = .invalid
                 return prev
             }
             guard id != .invalid else { return }
@@ -1428,9 +1723,19 @@ public final class PushNotificationManager: NSObject {
             }
         }
         let startedId = app.beginBackgroundTask(withName: "multigravity.quickApproval") {
+            bgState.withLock { $0.expired = true }
             endBgTaskOnce()
         }
-        bgBox.withLock { $0 = startedId }
+        let alreadyExpired = bgState.withLock { state -> Bool in
+            if state.expired {
+                return true
+            }
+            state.id = startedId
+            return false
+        }
+        if alreadyExpired && startedId != .invalid {
+            app.endBackgroundTask(startedId)
+        }
         defer { endBgTaskOnce() }
 
         let api = APIClient()
@@ -1762,6 +2067,10 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
             : ((userInfo["category"] as? String)
                 ?? ((userInfo["aps"] as? [AnyHashable: Any])?["category"] as? String)
                 ?? "")
+        let notifTitle = content.title
+        let notifSubtitle = content.subtitle
+        let notifBody = content.body
+        let notifDate = notification.date
 
         DispatchQueue.main.async {
             let activeProfile = GatewayProfileStore.shared.activeProfile
@@ -1778,6 +2087,18 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
                 activeViewingCascadeId: PushNotificationManager.shared.activeViewingCascadeId,
                 hasBlockingModalPresented: PushNotificationManager.shared.hasBlockingModalPresented
             )
+            if AppSettings.shared.isPaired {
+                DuoNotificationStore.shared.ingestRemotePush(
+                    title: notifTitle,
+                    subtitle: notifSubtitle,
+                    body: notifBody,
+                    categoryIdentifier: rawCategory,
+                    cascadeId: cid,
+                    gatewayId: gwId,
+                    timestamp: notifDate,
+                    isRead: isViewingSame
+                )
+            }
             if isViewingSame {
                 if let cid, let hapticType = Self.foregroundHapticType(for: rawCategory) {
                     PushNotificationManager.shared.triggerForegroundCompletionHapticIfNeeded(
@@ -1829,8 +2150,38 @@ extension PushNotificationManager: UNUserNotificationCenterDelegate {
             from: content.userInfo,
             categoryIdentifier: content.categoryIdentifier
         )
+        let tappedCascadeId = Self.extractCascadeId(from: content.userInfo)
+        let tappedTitle = content.title
+        let tappedSubtitle = content.subtitle
+        let tappedBody = content.body
+        let tappedDate = response.notification.date
 
         DispatchQueue.main.async {
+            let shouldOpenNotifCenter = DuoNotificationFeedEngine.shouldRoutePushTapToNotificationCenter(
+                isPhoneDuoHardware: NavigationPopWorkaround.isPhoneDuoHardware,
+                hasVerticalEdge: NavigationPopWorkaround.hasActivePortraitVerticalBarSafeAreaInset(),
+                tapBehavior: AppSettings.shared.duoNotificationTapBehavior,
+                isQuickAction: false
+            )
+            if AppSettings.shared.isPaired {
+                DuoNotificationStore.shared.ingestRemotePush(
+                    title: tappedTitle,
+                    subtitle: tappedSubtitle,
+                    body: tappedBody,
+                    categoryIdentifier: rawCategory,
+                    cascadeId: tappedCascadeId,
+                    gatewayId: gwId,
+                    timestamp: tappedDate,
+                    isRead: !shouldOpenNotifCenter
+                )
+            }
+            if shouldOpenNotifCenter {
+                PushNotificationManager.shared.route(
+                    .notificationCenter(highlightCascadeId: tappedCascadeId, gatewayId: gwId)
+                )
+                completionHandler()
+                return
+            }
             if rawCategory == Self.categoryError {
                 AppReviewManager.shared.recordFriction()
             } else if rawCategory == Self.categoryComplete,

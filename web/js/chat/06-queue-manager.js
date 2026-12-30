@@ -22,7 +22,8 @@ const LocalQueueManager = {
     try { storedQueue = localStorage.getItem(`agy_queue_${cascadeId}`); } catch (_) {}
     if (storedQueue) {
       try {
-        this.queue = JSON.parse(storedQueue);
+        const parsed = JSON.parse(storedQueue);
+        this.queue = Array.isArray(parsed) ? parsed : [];
       } catch (e) {
         this.queue = [];
       }
@@ -592,8 +593,14 @@ const LocalQueueManager = {
         };
         if (Array.isArray(item.media) && item.media.length > 0) {
           payload.media = item.media.map(raw => {
+            const isDataUrl = /^data:/i.test(raw);
             const cleaned = raw.includes(",") ? raw.split(",").slice(1).join(",") : raw;
-            return { inlineData: cleaned, mimeType: "image/jpeg" };
+            const mimeMatch = isDataUrl ? raw.match(/^data:([^;]+);/i) : null;
+            const fallback = (mimeMatch && mimeMatch[1]) ? mimeMatch[1] : "image/jpeg";
+            const mimeType = typeof inferImageMimeFromBase64Prefix === "function"
+              ? inferImageMimeFromBase64Prefix(cleaned, fallback)
+              : fallback;
+            return { inlineData: cleaned, mimeType };
           });
         }
         const sendHeaders = { "X-Client-Message-Id": clientMsgId };
@@ -801,8 +808,14 @@ const LocalQueueManager = {
           for (const it of items) {
             if (Array.isArray(it.media)) {
               for (const raw of it.media) {
+                const isDataUrl = /^data:/i.test(raw);
                 const cleaned = raw.includes(",") ? raw.split(",").slice(1).join(",") : raw;
-                mergedMedia.push({ inlineData: cleaned, mimeType: "image/jpeg" });
+                const mimeMatch = isDataUrl ? raw.match(/^data:([^;]+);/i) : null;
+                const fallback = (mimeMatch && mimeMatch[1]) ? mimeMatch[1] : "image/jpeg";
+                const mimeType = typeof inferImageMimeFromBase64Prefix === "function"
+                  ? inferImageMimeFromBase64Prefix(cleaned, fallback)
+                  : fallback;
+                mergedMedia.push({ inlineData: cleaned, mimeType });
               }
             }
           }
@@ -828,6 +841,11 @@ const LocalQueueManager = {
         connectStreamWs(targetCascadeId);
       }
     } catch (err) {
+      if (this._cancelledClientIds) {
+        for (const it of items) {
+          if (it && it.clientMessageId) this._cancelledClientIds.delete(it.clientMessageId);
+        }
+      }
       const tempEl = document.getElementById(tempId);
       if (tempEl) tempEl.remove();
       if (activeCascadeId === targetCascadeId) {
@@ -924,7 +942,10 @@ const LocalQueueManager = {
           if (!b64 || existingBase64.has(b64)) continue;
           existingBase64.add(b64);
           const mimeMatch = isDataUrl ? raw.match(/^data:([^;]+);/i) : null;
-          const mimeType = mimeMatch && mimeMatch[1] ? mimeMatch[1] : "image/jpeg";
+          const fallbackMime = mimeMatch && mimeMatch[1] ? mimeMatch[1] : "image/jpeg";
+          const mimeType = typeof inferImageMimeFromBase64Prefix === "function"
+            ? inferImageMimeFromBase64Prefix(b64, fallbackMime)
+            : fallbackMime;
           pendingImages.push({
             id: `queue-img-${Date.now()}-${idx}`,
             attachmentId: "",
@@ -1052,16 +1073,20 @@ const LocalQueueManager = {
     if (this.queueMode === next) return;
     this.queueMode = next;
     this.render();
-    if (!activeCascadeId) return;
+    const targetCascadeId = activeCascadeId;
+    if (!targetCascadeId) return;
+    const reqSeq = (this._queueModeSeq = (this._queueModeSeq || 0) + 1);
     try {
       const res = await fetch("/gateway/queue-mode", {
         method: "PUT",
         credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cascadeId: activeCascadeId, mode: next }),
+        body: JSON.stringify({ cascadeId: targetCascadeId, mode: next }),
       });
+      if (reqSeq !== this._queueModeSeq || activeCascadeId !== targetCascadeId) return;
       if (res.ok) {
         const d = await res.json().catch(() => null);
+        if (reqSeq !== this._queueModeSeq || activeCascadeId !== targetCascadeId) return;
         if (d && d.mode) this.setQueueMode(d.mode);
       }
     } catch (_) {}
@@ -1105,16 +1130,20 @@ const LocalQueueManager = {
     if (Array.isArray(item.media) && item.media.length > 0) {
       for (const raw of item.media) {
         if (!raw) continue;
-        mediaImgs.push(raw.startsWith("data:") ? raw : `data:image/jpeg;base64,${raw}`);
+        const dataSrc = raw.startsWith("data:") ? raw : `data:image/jpeg;base64,${raw}`;
+        mediaImgs.push({ thumb: dataSrc, orig: dataSrc });
       }
     } else {
       const cleanUrls = this._filterImageUrls(item.imageUrls);
       for (const u of cleanUrls) {
-        mediaImgs.push(typeof resolveMediaRawUrl === "function" ? resolveMediaRawUrl(u) : u);
+        const raw = typeof resolveMediaRawUrl === "function" ? resolveMediaRawUrl(u) : u;
+        const orig = typeof resolveImageOriginalUrl === "function" ? resolveImageOriginalUrl(raw) : raw;
+        const thumb = typeof withImagePreviewUrl === "function" ? withImagePreviewUrl(raw, "thumb") : raw;
+        mediaImgs.push({ thumb: thumb || orig, orig: orig || thumb });
       }
     }
     const mediaHtml = mediaImgs.length > 0
-      ? `<div class="mgy-queued-preview-media">${mediaImgs.map((src) => `<img src="${escapeHtml(src)}" data-action="preview-image" data-src="${escapeHtml(src)}" alt="attachment" />`).join("")}</div>`
+      ? `<div class="mgy-queued-preview-media">${mediaImgs.map(({ thumb, orig }) => `<img src="${escapeHtml(thumb)}" data-action="open-image" data-original-url="${escapeHtml(orig)}" data-thumb-url="${escapeHtml(thumb)}" data-src="${escapeHtml(orig)}" data-title="${escapeHtml(tr("图片"))}" alt="attachment" />`).join("")}</div>`
       : "";
     const rawId = item.id;
     const navHtml = total > 1
@@ -1159,9 +1188,15 @@ const LocalQueueManager = {
         }
         return;
       }
-      const img = e.target.closest("img[data-src]");
-      if (img && typeof window.openImagePreview === "function") {
-        window.openImagePreview(img.getAttribute("data-src"));
+      const img = e.target.closest("img[data-original-url], img[data-src]");
+      if (img) {
+        e.stopPropagation();
+        const origSrc = img.getAttribute("data-original-url") || img.getAttribute("data-src") || img.currentSrc || img.getAttribute("src") || "";
+        const thumbSrc = img.getAttribute("data-thumb-url") || img.currentSrc || img.getAttribute("src") || origSrc;
+        const title = img.getAttribute("data-title") || tr("图片");
+        if (origSrc && typeof ImageViewerManager !== "undefined" && typeof ImageViewerManager.open === "function") {
+          ImageViewerManager.open(origSrc, title, thumbSrc);
+        }
         return;
       }
       const actBtn = e.target.closest("[data-preview-act]");
@@ -1220,6 +1255,9 @@ const LocalQueueManager = {
       listEl.innerHTML = "";
       this._lastRenderSig = "empty";
       this._lastListSig = "";
+      if (typeof ScheduledQueueManager !== "undefined" && typeof ScheduledQueueManager.onQueueVisibilityChanged === "function") {
+        ScheduledQueueManager.onQueueVisibilityChanged();
+      }
       return;
     }
 
@@ -1279,6 +1317,9 @@ const LocalQueueManager = {
 
     cardEl.classList.remove("hidden");
     countEl.textContent = this.queue.length;
+    if (typeof ScheduledQueueManager !== "undefined" && typeof ScheduledQueueManager.onQueueVisibilityChanged === "function") {
+      ScheduledQueueManager.onQueueVisibilityChanged();
+    }
 
     const headerDelivEl = document.getElementById("queued-header-delivery");
     if (headerDelivEl) {
@@ -1370,10 +1411,12 @@ const LocalQueueManager = {
       if (item.media && item.media.length > 0) {
         const raw = item.media[0];
         const src = raw.startsWith("data:") ? raw : `data:image/jpeg;base64,${raw}`;
-        thumbHtml = `<img class="queued-item-thumb" src="${escapeHtml(src)}" alt="attachment" />`;
+        thumbHtml = `<img class="queued-item-thumb" src="${escapeHtml(src)}" data-action="open-image" data-original-url="${escapeHtml(src)}" data-thumb-url="${escapeHtml(src)}" data-title="${escapeHtml(tr("图片"))}" alt="attachment" />`;
       } else if (cleanImgUrls.length > 0) {
-        const thumbSrc = typeof resolveThumbnailRawUrl === "function" ? resolveThumbnailRawUrl(cleanImgUrls[0]) : cleanImgUrls[0];
-        thumbHtml = `<img class="queued-item-thumb" src="${escapeHtml(thumbSrc)}" alt="attachment" />`;
+        const rawSrc = typeof resolveMediaRawUrl === "function" ? resolveMediaRawUrl(cleanImgUrls[0]) : cleanImgUrls[0];
+        const origSrc = typeof resolveImageOriginalUrl === "function" ? resolveImageOriginalUrl(rawSrc) : rawSrc;
+        const thumbSrc = typeof resolveThumbnailRawUrl === "function" ? resolveThumbnailRawUrl(cleanImgUrls[0]) : rawSrc;
+        thumbHtml = `<img class="queued-item-thumb" src="${escapeHtml(thumbSrc)}" data-action="open-image" data-original-url="${escapeHtml(origSrc)}" data-thumb-url="${escapeHtml(thumbSrc)}" data-title="${escapeHtml(tr("图片"))}" alt="attachment" />`;
       }
       const safeId = escapeHtml(String(item.id ?? ""));
       const qDeliveryStatus = this.getDeliveryStatus(item);

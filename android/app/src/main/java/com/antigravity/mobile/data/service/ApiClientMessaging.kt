@@ -56,13 +56,85 @@ import com.antigravity.mobile.data.service.ApiClient.Companion.stripFileSchemeFo
 import com.antigravity.mobile.data.service.ApiClient.Companion.stripImagePreview
 import com.antigravity.mobile.data.service.ApiClient.Companion.withImagePreview
 
+private val MISSING_INBOX_ATTACHMENT_NEEDLES = listOf(
+    "not found in inbox",
+    "附件不存在或已过期",
+    "附件不存在或已過期",
+    "attachment not found or expired",
+    "添付ファイルが存在しないか期限切れ",
+    "вложение не найдено или устарело",
+    "вкладення не знайдено або термін минув",
+    "ek bulunamadı veya süresi doldu",
+    "tệp đính kèm không tồn tại hoặc đã hết hạn",
+    "첨부 파일이 없거나 만료되었습니다",
+    "anexo não encontrado ou expirado",
+    "adjunto no encontrado o expirado",
+    "anhang nicht gefunden oder abgelaufen",
+    "pièce jointe introuvable ou expirée",
+    "lampiran tidak ditemukan atau kedaluwarsa",
+    "lampiran tidak ditemui atau tamat tempoh",
+    "ไม่พบไฟล์แนบหรือหมดอายุแล้ว",
+    "allegato non trovato o scaduto",
+    "załącznik nie istnieje lub wygasł",
+    "المرفق غير موجود أو منتهي الصلاحية",
+    "הקובץ המצורף לא נמצא או פג תוקפו"
+)
+
+internal fun isMissingInboxAttachmentMessage(raw: String?): Boolean {
+    val lower = raw?.trim()?.lowercase().orEmpty()
+    if (lower.isEmpty()) return false
+    return MISSING_INBOX_ATTACHMENT_NEEDLES.any { lower.contains(it) }
+}
+
+internal fun isMissingInboxAttachmentError(err: Throwable?): Boolean {
+    if (err == null) return false
+    return isMissingInboxAttachmentMessage(err.message)
+}
+
+internal fun detectImageMimeType(bytes: ByteArray, fallback: String = "image/jpeg"): String {
+    if (bytes.size >= 8 &&
+        bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte() &&
+        bytes[4] == 0x0D.toByte() && bytes[5] == 0x0A.toByte() && bytes[6] == 0x1A.toByte() && bytes[7] == 0x0A.toByte()
+    ) {
+        return "image/png"
+    }
+    if (bytes.size >= 3 &&
+        bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()
+    ) {
+        return "image/jpeg"
+    }
+    if (bytes.size >= 6 &&
+        bytes[0] == 0x47.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte() && bytes[3] == 0x38.toByte() &&
+        (bytes[4] == 0x37.toByte() || bytes[4] == 0x39.toByte()) && bytes[5] == 0x61.toByte()
+    ) {
+        return "image/gif"
+    }
+    if (bytes.size >= 12 &&
+        bytes[0] == 0x52.toByte() && bytes[1] == 0x49.toByte() && bytes[2] == 0x46.toByte() && bytes[3] == 0x46.toByte() &&
+        bytes[8] == 0x57.toByte() && bytes[9] == 0x45.toByte() && bytes[10] == 0x42.toByte() && bytes[11] == 0x50.toByte()
+    ) {
+        return "image/webp"
+    }
+    if (bytes.size >= 2 && bytes[0] == 0x42.toByte() && bytes[1] == 0x4D.toByte()) {
+        return "image/bmp"
+    }
+    if (bytes.size >= 12 &&
+        bytes[4] == 0x66.toByte() && bytes[5] == 0x74.toByte() && bytes[6] == 0x79.toByte() && bytes[7] == 0x70.toByte()
+    ) {
+        val brand = String(bytes, 8, 4, Charsets.US_ASCII).lowercase()
+        return if (brand == "avif" || brand == "avis") "image/avif" else "image/heic"
+    }
+    return fallback.trim().ifBlank { "image/jpeg" }
+}
+
 internal suspend fun ApiClient.fetchMessagesImpl(
     cascadeId: String,
     limit: Int,
     offset: Int?,
     fromOffset: Int?,
     afterOffset: Int?,
-    knownEpoch: String?
+    knownEpoch: String?,
+    lastMessageId: String? = null
 ) : Result<StreamUpdatePayload> = withContext(Dispatchers.IO) {
     if (!CacheManager.isValidCascadeId(cascadeId)) {
         return@withContext Result.failure(IllegalArgumentException("无效的会话 ID".loc))
@@ -75,6 +147,9 @@ internal suspend fun ApiClient.fetchMessagesImpl(
     afterOffset?.let { urlBuilder.append("&afterOffset=$it") }
     knownEpoch?.takeIf { it.isNotBlank() }?.let {
         urlBuilder.append("&knownEpoch=${URLEncoder.encode(it, "UTF-8")}")
+    }
+    lastMessageId?.takeIf { it.isNotBlank() }?.let {
+        urlBuilder.append("&lastMessageId=${URLEncoder.encode(it, "UTF-8")}")
     }
 
     try {
@@ -196,6 +271,13 @@ internal suspend fun ApiClient.sendMessageImpl(
                     } else {
                         return@withContext Result.failure(buildHttpFailureException(response, "发送失败".loc))
                     }
+                } else if (response.code == 400) {
+                    val (_, detail) = ErrorDiagnostics.extractResponseSummary(response)
+                    if (isMissingInboxAttachmentMessage(detail)) {
+                        // Cloud draft referenced an attachment already pruned from host Inbox: fall through.
+                    } else {
+                        return@withContext Result.failure(buildHttpFailureException(response, "发送失败".loc))
+                    }
                 } else {
                     return@withContext Result.failure(buildHttpFailureException(response, "发送失败".loc))
                 }
@@ -221,7 +303,7 @@ internal suspend fun ApiClient.sendMessageImpl(
                 images.forEach { (bytes, mime) ->
                     addJsonObject {
                         put("inlineData", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                        put("mimeType", mime)
+                        put("mimeType", detectImageMimeType(bytes, mime))
                     }
                 }
             }
@@ -808,6 +890,7 @@ internal suspend fun ApiClient.triggerAutoCompactImpl(
 
 internal suspend fun ApiClient.submitInteractionImpl(
     cascadeId: String,
+    sourceCascadeId: String? = null,
     trajectoryId: String,
     stepIndex: Int,
     type: String,
@@ -828,6 +911,7 @@ internal suspend fun ApiClient.submitInteractionImpl(
     val reqObj = InteractionSubmitRequest(
         cascadeId = cascadeId,
         requestId = requestId,
+        sourceCascadeId = sourceCascadeId?.trim()?.takeIf { it.isNotEmpty() },
         trajectoryId = trajectoryId,
         stepIndex = stepIndex,
         expectedStepIndex = expectedStepIndex,

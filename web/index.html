@@ -6,8 +6,8 @@
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="color-scheme" content="light dark" />
-  <link rel="manifest" href="/manifest-en.json" />
-  <script src="/js/boot.js?v=33"></script>
+  <link rel="manifest" href="/manifest.json" />
+  <script src="/js/boot.js?v=42"></script>
   <meta name="theme-color" media="(prefers-color-scheme: light)" content="#f2f2f7" />
   <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0f172a" />
   <meta name="theme-color" id="meta-theme-color" content="#0f172a" />
@@ -16,7 +16,7 @@
   <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png?v=4" />
   <link rel="icon" type="image/png" sizes="192x192" href="/icons/icon-192.png?v=4" />
   <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png?v=4" />
-  <link rel="stylesheet" href="/style.css?v=139" />
+  <link rel="stylesheet" href="/style.css?v=151" />
   <link rel="stylesheet" href="/js/vendor/katex/katex.min.css?v=1" data-mgy-katex-css="1" />
 </head>
 <body>
@@ -107,6 +107,21 @@
 
         <!-- iOS .searchable Search Bar -->
         <div class="ios-search-bar">
+          <button
+            type="button"
+            id="btn-home-quick-menu"
+            class="search-filter-circle-btn"
+            aria-label="列表展示"
+            data-i18n-aria="列表展示"
+            aria-haspopup="menu"
+            aria-expanded="false"
+          >
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="4" y1="6" x2="20" y2="6"></line>
+              <line x1="7" y1="12" x2="17" y2="12"></line>
+              <line x1="10" y1="18" x2="14" y2="18"></line>
+            </svg>
+          </button>
           <div class="search-capsule">
             <svg class="search-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
               <circle cx="11" cy="11" r="8"></circle>
@@ -333,6 +348,34 @@
         <!-- 运行中的子代理（js/subagents.js）：结束或关停后自动收起 -->
         <div id="subagents-card" class="subagents-card hidden"></div>
 
+        <!-- Floating Scheduled Prompts Card (Stationary Bottom Header — expands upward so toggle stays fixed) -->
+        <div id="scheduled-messages-card" class="scheduled-messages-card hidden" data-testid="scheduled-messages-card">
+          <div id="scheduled-content-wrapper" class="scheduled-content-wrapper">
+            <div id="scheduled-top-status" class="scheduled-top-status hidden"></div>
+            <div id="scheduled-items-list" class="scheduled-items-list"></div>
+          </div>
+          <div class="scheduled-header" id="scheduled-header-bar">
+            <div class="scheduled-header-left">
+              <svg class="scheduled-header-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="9"></circle>
+                <polyline points="12 7 12 12 15.5 14"></polyline>
+              </svg>
+              <span class="scheduled-title" data-i18n="定时发送">定时发送</span>
+              <span id="scheduled-badge-count" class="scheduled-badge">0</span>
+              <span id="scheduled-error-pill" class="scheduled-error-pill hidden"></span>
+              <span id="scheduled-next-pill" class="scheduled-next-pill hidden"></span>
+            </div>
+            <div class="scheduled-header-right">
+              <button id="btn-scheduled-expand" class="queued-expand-pill scheduled-expand-pill" type="button" aria-label="折叠定时发送" title="折叠/展开定时发送" data-testid="scheduled-messages-expand-button">
+                <span id="scheduled-expand-label" data-i18n="收起">收起</span>
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 -960 960 960" fill="currentColor" class="expand-arrow">
+                  <path d="M480-345 240-585l43-43 197 197 197-197 43 43-240 240Z"></path>
+                </svg>
+              </button>
+            </div>
+          </div>
+        </div>
+
         <!-- Floating Queued Messages Card (Stationary Bottom Header — expands upward so toggle stays fixed) -->
         <div id="queued-messages-card" class="queued-messages-card hidden" data-testid="queued-messages-card">
           <div id="queued-content-wrapper" class="queued-content-wrapper">
@@ -438,7 +481,7 @@
 
           <!-- Quick Action Chips (Add Image, Suggested Reply, Model Switch, Slash Command, Commit & Push, Proceed) -->
           <div class="quick-actions-chips" id="quick-actions-bar">
-            <button id="btn-add-image" class="chip-pill chip-add-image" type="button" title="添加图片或附件 (音视频最高 200 MB)" aria-label="添加图片或附件">
+            <button id="btn-add-image" class="chip-pill chip-add-image" type="button" title="添加图片或附件 (音视频最高 200 MB)" aria-label="添加图片或附件" aria-haspopup="menu" aria-expanded="false">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                 <line x1="12" y1="5" x2="12" y2="19"></line>
                 <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -857,15 +900,13 @@
                 <option value="ms" data-i18n-skip="1">Bahasa Melayu</option>
               </select>
             </div>
-            <div class="ios-cell between">
-              <span class="cell-label">界面与代码字号</span>
-              <select id="settings-font-size-scale" aria-label="界面与代码字号" style="background: transparent; color: var(--ios-label, #fff); border: none; font-size: 13px; font-weight: 500; outline: none; padding: 4px;">
-                <option value="compact">紧凑 (90%)</option>
-                <option value="default" selected>标准 (100%)</option>
-                <option value="comfortable">舒适 (115%)</option>
-                <option value="large">大号 (130%)</option>
-              </select>
-            </div>
+            <button id="btn-open-font-size-settings" class="ios-cell-button between settings-nav-row" type="button" data-search-keywords="font size text scale zoom slider preview 90 95 100 105 110 115 120 125 130 字号 字体 缩放 滑块 预览 大小">
+              <span class="cell-label" data-i18n="字号缩放">字号缩放</span>
+              <span class="settings-nav-trailing">
+                <span id="settings-font-size-summary" class="cell-value">标准 (100%)</span>
+                <svg class="settings-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              </span>
+            </button>
             <button id="btn-open-home-list-settings" class="ios-cell-button between settings-nav-row" type="button" data-search-keywords="home interface home list title quota group workspace folder collapse status filter overflow git branch badge pace cursor 首页 界面 列表 标题 配额 分组 工作区 折叠 状态 筛选 分支 标签 堆积抽屉 配额条 匀速 刻度">
               <span class="cell-label" data-i18n="首页界面">首页界面</span>
               <span class="settings-nav-trailing">
@@ -951,6 +992,68 @@
           </div>
         </div>
         <div id="settings-sub-body" class="sheet-body settings-page settings-page-sub">
+          <div id="settings-sub-font-size" class="font-scale-subpage hidden">
+            <div class="font-scale-preview-canvas">
+              <div class="font-scale-preview-caption" data-i18n="实时预览 · 当前设备气泡行宽">实时预览 · 当前设备气泡行宽</div>
+              <div class="message-row user">
+                <div class="bubble font-scale-preview-user-bubble" data-i18n="拖滑块或点刻度，实时预览不同字号在气泡里的换行与阅读观感。">拖滑块或点刻度，实时预览不同字号在气泡里的换行与阅读观感。</div>
+              </div>
+              <div class="message-row agent">
+                <div class="bubble font-scale-preview-agent-bubble">
+                  <div class="markdown-body">
+                    <p data-i18n="当前字号兼顾单行字数与阅读呼吸感，正文与代码块按比例同步微调。">当前字号兼顾单行字数与阅读呼吸感，正文与代码块按比例同步微调。</p>
+                    <ul class="ios-list">
+                      <li id="font-scale-preview-li-1"></li>
+                      <li id="font-scale-preview-li-2"></li>
+                    </ul>
+                    <div class="code-block-card font-scale-preview-code-wrap">
+                      <div class="code-block-header">
+                        <span class="code-block-lang" data-i18n-skip="1"><span class="code-block-dot" style="background:#3178c6;"></span>TypeScript</span>
+                      </div>
+                      <pre class="code-block-pre"><code data-i18n-skip="1">const bodySize = 15.0 * bodyScale;
+const codeSize = 13.0 * codeScale;</code></pre>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div class="font-scale-slider-dock">
+              <div class="font-scale-dock-header">
+                <div class="font-scale-dock-readout">
+                  <span id="font-scale-current-pct" class="font-scale-pct">100%</span>
+                  <span id="font-scale-metrics" class="font-scale-metrics">正文 15.0px · 代码 13.0px</span>
+                </div>
+                <button id="btn-font-scale-reset" class="font-scale-reset-btn hidden" type="button" data-i18n="恢复默认">恢复默认</button>
+              </div>
+              <div class="font-scale-slider-row">
+                <button id="btn-font-scale-dec" class="font-scale-step-btn font-scale-step-small" type="button" aria-label="缩小字号" data-i18n-aria="缩小字号"><span aria-hidden="true" data-i18n-skip="1">A</span></button>
+                <div class="font-scale-track-wrap" id="font-scale-track-wrap">
+                  <div class="font-scale-track-base"></div>
+                  <div class="font-scale-track-fill" id="font-scale-track-fill"></div>
+                  <div class="font-scale-ticks" id="font-scale-ticks" aria-hidden="true"></div>
+                  <div class="font-scale-thumb" id="font-scale-thumb" aria-hidden="true"></div>
+                  <input
+                    type="range"
+                    id="settings-font-size-slider"
+                    class="font-scale-range-input"
+                    min="0"
+                    max="8"
+                    step="1"
+                    value="2"
+                    aria-label="字号缩放"
+                  />
+                </div>
+                <button id="btn-font-scale-inc" class="font-scale-step-btn font-scale-step-large" type="button" aria-label="放大字号" data-i18n-aria="放大字号"><span aria-hidden="true" data-i18n-skip="1">A</span></button>
+              </div>
+              <div class="font-scale-anchors" id="font-scale-anchors">
+                <button type="button" class="font-scale-anchor" data-step-index="0" style="--anchor-idx: 0;" data-i18n-skip="1">90%</button>
+                <button type="button" class="font-scale-anchor is-baseline" data-step-index="2" style="--anchor-idx: 2;" data-i18n="标准">标准</button>
+                <button type="button" class="font-scale-anchor" data-step-index="5" style="--anchor-idx: 5;" data-i18n-skip="1">115%</button>
+                <button type="button" class="font-scale-anchor" data-step-index="8" style="--anchor-idx: 8;" data-i18n-skip="1">130%</button>
+              </div>
+            </div>
+          </div>
+
           <div id="settings-sub-home-list" class="hidden">
             <div class="quota-section-header" style="margin: 6px 4px 6px;" data-i18n="标题与配额">标题与配额</div>
             <div class="ios-grouped-section compact-subpanel">
@@ -994,7 +1097,7 @@
                 <input type="checkbox" id="settings-wb-folder-collapse" class="ios-switch-input" />
               </label>
             </div>
-            <div class="settings-note" style="margin: 6px 4px 12px;" data-i18n="在首页长按或右键配额条，也可快速开关「列表分组」「状态筛选」与「分支标签」。">在首页长按或右键配额条，也可快速开关「列表分组」「状态筛选」与「分支标签」。</div>
+            <div class="settings-note" style="margin: 6px 4px 12px;" data-i18n="在首页点击搜索框左侧按钮，也可快速开关「列表分组」「状态筛选」「分支标签」或查看「已归档」。">在首页点击搜索框左侧按钮，也可快速开关「列表分组」「状态筛选」「分支标签」或查看「已归档」。</div>
           </div>
 
           <div id="settings-sub-chat-interface" class="hidden">
@@ -1144,7 +1247,7 @@
                   <button type="button" class="settings-seg-btn" data-delivery-strategy="immediate" aria-pressed="false" data-i18n="立即发送">立即发送</button>
                   <button type="button" class="settings-seg-btn active" data-delivery-strategy="queue" aria-pressed="true" data-i18n="排队等待">排队等待</button>
                 </div>
-                <span id="settings-delivery-strategy-hint" class="compact-subdesc settings-delivery-strategy-hint" data-i18n="快捷操作：运行中长按发送键或按 Ctrl/⌘+Enter 可直接立即发送，无需修改此设置">快捷操作：运行中长按发送键或按 Ctrl/⌘+Enter 可直接立即发送，无需修改此设置</span>
+                <span id="settings-delivery-strategy-hint" class="compact-subdesc settings-delivery-strategy-hint" data-i18n="快捷操作：运行中长按发送键或按 Ctrl/⌘+Shift+Enter 可直接立即发送，无需修改此设置">快捷操作：运行中长按发送键或按 Ctrl/⌘+Shift+Enter 可直接立即发送，无需修改此设置</span>
               </div>
               <label id="settings-managed-queue-row" class="ios-cell between compact-subcell-page" for="settings-display-managed-queue" style="cursor: pointer;">
                 <div class="compact-subtext">
@@ -1257,12 +1360,26 @@
             <div class="settings-note" style="margin: 6px 4px 12px;">以上实时弹窗、提示音与桌面通知仅保存在当前浏览器，不会覆盖其他设备的本地提醒设置。</div>
             <div class="quota-section-header" style="margin: 14px 4px 6px;">任务与对话提醒（跨设备网关同步）</div>
             <div class="ios-grouped-section compact-subpanel">
+              <label id="settings-alert-task-approval-row" class="ios-cell between compact-subcell-page" for="settings-alert-task-approval" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">审批与提问</span>
+                  <span class="compact-subdesc">命令审批、方案确认或 Agent 提问时提醒</span>
+                </div>
+                <input type="checkbox" id="settings-alert-task-approval" data-alert-key="task_approval" class="ios-switch-input" checked />
+              </label>
               <label class="ios-cell between compact-subcell-page" for="settings-alert-task-completion" style="cursor: pointer;">
                 <div class="compact-subtext">
-                  <span class="cell-label">任务完成与失败</span>
-                  <span class="compact-subdesc">任务执行完毕或异常终止时提醒</span>
+                  <span id="settings-alert-task-completion-title" class="cell-label">任务完成</span>
+                  <span id="settings-alert-task-completion-desc" class="compact-subdesc">任务正常执行完毕时提醒</span>
                 </div>
                 <input type="checkbox" id="settings-alert-task-completion" data-alert-key="task_completion" class="ios-switch-input" checked />
+              </label>
+              <label id="settings-alert-task-error-row" class="ios-cell between compact-subcell-page" for="settings-alert-task-error" style="cursor: pointer;">
+                <div class="compact-subtext">
+                  <span class="cell-label">任务失败与异常</span>
+                  <span class="compact-subdesc">任务执行失败或异常终止时提醒</span>
+                </div>
+                <input type="checkbox" id="settings-alert-task-error" data-alert-key="task_error" class="ios-switch-input" checked />
               </label>
               <label class="ios-cell between compact-subcell-page" for="settings-alert-task-stall" style="cursor: pointer;">
                 <div class="compact-subtext">
@@ -1278,8 +1395,18 @@
                 </div>
                 <input type="checkbox" id="settings-alert-cache-miss" data-alert-key="cache_miss" class="ios-switch-input" checked />
               </label>
+              <button type="button" id="btn-alert-auto-compact" class="ios-cell-button between settings-nav-row compact-subcell-page alert-auto-compact-row">
+                <div class="compact-subtext">
+                  <div class="alert-auto-compact-head">
+                    <span class="cell-label" data-i18n="上下文压缩建议">上下文压缩建议</span>
+                    <span id="settings-alert-auto-compact-summary" class="cell-value alert-auto-compact-value" data-i18n-skip="1">已关闭</span>
+                  </div>
+                  <span class="compact-subdesc" data-i18n="上下文达阈值或闲置冷却时提醒，点击配置模式与阈值">上下文达阈值或闲置冷却时提醒，点击配置模式与阈值</span>
+                </div>
+                <svg class="settings-chevron" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"></polyline></svg>
+              </button>
             </div>
-            <div class="settings-note" style="margin: 6px 4px 14px;">审批请求与 Agent 提问在推送开启时始终提醒，确保离席不漏批。</div>
+            <div id="settings-alert-task-footer" class="settings-note" style="margin: 6px 4px 14px;">可按需关闭「任务完成」，仅在需要审批、提问或任务失败时接收推送。</div>
             <div class="quota-section-header" style="margin: 6px 4px 6px;">额度提醒</div>
             <div class="ios-grouped-section compact-subpanel">
               <label class="ios-cell between compact-subcell-page" for="settings-alert-quota-low" style="cursor: pointer;">
@@ -1884,7 +2011,7 @@
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                   </span>
                   <div class="compact-subtext">
-                    <span class="cell-label">全自动 (无沙箱)</span>
+                    <span class="cell-label">Turbo 全自动 (无沙箱)</span>
                     <span class="compact-subdesc">关闭终端沙箱并自动放行命令与跨区写入</span>
                   </div>
                 </div>
@@ -2036,6 +2163,7 @@
               <!-- Populated dynamically via JS -->
             </div>
             <div id="quota-auto-switch-wrap" class="hidden"></div>
+            <div id="quota-warmup-wrap"></div>
             <div id="quota-footer" class="quota-footer"></div>
           </div>
 
@@ -2220,6 +2348,9 @@
             <span id="md-viewer-subtitle" class="sheet-subtitle md-viewer-subtitle"></span>
           </div>
           <div class="md-viewer-header-actions">
+            <button id="btn-md-viewer-expand" class="sheet-header-btn md-viewer-icon-btn mgy-desktop-expand-btn hidden" type="button" aria-label="全屏查看" title="全屏查看" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
+            </button>
             <button id="btn-md-viewer-add-to-chat" class="sheet-header-btn md-viewer-mode-btn" type="button" aria-label="引用到对话" title="引用选区或文档到对话">引用</button>
             <button id="btn-md-viewer-latex-mode" class="sheet-header-btn md-viewer-mode-btn hidden" type="button" aria-label="源码">源码</button>
             <button id="btn-md-viewer-history" class="sheet-header-btn md-viewer-icon-btn hidden" type="button" aria-label="历史版本快照" title="历史版本快照">
@@ -2278,7 +2409,7 @@
         <div class="ios-actionsheet-group">
           <div class="ios-actionsheet-header">
             <span class="actionsheet-title">确定删除此会话吗？</span>
-            <span class="actionsheet-subtitle">此操作将永久删除会话记录且无法撤销。</span>
+            <span id="actionsheet-delete-subtitle" class="actionsheet-subtitle">此操作将永久删除会话记录且无法撤销。</span>
           </div>
           <button id="btn-actionsheet-delete-confirm" class="ios-actionsheet-btn destructive" type="button">删除会话</button>
         </div>
@@ -2305,13 +2436,13 @@
       </div>
     </div>
 
-    <!-- Full-Screen Image Viewer Modal (Lightbox with Zoom & Pan) -->
-    <div id="image-viewer-modal" class="image-viewer-modal hidden" role="dialog" aria-modal="true" aria-label="全屏查看图片">
+    <!-- Full-Screen Image Viewer Modal (Native Top-Layer <dialog> Lightbox with Zoom & Pan) -->
+    <dialog id="image-viewer-modal" class="image-viewer-modal hidden" aria-label="全屏查看图片">
       <div class="image-viewer-backdrop" id="image-viewer-backdrop"></div>
       
       <!-- Top Navigation Bar (iOS Translucent Header) -->
       <div class="image-viewer-navbar">
-        <button id="btn-image-viewer-close" class="image-viewer-nav-btn" aria-label="关闭" title="关闭 (Esc)">
+        <button id="btn-image-viewer-close" class="image-viewer-nav-btn" type="button" aria-label="关闭" title="关闭 (Esc)">
           <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
             <line x1="18" y1="6" x2="6" y2="18"></line>
             <line x1="6" y1="6" x2="18" y2="18"></line>
@@ -2324,14 +2455,14 @@
         </div>
 
         <div class="image-viewer-nav-actions">
-          <button id="btn-image-viewer-download" class="image-viewer-nav-btn" aria-label="下载原图" title="保存/下载原图">
+          <button id="btn-image-viewer-download" class="image-viewer-nav-btn" type="button" aria-label="下载原图" title="保存/下载原图">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
               <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
               <polyline points="7 10 12 15 17 10"></polyline>
               <line x1="12" y1="15" x2="12" y2="3"></line>
             </svg>
           </button>
-          <button id="btn-image-viewer-external" class="image-viewer-nav-btn" aria-label="新标签页打开" title="在新标签页中打开">
+          <button id="btn-image-viewer-external" class="image-viewer-nav-btn" type="button" aria-label="新标签页打开" title="在新标签页中打开">
             <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round">
               <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
               <polyline points="15 3 21 3 21 9"></polyline>
@@ -2354,13 +2485,13 @@
 
       <!-- Floating Bottom Toolbar -->
       <div class="image-viewer-toolbar">
-        <button id="btn-image-zoom-out" class="image-viewer-tool-btn" aria-label="缩小" title="缩小">
+        <button id="btn-image-zoom-out" class="image-viewer-tool-btn" type="button" aria-label="缩小" title="缩小">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
             <line x1="5" y1="12" x2="19" y2="12"></line>
           </svg>
         </button>
         <span id="image-viewer-zoom-label" class="image-viewer-zoom-label">100%</span>
-        <button id="btn-image-zoom-in" class="image-viewer-tool-btn" aria-label="放大" title="放大">
+        <button id="btn-image-zoom-in" class="image-viewer-tool-btn" type="button" aria-label="放大" title="放大">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
             <line x1="12" y1="5" x2="12" y2="19"></line>
             <line x1="5" y1="12" x2="19" y2="12"></line>
@@ -2370,7 +2501,7 @@
         <button id="btn-image-zoom-fit" class="image-viewer-tool-btn text-btn" type="button">适应</button>
         <button id="btn-image-zoom-actual" class="image-viewer-tool-btn text-btn" type="button">1:1</button>
       </div>
-    </div>
+    </dialog>
   </div>
 
   <!-- 扫码配对：实时摄像头 / 拍照识别（见 js/scan.js） -->
@@ -2674,38 +2805,111 @@
     </form>
   </dialog>
 
-  <script defer src="/js/i18n.js?v=76"></script>
+  <dialog id="schedule-prompt-modal" class="sched-modal" aria-labelledby="sched-modal-title" closedby="closerequest">
+    <div class="sched-modal-head">
+      <button type="button" id="btn-sched-cancel" class="sched-nav-btn" data-i18n="取消">取消</button>
+      <h1 id="sched-modal-title" class="sched-modal-title" data-i18n="定时发送">定时发送</h1>
+      <button type="button" id="btn-sched-submit" class="sched-submit-btn" data-i18n="预约">预约</button>
+    </div>
+    <div class="sched-modal-body">
+      <div id="sched-modal-error" class="sched-modal-error hidden" role="alert"></div>
+
+      <div class="sched-prompt-box">
+        <textarea id="sched-prompt-textarea" class="sched-prompt-textarea" rows="4" placeholder="输入要定时发送给 Agent 的指令..." data-i18n-placeholder="输入要定时发送给 Agent 的指令..."></textarea>
+        <div class="sched-prompt-foot">
+          <span id="sched-char-count" class="sched-char-count">0</span>
+        </div>
+      </div>
+
+      <div class="sched-meta-pills">
+        <span class="sched-meta-pill is-static" data-i18n="当前对话单次定时">当前对话单次定时</span>
+        <label class="sched-meta-pill sched-model-pill" for="sched-model-select">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2L2 7l10 5 10-5-10-5z"></path>
+            <path d="M2 17l10 5 10-5"></path>
+            <path d="M2 12l10 5 10-5"></path>
+          </svg>
+          <select id="sched-model-select" class="sched-model-select" aria-label="模型"></select>
+        </label>
+        <span id="sched-att-pill" class="sched-meta-pill hidden"></span>
+      </div>
+
+      <div class="sched-section">
+        <div class="sched-section-label" data-i18n="快速选择">快速选择</div>
+        <div id="sched-preset-grid" class="sched-preset-grid"></div>
+      </div>
+
+      <div class="sched-section">
+        <div class="sched-section-label" data-i18n="自定义时间">自定义时间</div>
+        <div class="sched-datetime-row">
+          <label class="sched-field-card" for="sched-date-input">
+            <span class="sched-field-label" data-i18n="日期">日期</span>
+            <input id="sched-date-input" class="sched-native-input" type="date" />
+          </label>
+          <label class="sched-field-card" for="sched-time-input">
+            <span class="sched-field-label" data-i18n="时间">时间</span>
+            <input id="sched-time-input" class="sched-native-input" type="time" />
+          </label>
+        </div>
+        <div class="sched-countdown-row">
+          <span id="sched-countdown-pill" class="sched-countdown-pill"></span>
+        </div>
+      </div>
+
+      <div id="sched-existing-hint" class="sched-existing-hint hidden"></div>
+
+      <div class="sched-grace-card" id="sched-grace-info">
+        <svg class="sched-grace-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="10"></circle>
+          <line x1="12" y1="16" x2="12" y2="12"></line>
+          <line x1="12" y1="8" x2="12.01" y2="8"></line>
+        </svg>
+        <span id="sched-grace-text"></span>
+      </div>
+    </div>
+  </dialog>
+
+  <dialog id="sched-detail-modal" class="sched-detail-modal" aria-labelledby="sched-detail-title" closedby="any">
+    <div class="sched-detail-head">
+      <h1 id="sched-detail-title" class="sched-detail-title" data-i18n="定时发送详情">定时发送详情</h1>
+      <button type="button" class="sched-detail-close" data-sched-detail-close="1" aria-label="关闭">✕</button>
+    </div>
+    <div id="sched-detail-body" class="sched-detail-body"></div>
+    <div id="sched-detail-foot" class="sched-detail-foot"></div>
+  </dialog>
+
+  <script defer src="/js/i18n.js?v=85"></script>
   <script defer src="/js/shared/mgy_dialog.js?v=5"></script>
   <script defer src="/js/shared/text_interactions.js?v=4"></script>
   <script defer src="/js/shared/browser_alerts.js?v=8"></script>
   <script defer src="/js/shared/events_bus.js?v=1"></script>
   <script defer src="/js/shared/turn_outline.js?v=8"></script>
-  <script defer src="/js/shared/ai_assist_extras.js?v=9"></script>
+  <script defer src="/js/shared/ai_assist_extras.js?v=10"></script>
   <script defer src="/js/shared/composer_extras.js?v=5"></script>
-  <script defer src="/js/shared/power_ux.js?v=4"></script>
+  <script defer src="/js/shared/power_ux.js?v=5"></script>
   <script defer src="/js/shared/ui_prefs_sync.js?v=14"></script>
   <script defer src="/js/shared/drafts_sync.js?v=8"></script>
   <script defer src="/js/e2ee.js?v=19"></script>
-  <script defer src="/js/error_diagnostics.js?v=15"></script>
-  <script defer src="/js/core.js?v=83"></script>
-  <script defer src="/js/nav.js?v=101"></script>
-  <script defer src="/js/wechat_archive.js?v=4"></script>
-  <script defer src="/js/chat.js?v=93"></script>
-  <script defer src="/js/actions.js?v=73"></script>
+  <script defer src="/js/error_diagnostics.js?v=16"></script>
+  <script defer src="/js/core.js?v=90"></script>
+  <script defer src="/js/nav.js?v=108"></script>
+  <script defer src="/js/wechat_archive.js?v=5"></script>
+  <script defer src="/js/chat.js?v=99"></script>
+  <script defer src="/js/actions.js?v=78"></script>
   <script defer src="/js/vendor/katex/katex.min.js?v=1"></script>
   <script defer src="/js/vendor/katex/mhchem.min.js?v=1"></script>
-  <script defer src="/js/media.js?v=64"></script>
-  <script defer src="/js/msgmenu.js?v=17"></script>
-  <script defer src="/js/slash.js?v=12"></script>
-  <script defer src="/js/models.js?v=11"></script>
-  <script defer src="/js/subagents.js?v=8"></script>
+  <script defer src="/js/media.js?v=69"></script>
+  <script defer src="/js/msgmenu.js?v=18"></script>
+  <script defer src="/js/slash.js?v=13"></script>
+  <script defer src="/js/models.js?v=12"></script>
+  <script defer src="/js/subagents.js?v=9"></script>
   <script defer src="/js/swarm.js?v=17"></script>
-  <script defer src="/js/phase3.js?v=46"></script>
-  <script defer src="/js/v233.js?v=34"></script>
+  <script defer src="/js/phase3.js?v=53"></script>
+  <script defer src="/js/v233.js?v=38"></script>
   <script defer src="/js/push_channels.js?v=8"></script>
-  <script defer src="/js/guest_share_host.js?v=4"></script>
+  <script defer src="/js/guest_share_host.js?v=8"></script>
   <!-- init.js 必须最后加载：它在执行时就会调用 initApp()，依赖前面所有脚本里的函数 -->
-  <script defer src="/js/init.js?v=109"></script>
+  <script defer src="/js/init.js?v=119"></script>
   <script src="/js/engine_switcher.js?v=5" defer></script>
 </body>
 </html>

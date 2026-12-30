@@ -76,6 +76,89 @@ func TestTokenSignAndVerify(t *testing.T) {
 	}
 }
 
+func TestVerifyTokenAny_PrimaryAndExtraSecrets(t *testing.T) {
+	now := time.Unix(1795360000, 0)
+	primarySecret := "primary-sg4-secret-0123456789abcdef"
+	legacySecret := "legacy-lax-secret-fedcba9876543210"
+	unknownSecret := "attacker-secret-0000000000000000"
+
+	mkClaims := func(sid string) TokenClaims {
+		return TokenClaims{
+			Version:   1,
+			ShortID:   sid,
+			OwnerHash: "0123456789abcdef0123456789abcdef",
+			Domain:    "r-" + sid + ".jiuge.space",
+			Region:    "global",
+			IssuedAt:  now.Unix(),
+		}
+	}
+
+	primaryTok, err := SignToken(primarySecret, mkClaims("1111aaaa"))
+	if err != nil {
+		t.Fatalf("SignToken primary: %v", err)
+	}
+	legacyTok, err := SignToken(legacySecret, mkClaims("2222bbbb"))
+	if err != nil {
+		t.Fatalf("SignToken legacy: %v", err)
+	}
+	unknownTok, err := SignToken(unknownSecret, mkClaims("3333cccc"))
+	if err != nil {
+		t.Fatalf("SignToken unknown: %v", err)
+	}
+
+	extras := []string{"  ", primarySecret, legacySecret, legacySecret}
+
+	c1, err := VerifyTokenAny(primarySecret, extras, primaryTok, now.Add(time.Minute), 0)
+	if err != nil || c1.ShortID != "1111aaaa" {
+		t.Fatalf("expected primary token to pass, got claims=%+v err=%v", c1, err)
+	}
+
+	c2, err := VerifyTokenAny(primarySecret, extras, legacyTok, now.Add(time.Minute), 0)
+	if err != nil || c2.ShortID != "2222bbbb" {
+		t.Fatalf("expected legacy extra secret token to pass, got claims=%+v err=%v", c2, err)
+	}
+
+	if _, err := VerifyTokenAny(primarySecret, extras, unknownTok, now.Add(time.Minute), 0); err == nil {
+		t.Fatalf("expected unknown secret token to fail")
+	}
+
+	if _, err := VerifyTokenAny(primarySecret, extras, legacyTok, now.Add(2*time.Hour), time.Hour); err == nil {
+		t.Fatalf("expected expired legacy token to fail")
+	}
+
+	// End-to-end Server HTTP check: both primary and extra secrets are accepted on /_mgy_tunnel
+	// (getting past 401 auth into WebSocket upgrade check), while unknown tokens get 401.
+	srv, err := NewServer(ServerConfig{
+		SigningSecret:       primarySecret,
+		ExtraSigningSecrets: []string{"", legacySecret, primarySecret},
+		ControlHosts:        []string{"relay.multigravity.app"},
+		AllowedSuffixes:     []string{".jiuge.space"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	sendAuth := func(tok string) int {
+		req := httptest.NewRequest(http.MethodGet, "https://relay.multigravity.app"+TunnelUpgradePath, nil)
+		req.Host = "relay.multigravity.app"
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rr := httptest.NewRecorder()
+		srv.ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	if code := sendAuth(primaryTok); code == http.StatusUnauthorized {
+		t.Fatalf("expected primary token to pass auth, got 401")
+	}
+	if code := sendAuth(legacyTok); code == http.StatusUnauthorized {
+		t.Fatalf("expected legacy extra secret token to pass auth, got 401")
+	}
+	if code := sendAuth(unknownTok); code != http.StatusUnauthorized {
+		t.Fatalf("expected unknown token to be rejected with 401, got %d", code)
+	}
+}
+
 func TestRelayEndToEnd_HTTP_Streaming_WebSocket_And_OwnerIsolation(t *testing.T) {
 	secret := "e2e-relay-secret"
 
@@ -1146,6 +1229,7 @@ func TestRelayServer_MaxRequestBodyLimit(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timed out waiting for tunnel connect")
 	}
+	waitForTenantTunnelReady(t, srv, "default", domain)
 
 	// 1. Known Content-Length > 4096 rejected immediately with 413 without hitting backend
 	big := bytes.Repeat([]byte("a"), 8192)
@@ -1294,6 +1378,7 @@ func TestRelayServer_PerSIDRateLimitSoftThrottleAndHardCap(t *testing.T) {
 			cancel()
 			t.Fatalf("timed out waiting for client connect")
 		}
+		waitForTenantTunnelReady(t, srv, "default", domain)
 		return cl, cancel
 	}
 
@@ -1372,6 +1457,10 @@ func TestRelayServer_PerSIDRateLimitSoftThrottleAndHardCap(t *testing.T) {
 	// 4. Reconnecting the same SID must NOT reset 24h hard quota!
 	cl1.Stop()
 	cancel1()
+	disconnectDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(disconnectDeadline) && srv.ActiveTunnels() > 0 {
+		time.Sleep(15 * time.Millisecond)
+	}
 	cl2, cancel2 := startClient()
 	defer func() {
 		cl2.Stop()
@@ -1474,6 +1563,7 @@ func TestRelayServer_LegacyCFTunnelMetricsAndRolling24h(t *testing.T) {
 			cancel()
 			t.Fatalf("timeout connecting %s", domain)
 		}
+		waitForTenantTunnelReady(t, srv, "default", domain)
 		return cl, cancel
 	}
 
@@ -1798,6 +1888,7 @@ func TestRelayServer_PerClientIPStreamCapPreventsTunnelStarvation(t *testing.T) 
 	case <-time.After(3 * time.Second):
 		t.Fatalf("timeout waiting for relay tunnel connect")
 	}
+	waitForTenantTunnelReady(t, srv, "default", "r-a1b2c3d4.tw2.multigravity.app")
 
 	// Attacker IP opens 2 slow streams (reaches per-IP cap of 2).
 	var wg sync.WaitGroup
@@ -1839,6 +1930,10 @@ func TestRelayServer_PerClientIPStreamCapPreventsTunnelStarvation(t *testing.T) 
 	if resp3.StatusCode != http.StatusTooManyRequests {
 		close(releaseCh)
 		t.Fatalf("3rd concurrent stream from same IP status = %d, want 429", resp3.StatusCode)
+	}
+	if resp3.Header.Get("Retry-After") != "1" {
+		close(releaseCh)
+		t.Fatalf("3rd concurrent stream Retry-After = %q, want 1", resp3.Header.Get("Retry-After"))
 	}
 
 	// Meanwhile, a DIFFERENT legitimate client IP MUST still succeed!
@@ -2072,6 +2167,7 @@ func TestRelayPerIPQuotaPreventsSIDChurnBypass(t *testing.T) {
 			cancel()
 			t.Fatalf("timeout connecting %s", domain)
 		}
+		waitForTenantTunnelReady(t, srv, "default", domain)
 		return cl, cancel
 	}
 
@@ -2200,6 +2296,7 @@ func TestRelayHealthzDistinguishesActiveVsHistoricalThrottled(t *testing.T) {
 		cancel()
 		t.Fatalf("timeout connecting tunnel")
 	}
+	waitForTenantTunnelReady(t, srv, "default", "r-cccc3333.la1.multigravity.app")
 
 	req, _ := http.NewRequest(http.MethodGet, relayHTTP.URL+"/blob", nil)
 	req.Host = "r-cccc3333.la1.multigravity.app"
@@ -2249,5 +2346,34 @@ func TestRelayHealthzDistinguishesActiveVsHistoricalThrottled(t *testing.T) {
 	}
 	if int(hz2["active_throttled_tunnels"].(float64)) != 0 || hz2["active_top_tunnel_bytes_24h_mb"].(float64) != 0 {
 		t.Fatalf("after disconnect expected active_throttled=0 active_top=0, got %v", hz2)
+	}
+}
+
+func TestRelayServer_DefaultRPSBurstAccommodatesDevPreviewWaterfall(t *testing.T) {
+	const secret = "devpreview-rps-burst-secret"
+	srv, err := NewServer(ServerConfig{
+		SigningSecret:   secret,
+		ControlHosts:    []string{"ctl.dp.multigravity.app"},
+		AllowedSuffixes: []string{".dp.multigravity.app"},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	if srv.quotaCfg.rps != defaultPerTunnelRPS || srv.quotaCfg.rps < 120 {
+		t.Fatalf("default PerTunnelRPS = %v, want >= 120", srv.quotaCfg.rps)
+	}
+	if srv.quotaCfg.rpsBurst != defaultPerTunnelRPSBurst || srv.quotaCfg.rpsBurst < 300 {
+		t.Fatalf("default PerTunnelRPSBurst = %d, want >= 300", srv.quotaCfg.rpsBurst)
+	}
+
+	// Simulate a 200-module Vite cold load arriving within a single millisecond against default limits.
+	now := time.Now()
+	q := newSIDQuotaState("sid-devpreview", srv.quotaCfg, nil, now)
+	for i := 0; i < 200; i++ {
+		if !q.allowRequest(now) {
+			t.Fatalf("request %d/200 unexpectedly tripped default per-tunnel RPS burst (%d)", i+1, srv.quotaCfg.rpsBurst)
+		}
 	}
 }

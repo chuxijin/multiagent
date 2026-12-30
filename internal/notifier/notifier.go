@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,16 @@ const (
 	cacheMissAlertMinStreak       = 3
 	cacheMissAlertMinTokens int64 = 120000
 	cacheMissAlertCooldown        = 1 * time.Hour
+
+	// ActionDismissApproval is the silent push action instructing mobile clients to dismiss approval banners.
+	ActionDismissApproval = "dismiss_approval"
+	// ActionEndLiveActivity is the silent FCM action instructing Android clients to clear/end stuck
+	// Live Updates / Fluid Cloud notifications when a task reaches a terminal state while backgrounded or killed.
+	ActionEndLiveActivity = "end_live_activity"
+	// CategoryLiveActivityEnd is the category accompanying silent Android live-end pushes.
+	CategoryLiveActivityEnd = "live_activity_end"
+
+	liveEndFCMCooldown = 30 * time.Second
 )
 
 // PushMeta carries structured, provider-agnostic context for rich external push cards
@@ -135,9 +146,12 @@ type Notifier struct {
 	cacheMissAuditor *CacheMissShadowAuditor
 	gatewayID        string
 	gatewayName      string
-	hubRelaySender   NotificationSender
-	hubLiveUpdate      func(details *proxy.TrajectoryDetails)
-	hubLiveEnd         func(cascadeID, title, state string, totalSteps int)
+	hubRelaySender        NotificationSender
+	hubLiveUpdate         func(details *proxy.TrajectoryDetails)
+	hubExistingLiveUpdate func(details *proxy.TrajectoryDetails)
+	hubLiveEnd            func(cascadeID, title, state string, totalSteps int)
+	hubLiveEndImmediate   func(cascadeID, title, state string, totalSteps int)
+	hubCascadeRead        func(cascadeID string, readAt time.Time)
 	webAlertSink       func(kind, cascadeID, title, body string)
 	upstreamIsCLI      func() bool
 	upstreamAppID      func() proxy.DesktopAppIdentity
@@ -145,7 +159,9 @@ type Notifier struct {
 	remoteHostResolver      func(cascadeID string) string
 	activeGuestShareChecker func(cascadeID string) bool
 	compactRunningChecker   func(details *proxy.TrajectoryDetails) bool
+	trajectoryAlertGuard    func(details *proxy.TrajectoryDetails, approvalKey string) (suppressAlert, suppressLiveStart, skipLive bool)
 	deferredMu           sync.Mutex
+	deferredClosed       bool
 	deferredApprovals    map[string]*deferredApproval
 	inFlightApprovals    map[string]struct{}
 	inFlightDeferredMeta map[string]*deferredApproval
@@ -630,7 +646,7 @@ func (n *Notifier) AttachPushStore(store *PushDeviceStore) {
 			break
 		}
 	}
-	if fcmClient == nil && !n.cfg.FCMDisabled && (n.cfg.FCMEnabled || store.HasFCMTargets()) {
+	if fcmClient == nil && !n.cfg.FCMDisabled && (n.cfg.FCMEnabled || store.HasFCMTargets() || store.HasFCMLiveTargets()) {
 		fcmCfg := n.cfg
 		fcmCfg.FCMEnabled = true
 		fcmClient = NewFCMClient(fcmCfg)
@@ -718,8 +734,23 @@ func (n *Notifier) UpsertFCMDeviceWithSounds(
 		}
 	}
 
-	var fcmClient *FCMClient
 	hasTargets := store.HasFCMTargets()
+	hasLiveTargets := store.HasFCMLiveTargets()
+	fcmClient := n.ensureFCMClientAttached(store, cleanToken != "" || hasTargets || hasLiveTargets, hasTargets)
+
+	if fcmClient != nil && cleanToken != "" {
+		// Keep legacy single-token field updated as well for fallback diagnostics.
+		fcmClient.SetDeviceToken(cleanToken)
+		fcmClient.SetDeviceLang(lang)
+	}
+	return nil
+}
+
+func (n *Notifier) ensureFCMClientAttached(store *PushDeviceStore, shouldAttach, enableLoudNotifier bool) *FCMClient {
+	if n == nil {
+		return nil
+	}
+	var fcmClient *FCMClient
 	n.mu.Lock()
 	for _, s := range n.senders {
 		if fc, ok := s.(*FCMClient); ok {
@@ -727,24 +758,41 @@ func (n *Notifier) UpsertFCMDeviceWithSounds(
 			break
 		}
 	}
-	if fcmClient == nil && !n.cfg.FCMDisabled && (cleanToken != "" || hasTargets) {
+	if fcmClient == nil && !n.cfg.FCMDisabled && shouldAttach {
 		fcmCfg := n.cfg
 		fcmCfg.FCMEnabled = true
-		n.cfg.Enabled = true
+		if enableLoudNotifier {
+			n.cfg.Enabled = true
+		}
 		fcmClient = NewFCMClient(fcmCfg)
 		n.senders = append(n.senders, fcmClient)
-	} else if fcmClient != nil && !n.cfg.FCMDisabled && (cleanToken != "" || hasTargets) {
+	} else if fcmClient != nil && !n.cfg.FCMDisabled && enableLoudNotifier {
 		n.cfg.Enabled = true
 	}
 	n.mu.Unlock()
 
-	if fcmClient != nil {
+	if fcmClient != nil && store != nil {
 		fcmClient.SetPushStore(store)
-		if cleanToken != "" {
-			// Keep legacy single-token field updated as well for fallback diagnostics.
-			fcmClient.SetDeviceToken(cleanToken)
-			fcmClient.SetDeviceLang(lang)
-		}
+	}
+	return fcmClient
+}
+
+// UpdateFCMLiveActivitiesPreference updates an Android device's Live Updates opt-in toggle in PushDeviceStore,
+// marks the device as supporting silent live-end FCM payloads, and ensures an FCMClient is attached even when
+// loud push notifications are disabled and the gateway restarted while Live Updates was off.
+func (n *Notifier) UpdateFCMLiveActivitiesPreference(deviceID string, liveEnabled *bool) error {
+	if n == nil || liveEnabled == nil {
+		return nil
+	}
+	store := n.PushStore()
+	if store == nil {
+		return nil
+	}
+	if err := store.UpdateFCMLiveActivitiesPreference(deviceID, liveEnabled); err != nil {
+		return err
+	}
+	if store.HasFCMLiveTargets() {
+		n.ensureFCMClientAttached(store, true, store.HasFCMTargets())
 	}
 	return nil
 }
@@ -889,6 +937,64 @@ func (n *Notifier) EnableHubRelay(
 	n.mu.Unlock()
 }
 
+// SetHubExistingLiveUpdateHook registers an optional upstream Hub relay callback for
+// existing-only Live Activity updates (allowStart=false) so the Hub calls EnqueueExistingLatest
+// without promoting baseline-seeded or frozen updates back into Push-to-Start.
+func (n *Notifier) SetHubExistingLiveUpdateHook(fn func(details *proxy.TrajectoryDetails)) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.hubExistingLiveUpdate = fn
+	n.mu.Unlock()
+}
+
+// SetHubLiveEndImmediateHook registers an optional upstream Hub relay callback for
+// immediate Live Activity termination (e.g. archive, proceed dismiss, or stop) so the Hub
+// bypasses completed retention and ends the card immediately.
+func (n *Notifier) SetHubLiveEndImmediateHook(fn func(cascadeID, title, state string, totalSteps int)) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.hubLiveEndImmediate = fn
+	n.mu.Unlock()
+}
+
+// SetHubCascadeReadHook registers an optional upstream Hub relay callback invoked when a
+// conversation is marked read on this node so the Hub can dismiss any retained completed
+// Live Activity immediately.
+func (n *Notifier) SetHubCascadeReadHook(fn func(cascadeID string, readAt time.Time)) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.hubCascadeRead = fn
+	n.mu.Unlock()
+}
+
+// HasHubCascadeReadHook reports whether a node-to-Hub read-sync hook is attached.
+func (n *Notifier) HasHubCascadeReadHook() bool {
+	if n == nil {
+		return false
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.hubCascadeRead != nil
+}
+
+// SetTrajectoryAlertGuard registers an optional callback (wired by Watcher) that suppresses
+// stale/already-notified approval alerts and Live Activity Push-to-Start on direct
+// OnTrajectoryUpdate calls (WebSocket stream / polling) without affecting standalone Notifier tests.
+func (n *Notifier) SetTrajectoryAlertGuard(fn func(details *proxy.TrajectoryDetails, approvalKey string) (suppressAlert, suppressLiveStart, skipLive bool)) {
+	if n == nil {
+		return
+	}
+	n.mu.Lock()
+	n.trajectoryAlertGuard = fn
+	n.mu.Unlock()
+}
+
 // EmitLiveUpdate forwards a live trajectory snapshot to the local Live Activity dispatcher
 // and, if configured, to the upstream Hub relay hook.
 func (n *Notifier) EmitLiveUpdate(details *proxy.TrajectoryDetails) {
@@ -908,21 +1014,167 @@ func (n *Notifier) EmitLiveUpdate(details *proxy.TrajectoryDetails) {
 	}
 }
 
-// EmitLiveEnd notifies the local Live Activity dispatcher and any upstream Hub relay hook
-// that a session has ended.
+// EmitExistingLiveUpdate forwards a live trajectory snapshot only to already-active Live Activities
+// (never issuing Push-to-Start), plus any attached existing-only upstream Hub relay hook.
+func (n *Notifier) EmitExistingLiveUpdate(details *proxy.TrajectoryDetails) {
+	if n == nil || details == nil {
+		return
+	}
+	n.mu.RLock()
+	la := n.liveActivity
+	hook := n.hubExistingLiveUpdate
+	n.mu.RUnlock()
+	if la != nil && la.IsActive() {
+		la.EnqueueExistingLatest(details)
+	}
+	if hook != nil {
+		snap := *details
+		hook(&snap)
+	}
+}
+
+// EmitLiveEnd notifies the local Live Activity dispatcher, paired Android FCM devices,
+// and any upstream Hub relay hook that a session has ended.
 func (n *Notifier) EmitLiveEnd(ctx context.Context, cascadeID, title, state string, totalSteps int) {
 	if n == nil {
+		return
+	}
+	cascadeID = strings.TrimSpace(cascadeID)
+	if cascadeID == "" {
 		return
 	}
 	n.mu.RLock()
 	la := n.liveActivity
 	hook := n.hubLiveEnd
 	n.mu.RUnlock()
-	if la != nil && la.IsActive() {
+	if la != nil && (la.IsActive() || la.HasStateForCascade(cascadeID)) {
 		la.EndSession(ctx, cascadeID, title, state, totalSteps)
 	}
+	n.dispatchFCMLiveEnd(ctx, cascadeID, state, totalSteps)
 	if hook != nil {
 		hook(cascadeID, title, state, totalSteps)
+	}
+}
+
+// EmitLiveEndImmediate immediately terminates any active iOS Live Activity (dismissal_date = now),
+// sends a silent FCM live-end signal to paired Android devices, and forwards live-end to any Hub relay.
+func (n *Notifier) EmitLiveEndImmediate(ctx context.Context, cascadeID, title, state string, totalSteps int) {
+	if n == nil {
+		return
+	}
+	cascadeID = strings.TrimSpace(cascadeID)
+	if cascadeID == "" {
+		return
+	}
+	n.mu.RLock()
+	la := n.liveActivity
+	immHook := n.hubLiveEndImmediate
+	hook := n.hubLiveEnd
+	n.mu.RUnlock()
+	if la != nil && la.HasStateForCascade(cascadeID) {
+		la.EndSessionImmediate(ctx, cascadeID, title, state, totalSteps)
+	}
+	n.dispatchFCMLiveEnd(ctx, cascadeID, state, totalSteps)
+	if immHook != nil {
+		immHook(cascadeID, title, state, totalSteps)
+	} else if hook != nil {
+		hook(cascadeID, title, state, totalSteps)
+	}
+}
+
+func normalizeLiveEndState(state string) string {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "FAILED", "ERROR":
+		return "FAILED"
+	case "CANCELLED", "CANCELED":
+		return "CANCELLED"
+	default:
+		return "COMPLETED"
+	}
+}
+
+func (n *Notifier) dispatchFCMLiveEnd(ctx context.Context, cascadeID, state string, totalSteps int) {
+	if n == nil {
+		return
+	}
+	cascadeID = strings.TrimSpace(cascadeID)
+	if cascadeID == "" {
+		return
+	}
+
+	n.mu.RLock()
+	if n.cfg.FCMDisabled {
+		n.mu.RUnlock()
+		return
+	}
+	gwID := n.gatewayID
+	var fcmClients []*FCMClient
+	for _, s := range n.senders {
+		if fc, ok := s.(*FCMClient); ok {
+			fcmClients = append(fcmClients, fc)
+		}
+	}
+	n.mu.RUnlock()
+
+	if len(fcmClients) == 0 {
+		return
+	}
+	hasEligible := false
+	for _, fc := range fcmClients {
+		if fc.HasLiveTargets() {
+			hasEligible = true
+			break
+		}
+	}
+	if !hasEligible {
+		return
+	}
+
+	normState := normalizeLiveEndState(state)
+	dedupKey := fmt.Sprintf("liveend:%s:%s:%d", cascadeID, normState, totalSteps)
+	if !n.dedup.TryNotify(dedupKey, liveEndFCMCooldown) {
+		return
+	}
+
+	targetURL := fmt.Sprintf("antigravity://cascade/%s", cascadeID)
+	if gwID != "" {
+		targetURL = appendGatewayQueryParam(targetURL, gwID)
+	}
+	payload := PushPayload{
+		URL:       targetURL,
+		Category:  CategoryLiveActivityEnd,
+		CascadeID: cascadeID,
+		GatewayID: gwID,
+		Silent:    true,
+		Action:    ActionEndLiveActivity,
+		Meta: &PushMeta{
+			EventType:   CategoryLiveActivityEnd,
+			ActionLabel: normState,
+			TotalSteps:  totalSteps,
+		},
+	}
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	allFailed := true
+	var firstErr error
+	for _, fc := range fcmClients {
+		if !fc.HasLiveTargets() {
+			continue
+		}
+		if err := fc.Send(ctx, payload); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else {
+			allFailed = false
+		}
+	}
+	if allFailed && firstErr != nil {
+		n.dedup.Remove(dedupKey)
+		slog.Warn("[Notifier] Silent FCM live-end dispatch failed",
+			"cascade_id", shortID(cascadeID), "state", normState, "err", firstErr)
 	}
 }
 
@@ -940,6 +1192,9 @@ func (n *Notifier) DispatchForwardedPush(ctx context.Context, payload PushPayloa
 	n.mu.RUnlock()
 	if hubGWID != "" {
 		payload.GatewayID = hubGWID
+		if payload.URL != "" {
+			payload.URL = replaceGatewayQueryParam(payload.URL, hubGWID)
+		}
 	}
 	if payload.GatewayName == "" {
 		payload.GatewayName = hubGWName
@@ -994,7 +1249,7 @@ func redactForwardedPushPayload(payload PushPayload) PushPayload {
 			}
 			return msgRedactedQuotaCopyFor(lang, lvl)
 		default:
-			isHighRisk := cat == "antigravity_action_high" || strings.EqualFold(payload.Level, "critical")
+			isHighRisk := isHighRiskPushPayload(payload)
 			kind := "generic"
 			switch {
 			case strings.Contains(actionLabel, "command") || strings.Contains(actionLabel, "run"):
@@ -1002,9 +1257,9 @@ func redactForwardedPushPayload(payload PushPayload) PushPayload {
 			case strings.Contains(actionLabel, "file") || strings.Contains(actionLabel, "write") || strings.Contains(actionLabel, "read"):
 				kind = "file"
 			case strings.Contains(actionLabel, "question"):
-				kind = "question"
+				kind = "ask_question"
 			case strings.Contains(actionLabel, "workflow"):
-				kind = "workflow"
+				kind = "workflow_approval"
 			}
 			if isHighRisk {
 				return msgTitleHighRiskApprovalFor(lang), msgRedactedActionBodyFor(lang, kind, true)
@@ -1026,6 +1281,9 @@ func redactForwardedPushPayload(payload PushPayload) PushPayload {
 		payload.Category = "antigravity_action_review"
 	}
 	payload.GatewayName = ""
+	if payload.URL != "" && !isAppDeepLinkURL(payload.URL) {
+		payload.URL = ""
+	}
 	if payload.Meta != nil {
 		payload.Meta = sanitizePushMeta(payload.Meta, true)
 	}
@@ -1040,9 +1298,65 @@ func (n *Notifier) HasLiveActivityTargets() bool {
 	}
 	n.mu.RLock()
 	la := n.liveActivity
-	hasHook := n.hubLiveUpdate != nil
+	hasHook := n.hubLiveUpdate != nil || n.hubExistingLiveUpdate != nil
 	n.mu.RUnlock()
 	return (la != nil && la.IsActive()) || hasHook
+}
+
+// HasFCMLiveEndTargets reports whether at least one Android FCM client/device can receive
+// silent Live Updates end-state synchronization pushes.
+func (n *Notifier) HasFCMLiveEndTargets() bool {
+	if n == nil {
+		return false
+	}
+	n.mu.RLock()
+	if n.cfg.FCMDisabled {
+		n.mu.RUnlock()
+		return false
+	}
+	store := n.pushStore
+	if store == nil && n.apns != nil {
+		store = n.apns.Store()
+	}
+	var fcmClients []*FCMClient
+	for _, s := range n.senders {
+		if fc, ok := s.(*FCMClient); ok {
+			fcmClients = append(fcmClients, fc)
+		}
+	}
+	n.mu.RUnlock()
+	if len(fcmClients) == 0 {
+		return false
+	}
+	if store != nil {
+		if store.HasFCMLiveTargets() {
+			return true
+		}
+		if store.HasAnyFCMDevice() {
+			return false
+		}
+	}
+	for _, fc := range fcmClients {
+		if fc.HasLiveTargets() {
+			return true
+		}
+	}
+	return false
+}
+
+// HasLiveEndTargets reports whether any Live Activity / Live Updates target (iOS APNs Live Activity,
+// Android FCM Live Updates sync, or upstream Hub relay) should receive terminal live-end signals.
+func (n *Notifier) HasLiveEndTargets() bool {
+	if n == nil {
+		return false
+	}
+	if n.HasLiveActivityTargets() {
+		return true
+	}
+	n.mu.RLock()
+	hasEndHook := n.hubLiveEnd != nil
+	n.mu.RUnlock()
+	return hasEndHook || n.HasFCMLiveEndTargets()
 }
 
 // CanActivateDynamically reports whether this Notifier can receive device push registrations
@@ -1089,10 +1403,31 @@ func (n *Notifier) IsEnabled() bool {
 	return n.webhook != nil && n.webhook.HasEnabledChannels()
 }
 
+// isAppDeepLinkURL reports whether rawURL is a safe app-internal deep link or relative path
+// accepted by pushrelay (antigravity://, agy://, multigravity://, or relative "/" not "//").
+func isAppDeepLinkURL(rawURL string) bool {
+	u := strings.TrimSpace(rawURL)
+	if u == "" || len(u) > 512 || strings.ContainsRune(u, '\\') || strings.Contains(u, "..") {
+		return false
+	}
+	for _, r := range u {
+		if r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(u, "/") {
+		return !strings.HasPrefix(u, "//")
+	}
+	lower := strings.ToLower(u)
+	return strings.HasPrefix(lower, "antigravity://") ||
+		strings.HasPrefix(lower, "agy://") ||
+		strings.HasPrefix(lower, "multigravity://")
+}
+
 func appendGatewayQueryParam(rawURL, gatewayID string) string {
 	rawURL = strings.TrimSpace(rawURL)
 	gatewayID = strings.TrimSpace(gatewayID)
-	if rawURL == "" || gatewayID == "" {
+	if rawURL == "" || gatewayID == "" || !isAppDeepLinkURL(rawURL) {
 		return rawURL
 	}
 	if strings.Contains(rawURL, "gw=") {
@@ -1102,6 +1437,22 @@ func appendGatewayQueryParam(rawURL, gatewayID string) string {
 		return rawURL + "&gw=" + gatewayID
 	}
 	return rawURL + "?gw=" + gatewayID
+}
+
+func replaceGatewayQueryParam(rawURL, gatewayID string) string {
+	rawURL = strings.TrimSpace(rawURL)
+	gatewayID = strings.TrimSpace(gatewayID)
+	if rawURL == "" || gatewayID == "" || !isAppDeepLinkURL(rawURL) {
+		return rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return appendGatewayQueryParam(rawURL, gatewayID)
+	}
+	q := u.Query()
+	q.Set("gw", gatewayID)
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // sendToAll dispatches payload to all active notification senders in parallel.
@@ -1203,7 +1554,9 @@ func emitWebAlertIfNeeded(webSink func(kind, cascadeID, title, body string), pay
 
 func (n *Notifier) dispatchSideChannelsOnly(ctx context.Context, payload PushPayload) {
 	prepared, _, relaySender, webSink, _ := n.preparePayloadForDispatch(payload)
-	emitWebAlertIfNeeded(webSink, prepared)
+	if quietSuppressed, _ := n.shouldSuppressForQuietHours(prepared); !quietSuppressed {
+		emitWebAlertIfNeeded(webSink, prepared)
+	}
 	if relaySender != nil {
 		if err := relaySender.Send(ctx, prepared); err != nil {
 			slog.Warn("[Notifier] Hub relay forward failed during deferred approval", "cascade_id", shortID(prepared.CascadeID), "err", err)
@@ -1436,7 +1789,7 @@ func pendingInteractionDedupKey(cascadeID string, pi *proxy.PendingInteraction) 
 }
 
 func (n *Notifier) NotifyAction(cascadeID, title string, pi *proxy.PendingInteraction) error {
-	if !n.IsEnabled() || pi == nil || proxy.IsCascadeMuted(cascadeID) {
+	if !n.IsEnabled() || !n.AlertPreferences().TaskApproval || pi == nil || proxy.IsCascadeMuted(cascadeID) {
 		return nil
 	}
 
@@ -1653,7 +2006,7 @@ func (n *Notifier) NotifyAction(cascadeID, title string, pi *proxy.PendingIntera
 
 // NotifyProceed sends an alert when an implementation plan has completed and waits for Proceed.
 func (n *Notifier) NotifyProceed(cascadeID, title string, totalSteps int) error {
-	if !n.IsEnabled() || proxy.IsCascadeMuted(cascadeID) {
+	if !n.IsEnabled() || !n.AlertPreferences().TaskApproval || proxy.IsCascadeMuted(cascadeID) {
 		return nil
 	}
 
@@ -1867,7 +2220,7 @@ func (n *Notifier) notifyCompletedWithPreview(cascadeID, title string, totalStep
 
 // NotifyFailed sends a notification when a cascade fails or terminates abnormally.
 func (n *Notifier) NotifyFailed(cascadeID, title string, totalSteps int) error {
-	if !n.IsEnabled() || !n.AlertPreferences().TaskCompletion || proxy.IsCascadeMuted(cascadeID) {
+	if !n.IsEnabled() || !n.AlertPreferences().TaskError || proxy.IsCascadeMuted(cascadeID) {
 		return nil
 	}
 
@@ -1917,6 +2270,68 @@ func (n *Notifier) NotifyFailed(cascadeID, title string, totalSteps int) error {
 		return err
 	}
 	return nil
+}
+
+// OnScheduledPromptError implements proxy.ScheduledPromptErrorSink to deliver a single
+// deduplicated push alert when a gateway-scheduled prompt is missed or fails to dispatch.
+func (n *Notifier) OnScheduledPromptError(cascadeID, title, itemID, errorKind, errorCode, errorMessage string, deliverAtMs int64) {
+	if !n.IsEnabled() || !n.AlertPreferences().TaskError || proxy.IsCascadeMuted(cascadeID) {
+		return
+	}
+	dedupKey := fmt.Sprintf("sched_err:%s:%s:%s", cascadeID, itemID, errorKind)
+	if !n.dedup.TryNotify(dedupKey, 24*time.Hour) {
+		return
+	}
+
+	redacted := n.Redacted()
+	buildCopy := func(lang string) (string, string) {
+		if redacted {
+			return msgTitleFailedFor(lang), msgRedactedFailedBodyFor(lang)
+		}
+		displayTitle := strings.TrimSpace(title)
+		if displayTitle == "" || displayTitle == MsgUntitledSession {
+			displayTitle = msgDefaultTaskFor(lang)
+		}
+		var heading string
+		if errorKind == proxy.ScheduledStatusMissed {
+			heading = msgTitleScheduledMissedFor(lang)
+		} else {
+			heading = msgTitleScheduledFailedFor(lang)
+		}
+		body := strings.TrimSpace(proxy.FormatScheduledErrorSummary(lang, errorKind, errorCode, errorMessage, deliverAtMs))
+		if body == "" {
+			body = displayTitle
+		} else if !strings.Contains(body, displayTitle) {
+			body = fmt.Sprintf("%s · %s", displayTitle, body)
+		}
+		return heading, body
+	}
+
+	notifTitle, notifBody := buildCopy("")
+	sessionTitle := ""
+	if clean := SanitizePushText(strings.TrimSpace(title)); clean != "" && clean != MsgUntitledSession {
+		sessionTitle = truncateString(clean, 80)
+	}
+	payload := PushPayload{
+		Title:     notifTitle,
+		Body:      notifBody,
+		Icon:      n.cfg.IconURL,
+		Group:     n.cfg.Group,
+		URL:       fmt.Sprintf("antigravity://cascade/%s", cascadeID),
+		Level:     "timeSensitive",
+		Sound:     "failure",
+		Category:  "antigravity_error",
+		CascadeID: cascadeID,
+		Meta: sanitizePushMeta(&PushMeta{
+			EventType:    "error",
+			SessionTitle: sessionTitle,
+			ActionLabel:  errorKind,
+		}, redacted),
+		Localize: buildCopy,
+	}
+	if err := n.sendToAll(context.Background(), payload); err != nil {
+		n.dedup.Remove(dedupKey)
+	}
 }
 
 // NotifyCockpitAlert sends a notification when Cockpit Tools fails to respond after launch retries.
@@ -2235,8 +2650,11 @@ func (n *Notifier) sendCacheMissPush(cascadeID, title string, streak int, missTo
 	cleanSessionTitle := SanitizePushText(title)
 	redacted := n.Redacted()
 	buildCacheMissCopy := func(lang string) (string, string) {
+		if redacted {
+			return msgTitleCacheMissAlertFor(lang), msgRedactedCacheMissBodyFor(lang)
+		}
 		nb := msgBodyCacheMissAlertFor(lang, streak, compactTokens)
-		if !redacted && cleanSessionTitle != "" && cleanSessionTitle != MsgUntitledSession {
+		if cleanSessionTitle != "" && cleanSessionTitle != MsgUntitledSession {
 			nb = formatSessionPrefixFor(lang, truncateString(cleanSessionTitle, 60), nb)
 		}
 		return msgTitleCacheMissAlertFor(lang), nb
@@ -2409,13 +2827,25 @@ func (n *Notifier) OnTrajectoryUpdate(details *proxy.TrajectoryDetails) {
 		return
 	}
 
+	n.mu.RLock()
+	guard := n.trajectoryAlertGuard
+	n.mu.RUnlock()
+	var suppressAlert, suppressLiveStart, skipLive bool
+	if guard != nil {
+		suppressAlert, suppressLiveStart, skipLive = guard(details, approvalKeyForDetails(details))
+	}
+
 	// Sync Live Activity state via per-cascade single-slot latest-wins coalescer (excluding subagents
 	// and pure /compact compaction runs).
-	if n.HasLiveActivityTargets() &&
+	if !skipLive && n.HasLiveActivityTargets() &&
 		details.Status == "CASCADE_RUN_STATUS_RUNNING" &&
 		strings.TrimSpace(details.ParentConversation) == "" &&
 		!n.isCompactTurnRunningForLiveUpdate(details) {
-		n.EmitLiveUpdate(details)
+		if suppressLiveStart {
+			n.EmitExistingLiveUpdate(details)
+		} else {
+			n.EmitLiveUpdate(details)
+		}
 	}
 
 	// 2. Shadow-audit (or live-alert when explicitly opted in) repeated large-context prompt cache misses.
@@ -2442,7 +2872,7 @@ func (n *Notifier) OnTrajectoryUpdate(details *proxy.TrajectoryDetails) {
 		}
 	}
 
-	if !n.IsEnabled() {
+	if !n.IsEnabled() || suppressAlert {
 		return
 	}
 
@@ -2652,9 +3082,11 @@ func (n *Notifier) NotifyCIRunCompleted(cascadeID string, run proxy.CIRunItem) e
 		category = "antigravity_error"
 		eventType = "ci_failed"
 	}
-	targetURL := strings.TrimSpace(run.URL)
+	targetURL := ""
 	if cascadeID != "" {
 		targetURL = fmt.Sprintf("antigravity://cascade/%s", cascadeID)
+	} else if !redacted {
+		targetURL = strings.TrimSpace(run.URL)
 	}
 
 	payload := PushPayload{
@@ -2692,11 +3124,34 @@ func (n *Notifier) OnCascadeAlertCleared(cascadeID, dismissKey, finalStatus stri
 		return
 	}
 	_ = n.NotifyDismissApproval(cascadeID, dismissKey)
-	if la := n.LiveActivity(); la != nil && la.HasStateForCascade(cascadeID) {
-		if strings.TrimSpace(finalStatus) == "" {
-			finalStatus = "COMPLETED"
-		}
-		la.EndSessionImmediate(context.Background(), cascadeID, "", finalStatus, 0)
+	if strings.TrimSpace(finalStatus) == "" {
+		finalStatus = "COMPLETED"
+	}
+	n.EmitLiveEndImmediate(context.Background(), cascadeID, "", finalStatus, 0)
+}
+
+// OnCascadeRead implements proxy.CascadeReadSyncSink to immediately dismiss any retained
+// COMPLETED/FAILED Live Activity when the conversation is opened/read on another device.
+// Active/running Live Activities are untouched.
+func (n *Notifier) OnCascadeRead(cascadeID string, readAt time.Time) {
+	if n == nil {
+		return
+	}
+	cascadeID = strings.TrimSpace(cascadeID)
+	if cascadeID == "" {
+		return
+	}
+	n.mu.RLock()
+	la := n.liveActivity
+	readHook := n.hubCascadeRead
+	n.mu.RUnlock()
+	if la != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		la.DismissRetainedSession(ctx, cascadeID, readAt)
+		cancel()
+	}
+	if readHook != nil {
+		readHook(cascadeID, readAt)
 	}
 }
 

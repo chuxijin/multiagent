@@ -34,10 +34,13 @@ var (
 )
 
 type titleCandidate struct {
-	CascadeID    string
-	SourceTitle  string
-	CurrentTitle string
-	LastModTime  time.Time
+	CascadeID       string
+	SourceTitle     string
+	CurrentTitle    string
+	LastModTime     time.Time
+	IsSideQuestion  bool
+	ParentCascadeID string
+	AltSourceTitle  string // optional secondary original title (e.g. side cascade summary vs parent sideQuestionTitles)
 }
 
 type rawSummaryTitles struct {
@@ -55,6 +58,17 @@ type titleTranslatorState struct {
 	inFlightAuto       map[string]bool
 	debounceTmr        *time.Timer
 	autoRunning        bool
+	closed             bool
+	ctx                context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
+}
+
+func (ts *titleTranslatorState) baseContextLocked() context.Context {
+	if ts.ctx == nil {
+		ts.ctx, ts.cancel = context.WithCancel(context.Background())
+	}
+	return ts.ctx
 }
 
 func (ts *titleTranslatorState) ensureInitLocked() {
@@ -80,11 +94,19 @@ func (ts *titleTranslatorState) ensureInitLocked() {
 
 func (ts *titleTranslatorState) stopTimers() {
 	ts.mu.Lock()
+	ts.closed = true
 	if ts.debounceTmr != nil {
 		ts.debounceTmr.Stop()
 		ts.debounceTmr = nil
 	}
+	ts.pendingAuto = nil
+	cancel := ts.cancel
 	ts.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	ts.wg.Wait()
 }
 
 func pruneTitleBoolMapLocked(m map[string]bool, limit int) {
@@ -196,6 +218,7 @@ func (p *Proxy) onTitleTranslateEnabled() {
 		return
 	}
 	var existingIDs []string
+	var rawForSideBaseline []json.RawMessage
 	p.allTrajectories.mu.Lock()
 	if p.allTrajectories.parsed != nil && len(p.allTrajectories.parsed.sortedIDs) > 0 {
 		existingIDs = append(existingIDs, p.allTrajectories.parsed.sortedIDs...)
@@ -205,15 +228,29 @@ func (p *Proxy) onTitleTranslateEnabled() {
 			existingIDs = append(existingIDs, id)
 		}
 	}
+	for _, raw := range p.allTrajectories.entries {
+		if len(raw) > 0 {
+			rawForSideBaseline = append(rawForSideBaseline, raw)
+		}
+	}
 	p.allTrajectories.mu.Unlock()
 	if len(existingIDs) == 0 {
 		if port, _ := p.ActiveUpstream(); port > 0 {
 			if hubSnap, ok := p.summariesHub.SnapshotEntries(port); ok && len(hubSnap) > 0 {
 				existingIDs = make([]string, 0, len(hubSnap))
-				for id := range hubSnap {
+				for id, raw := range hubSnap {
 					existingIDs = append(existingIDs, id)
+					if len(raw) > 0 {
+						rawForSideBaseline = append(rawForSideBaseline, raw)
+					}
 				}
 			}
+		}
+	}
+	// Also baseline pre-existing /btw side questions referenced only via parent annotations.sideQuestionCascadeIds.
+	for _, raw := range rawForSideBaseline {
+		if sideIDs := extractSideQuestionIDsFromRawSummary(raw); len(sideIDs) > 0 {
+			existingIDs = append(existingIDs, sideIDs...)
 		}
 	}
 
@@ -944,16 +981,63 @@ func extractFutureTitleCandidate(id string, s map[string]interface{}, raw *rawSu
 	return extractFutureTitleCandidateInDirs(id, s, raw, enabledAt, targetLang, nil)
 }
 
+func collectSideQuestionRelationsFromSummaries(summaries map[string]map[string]interface{}) (parentByID map[string]string, titleByID map[string]string) {
+	for pid, s := range summaries {
+		if s == nil {
+			continue
+		}
+		ann, _ := s["annotations"].(map[string]interface{})
+		if ann == nil {
+			continue
+		}
+		if rawIDs, ok := ann["sideQuestionCascadeIds"].([]interface{}); ok && len(rawIDs) > 0 {
+			if parentByID == nil {
+				parentByID = make(map[string]string)
+			}
+			for _, v := range rawIDs {
+				if sid, ok := v.(string); ok {
+					sid = strings.TrimSpace(sid)
+					if sid != "" && sid != pid {
+						parentByID[sid] = pid
+					}
+				}
+			}
+		}
+		if rawTitles, ok := ann["sideQuestionTitles"].(map[string]interface{}); ok && len(rawTitles) > 0 {
+			if titleByID == nil {
+				titleByID = make(map[string]string)
+			}
+			if parentByID == nil {
+				parentByID = make(map[string]string)
+			}
+			for rawSID, rawT := range rawTitles {
+				sid := strings.TrimSpace(rawSID)
+				if sid == "" || sid == pid {
+					continue
+				}
+				if _, hasP := parentByID[sid]; !hasP {
+					parentByID[sid] = pid
+				}
+				if st, ok := rawT.(string); ok && strings.TrimSpace(st) != "" {
+					titleByID[sid] = strings.TrimSpace(st)
+				}
+			}
+		}
+	}
+	return parentByID, titleByID
+}
+
 func extractFutureTitleCandidateInDirs(id string, s map[string]interface{}, raw *rawSummaryTitles, enabledAt time.Time, targetLang string, annHomeCandidates []string) (titleCandidate, bool) {
 	if id == "" || !cascadeIDRe.MatchString(id) || IsCascadeDeletedOrEvicted(id) {
 		return titleCandidate{}, false
 	}
-	if isSubagentTrajectoryMap(s, id) || isHiddenConversationMap(s, id) || isSideQuestionTrajectoryMap(s, id) || isRemoteControlMirrorSummary(s) {
+	if isSubagentTrajectoryMap(s, id) || isHiddenConversationMap(s, id) || isRemoteControlMirrorSummary(s) {
 		return titleCandidate{}, false
 	}
 	if rc, ok := s["remoteControl"].(bool); ok && rc {
 		return titleCandidate{}, false
 	}
+	isSideQ := isSideQuestionTrajectoryMap(s, id)
 
 	hasExplicitArchived := false
 	var annTitle string
@@ -1020,22 +1104,107 @@ func extractFutureTitleCandidateInDirs(id string, s map[string]interface{}, raw 
 		return titleCandidate{}, false
 	}
 
+	parentID := ""
+	if isSideQ {
+		if bp, _ := s["branchParentId"].(string); strings.TrimSpace(bp) != "" {
+			parentID = strings.TrimSpace(bp)
+		} else if entry, ok := defaultBtwTracker.getSide(id); ok {
+			parentID = strings.TrimSpace(entry.ParentCascadeID)
+		}
+	}
+
 	return titleCandidate{
-		CascadeID:    id,
-		SourceTitle:  effectiveTitle,
-		CurrentTitle: effectiveTitle,
-		LastModTime:  modTime,
+		CascadeID:       id,
+		SourceTitle:     effectiveTitle,
+		CurrentTitle:    effectiveTitle,
+		LastModTime:     modTime,
+		IsSideQuestion:  isSideQ,
+		ParentCascadeID: parentID,
 	}, true
 }
 
 // MaybeAutoTranslateSummaries inspects conversation summaries from GetAllCascadeTrajectories
 // and asynchronously overwrites English titles of newly created conversations (created after
 // the option was enabled) with translated titles directly in Antigravity.
+// collectAutoTitlePerIDBypass identifies the subset of conversations in zombieCheck that could
+// still be queued by maybeAutoTranslateSummariesWithSideHints, so unchanged historical, baseline,
+// handled, archived, or already-target-language conversations can keep hitting the O(1) perIDCache
+// even when Smart Title Translation is enabled.
+func (p *Proxy) collectAutoTitlePerIDBypass(
+	zombieCheck map[string]map[string]interface{},
+	parsedEntries map[string]*cachedRawSummary,
+	now time.Time,
+) (bypass map[string]bool, baselineIDs map[string]bool, enabledAt time.Time, hasEnabledAt bool, gwTitleLang string) {
+	if p == nil {
+		return nil, nil, time.Time{}, false, ""
+	}
+	prefs := p.AIAssistPrefs()
+	gwTitleLang, _ = normalizeTitleTargetLang(prefs.TitleTranslateLang, prefs.TitleTranslateLangName)
+	enabledAt, hasEnabledAt = parseSummaryTimestamp(prefs.TitleTranslateEnabledAt)
+
+	ts := &p.titleTranslator
+	ts.mu.Lock()
+	ts.ensureInitLocked()
+	baselineIDs = ts.baselineIDs
+	if !prefs.TitleTranslateEnabled || isEnglishLangTag(gwTitleLang) || !hasEnabledAt {
+		ts.mu.Unlock()
+		return nil, baselineIDs, enabledAt, hasEnabledAt, gwTitleLang
+	}
+	for id := range zombieCheck {
+		cs := parsedEntries[id]
+		if cs == nil || cs.isSideQuestion || cs.archived || cs.isHiddenAlways {
+			continue
+		}
+		if ts.baselineIDs[id] || ts.handled[id] || ts.inFlightAuto[id] {
+			continue
+		}
+		if retryAt, backedOff := ts.failBackoff[id]; backedOff && now.Before(retryAt) {
+			continue
+		}
+		if _, queued := ts.pendingAuto[id]; queued {
+			continue
+		}
+		if _, hasTentative := ts.tentativeDiskEdits[id]; !hasTentative {
+			if !isSummaryAfterEnabledAt(cs.data, enabledAt) {
+				continue
+			}
+			// If the raw summary already carries title text and none of it needs translation
+			// into gwTitleLang, extractFutureTitleCandidateInDirs cannot mark it eligible.
+			if cs.hasTitle {
+				var annTitle, summaryTitle string
+				if ann, ok := cs.data["annotations"].(map[string]interface{}); ok && ann != nil {
+					if t, ok := ann["title"].(string); ok {
+						annTitle = strings.TrimSpace(t)
+					}
+				}
+				if sm, ok := cs.data["summary"].(string); ok {
+					summaryTitle = strings.TrimSpace(sm)
+				}
+				if (annTitle != "" || summaryTitle != "") &&
+					!titleNeedsTranslation(annTitle, gwTitleLang) &&
+					!titleNeedsTranslation(summaryTitle, gwTitleLang) {
+					continue
+				}
+			}
+		}
+		if bypass == nil {
+			bypass = make(map[string]bool)
+		}
+		bypass[id] = true
+	}
+	ts.mu.Unlock()
+	return bypass, baselineIDs, enabledAt, hasEnabledAt, gwTitleLang
+}
+
 func (p *Proxy) MaybeAutoTranslateSummaries(summaries map[string]map[string]interface{}) {
 	p.maybeAutoTranslateSummaries(summaries, nil)
 }
 
 func (p *Proxy) maybeAutoTranslateSummaries(summaries map[string]map[string]interface{}, rawTitles map[string]rawSummaryTitles) {
+	p.maybeAutoTranslateSummariesWithSideHints(summaries, rawTitles, nil, nil)
+}
+
+func (p *Proxy) maybeAutoTranslateSummariesWithSideHints(summaries map[string]map[string]interface{}, rawTitles map[string]rawSummaryTitles, hintParentByID, hintTitleByID map[string]string) {
 	if p == nil || len(summaries) == 0 {
 		return
 	}
@@ -1055,15 +1224,45 @@ func (p *Proxy) maybeAutoTranslateSummaries(summaries map[string]map[string]inte
 		return
 	}
 
+	sideParentByID, sideTitleByID := collectSideQuestionRelationsFromSummaries(summaries)
+	for sid, pid := range hintParentByID {
+		if sideParentByID == nil {
+			sideParentByID = make(map[string]string, len(hintParentByID))
+		}
+		if _, has := sideParentByID[sid]; !has && pid != "" {
+			sideParentByID[sid] = pid
+		}
+	}
+	for sid, st := range hintTitleByID {
+		if sideTitleByID == nil {
+			sideTitleByID = make(map[string]string, len(hintTitleByID))
+		}
+		if _, has := sideTitleByID[sid]; !has && st != "" {
+			sideTitleByID[sid] = st
+		}
+	}
+
 	annHomeCandidates := p.antigravityHomeCandidates()
 	now := time.Now()
+	isCLIUpstream := p.isCLIUpstreamForVisibility()
+
+	type evalItem struct {
+		id         string
+		evalMap    map[string]interface{}
+		raw        *rawSummaryTitles
+		altSource  string
+		parentHint string
+	}
+
+	// Phase 1: pre-filter in-memory state under ts.mu without doing disk I/O.
 	ts := &p.titleTranslator
 	ts.mu.Lock()
-	defer ts.mu.Unlock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return
+	}
 	ts.ensureInitLocked()
-
-	isCLIUpstream := p.isCLIUpstreamForVisibility()
-	added := 0
+	var toEval []evalItem
 	for id, s := range summaries {
 		if ts.baselineIDs[id] || ts.handled[id] || ts.inFlightAuto[id] {
 			continue
@@ -1074,7 +1273,8 @@ func (p *Proxy) maybeAutoTranslateSummaries(summaries map[string]map[string]inte
 		var raw *rawSummaryTitles
 		if rawTitles != nil {
 			if rt, ok := rawTitles[id]; ok {
-				raw = &rt
+				rtCopy := rt
+				raw = &rtCopy
 			}
 		}
 		if _, hasTentative := ts.tentativeDiskEdits[id]; hasTentative {
@@ -1098,8 +1298,87 @@ func (p *Proxy) maybeAutoTranslateSummaries(summaries map[string]map[string]inte
 		if _, queued := ts.pendingAuto[id]; queued {
 			continue
 		}
-		cand, eligible := extractFutureTitleCandidateInDirs(id, s, raw, enabledAt, targetLang, annHomeCandidates)
+		evalMap := s
+		altSource := ""
+		if isSideQuestionTrajectoryMap(s, id) {
+			if pTitle := strings.TrimSpace(sideTitleByID[id]); pTitle != "" {
+				origSum, _ := s["summary"].(string)
+				origSum = strings.TrimSpace(origSum)
+				if origSum != "" && origSum != pTitle {
+					altSource = origSum
+				}
+				// Prefer parent annotations.sideQuestionTitles[id] (what Desktop renders) when it needs translation.
+				if titleNeedsTranslation(pTitle, targetLang) {
+					cp := shallowCopySummaryMap(s)
+					cp["summary"] = pTitle
+					if ann, ok := cp["annotations"].(map[string]interface{}); ok && ann != nil {
+						annCopy := make(map[string]interface{}, len(ann)+1)
+						for k, v := range ann {
+							annCopy[k] = v
+						}
+						annCopy["title"] = pTitle
+						cp["annotations"] = annCopy
+					} else {
+						cp["annotations"] = map[string]interface{}{"title": pTitle}
+					}
+					evalMap = cp
+					raw = nil
+				}
+			}
+		}
+		toEval = append(toEval, evalItem{
+			id:         id,
+			evalMap:    evalMap,
+			raw:        raw,
+			altSource:  altSource,
+			parentHint: sideParentByID[id],
+		})
+	}
+	ts.mu.Unlock()
+
+	if len(toEval) == 0 {
+		return
+	}
+
+	// Phase 2: evaluate candidates (including disk annotation reads) outside ts.mu.
+	var eligibleCands []titleCandidate
+	for _, it := range toEval {
+		cand, eligible := extractFutureTitleCandidateInDirs(it.id, it.evalMap, it.raw, enabledAt, targetLang, annHomeCandidates)
 		if !eligible {
+			continue
+		}
+		if cand.IsSideQuestion {
+			if cand.ParentCascadeID == "" && it.parentHint != "" {
+				cand.ParentCascadeID = it.parentHint
+			}
+			if it.altSource != "" && it.altSource != cand.SourceTitle {
+				cand.AltSourceTitle = it.altSource
+			}
+		}
+		eligibleCands = append(eligibleCands, cand)
+	}
+	if len(eligibleCands) == 0 {
+		return
+	}
+
+	// Phase 3: re-verify state under ts.mu and enqueue.
+	nowEnqueue := time.Now()
+	ts.mu.Lock()
+	defer ts.mu.Unlock()
+	if ts.closed {
+		return
+	}
+	ts.ensureInitLocked()
+	added := 0
+	for _, cand := range eligibleCands {
+		id := cand.CascadeID
+		if ts.baselineIDs[id] || ts.handled[id] || ts.inFlightAuto[id] {
+			continue
+		}
+		if retryAt, backedOff := ts.failBackoff[id]; backedOff && nowEnqueue.Before(retryAt) {
+			continue
+		}
+		if _, queued := ts.pendingAuto[id]; queued {
 			continue
 		}
 		ts.pendingAuto[id] = cand
@@ -1137,6 +1416,10 @@ func (p *Proxy) maybeAutoTranslateRawSummaries(rawEntries map[string]json.RawMes
 	now := time.Now()
 	ts := &p.titleTranslator
 	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return
+	}
 	ts.ensureInitLocked()
 	var candidateRaw map[string]json.RawMessage
 	for id, raw := range rawEntries {
@@ -1180,7 +1463,7 @@ func (p *Proxy) maybeAutoTranslateRawSummaries(rawEntries map[string]json.RawMes
 	}
 	hierarchyMu.RLock()
 	for id := range parsedEntries {
-		if hm, ok := hierarchyCache[id]; ok && (hm.parentID != "" || hm.depth > 0) {
+		if hm, ok := hierarchyCache[id]; ok && !hm.isStandaloneFork && (hm.parentID != "" || hm.depth > 0) {
 			knownSubagents[id] = struct{}{}
 		}
 	}
@@ -1190,19 +1473,21 @@ func (p *Proxy) maybeAutoTranslateRawSummaries(rawEntries map[string]json.RawMes
 	var eligible map[string]map[string]interface{}
 	var needHierarchy map[string]map[string]interface{}
 	for id, cs := range parsedEntries {
-		if cs == nil || cs.data == nil || !cs.hasTitle || cs.isSubagent || cs.isSideQuestion || cs.archived || cs.isHiddenAlways {
+		if cs == nil || cs.data == nil || !cs.hasTitle || cs.isSubagent || cs.archived || cs.isHiddenAlways {
 			continue
 		}
-		if !isCLIUpstream && cs.isDefaultCLISession {
+		isNonSub := cs.isSideQuestion || isKnownStandaloneCascade(id) || isStandaloneForkSummaryMap(cs.data)
+		if !isCLIUpstream && !isNonSub && !cs.isInteractivelyResumed && cs.isDefaultCLISession {
 			continue
 		}
-		if _, isSub := knownSubagents[id]; isSub {
+		if _, isSub := knownSubagents[id]; isSub && !isNonSub {
 			continue
 		}
 		hierarchyMu.RLock()
 		hm, hasH := hierarchyCache[id]
 		hierarchyMu.RUnlock()
-		if hasH && (hm.hasSubagentOrScript || hm.hiddenAlways || (!isCLIUpstream && hm.defaultCLIProject && cs.annProjectID == "")) {
+		resumed := cs.isInteractivelyResumed || hm.interactivelyResumed
+		if hasH && !isNonSub && !hm.isStandaloneFork && (hm.hasSubagentOrScript || (!resumed && hm.hiddenAlways) || (!isCLIUpstream && !resumed && hm.defaultCLIProject && cs.annProjectID == "" && (cs.metaProjectID == "" || cs.metaProjectID == defaultCLIProjectID))) {
 			continue
 		}
 		if !isSummaryAfterEnabledAt(cs.data, enabledAt) {
@@ -1239,7 +1524,10 @@ func (p *Proxy) maybeAutoTranslateRawSummaries(rawEntries map[string]json.RawMes
 			hierarchyMu.RLock()
 			hm := hierarchyCache[id]
 			hierarchyMu.RUnlock()
-			if hm.hasSubagentOrScript || hm.hiddenAlways || (!isCLIUpstream && hm.defaultCLIProject && summaryAnnotationProjectID(enriched) == "") {
+			isNonSub := isSideQuestionTrajectoryMap(enriched, id) || isKnownStandaloneCascade(id) || isStandaloneForkSummaryMap(enriched) || hm.isStandaloneFork
+			resumed := isSummaryInteractivelyResumed(enriched) || hm.interactivelyResumed
+			metaPID := summaryMetaProjectID(enriched)
+			if !isNonSub && (hm.hasSubagentOrScript || (!resumed && hm.hiddenAlways) || (!isCLIUpstream && !resumed && hm.defaultCLIProject && summaryAnnotationProjectID(enriched) == "" && (metaPID == "" || metaPID == defaultCLIProjectID))) {
 				delete(eligible, id)
 			}
 		}
@@ -1273,10 +1561,14 @@ func (p *Proxy) maybeAutoTranslateWatcherSummaries(summaries map[string]map[stri
 	now := time.Now()
 	ts := &p.titleTranslator
 	ts.mu.Lock()
+	if ts.closed {
+		ts.mu.Unlock()
+		return
+	}
 	ts.ensureInitLocked()
 	var postEnableIDs []string
 	for id, s := range summaries {
-		if s == nil || archivedIDs[id] || sideQuestionIDs[id] {
+		if s == nil || archivedIDs[id] {
 			continue
 		}
 		if !cascadeIDRe.MatchString(id) || IsCascadeDeletedOrEvicted(id) {
@@ -1321,88 +1613,112 @@ func (p *Proxy) maybeAutoTranslateWatcherSummaries(summaries map[string]map[stri
 	if len(eligible) == 0 {
 		return
 	}
-	p.maybeAutoTranslateSummaries(eligible, nil)
+	sideParentByID, sideTitleByID := collectSideQuestionRelationsFromSummaries(summaries)
+	p.maybeAutoTranslateSummariesWithSideHints(eligible, nil, sideParentByID, sideTitleByID)
 }
 
 func (p *Proxy) drainAutoTitleQueue() {
-	snap := p.translationSnapshot()
-	targetLang, targetLangName := normalizeTitleTargetLang(snap.lang, snap.langName)
-	available := snap.titleEnabled && !isEnglishLangTag(targetLang) && p.IsTranslationAvailable()
-
 	ts := &p.titleTranslator
 	ts.mu.Lock()
 	ts.ensureInitLocked()
-	if ts.autoRunning || len(ts.pendingAuto) == 0 {
-		ts.mu.Unlock()
-		return
-	}
-	if !available {
-		ts.pendingAuto = make(map[string]titleCandidate)
-		ts.mu.Unlock()
-		return
-	}
-	// 出队时按当前生效的目标语言重新过滤，避免防抖期间切换语言后仍按旧语言写回。
-	batch := make([]titleCandidate, 0, len(ts.pendingAuto))
-	for id, c := range ts.pendingAuto {
-		if ts.handled[id] {
-			delete(ts.pendingAuto, id)
-			continue
-		}
-		if _, tentative := ts.tentativeDiskEdits[id]; tentative {
-			delete(ts.pendingAuto, id)
-			continue
-		}
-		if !titleNeedsTranslation(c.SourceTitle, targetLang) {
-			delete(ts.pendingAuto, id)
-			continue
-		}
-		batch = append(batch, c)
-	}
-	if len(batch) == 0 {
+	if ts.closed || ts.autoRunning || len(ts.pendingAuto) == 0 {
 		ts.mu.Unlock()
 		return
 	}
 	ts.autoRunning = true
-	sort.Slice(batch, func(i, j int) bool {
-		return batch[i].LastModTime.After(batch[j].LastModTime)
-	})
-	if len(batch) > titleTranslateBatchSize {
-		batch = batch[:titleTranslateBatchSize]
-	}
-	for _, c := range batch {
-		delete(ts.pendingAuto, c.CascadeID)
-		ts.inFlightAuto[c.CascadeID] = true
-	}
+	ts.wg.Add(1)
+	baseCtx := ts.baseContextLocked()
 	ts.mu.Unlock()
 
 	defer func() {
 		ts.mu.Lock()
-		for _, c := range batch {
-			delete(ts.inFlightAuto, c.CascadeID)
-		}
 		ts.autoRunning = false
-		hasMore := len(ts.pendingAuto) > 0
 		ts.mu.Unlock()
-		if hasMore {
-			prefs := p.AIAssistPrefs()
-			if prefs.TitleTranslateEnabled {
-				l, _ := normalizeTitleTargetLang(prefs.TitleTranslateLang, prefs.TitleTranslateLangName)
-				if !isEnglishLangTag(l) {
-					safeGo("titleTranslator.drainQueue", p.drainAutoTitleQueue)
-				}
-			}
-		}
+		ts.wg.Done()
 	}()
 
-	ctx, cancel := context.WithTimeout(context.Background(), titleTranslateBatchTimeout)
-	defer cancel()
+	for {
+		if baseCtx.Err() != nil {
+			return
+		}
+		snap := p.translationSnapshot()
+		targetLang, targetLangName := normalizeTitleTargetLang(snap.lang, snap.langName)
+		available := snap.titleEnabled && !isEnglishLangTag(targetLang) && p.IsTranslationAvailable()
 
-	translated, _, err := p.translateAndApplyCandidatesWithSnapshot(ctx, batch, targetLang, targetLangName, snap)
-	if err != nil {
-		slog.Warn("[TitleTranslate] Auto-translate batch failed", "err", err)
-	}
-	if translated > 0 {
-		p.invalidateAllTrajectories()
+		ts.mu.Lock()
+		if ts.closed || len(ts.pendingAuto) == 0 {
+			ts.mu.Unlock()
+			return
+		}
+		if !available {
+			ts.pendingAuto = make(map[string]titleCandidate)
+			ts.mu.Unlock()
+			return
+		}
+		// 出队时按当前生效的目标语言重新过滤，避免防抖期间切换语言后仍按旧语言写回。
+		batch := make([]titleCandidate, 0, len(ts.pendingAuto))
+		for id, c := range ts.pendingAuto {
+			if ts.handled[id] {
+				delete(ts.pendingAuto, id)
+				continue
+			}
+			if _, tentative := ts.tentativeDiskEdits[id]; tentative {
+				delete(ts.pendingAuto, id)
+				continue
+			}
+			if !titleNeedsTranslation(c.SourceTitle, targetLang) {
+				delete(ts.pendingAuto, id)
+				continue
+			}
+			batch = append(batch, c)
+		}
+		if len(batch) == 0 {
+			ts.mu.Unlock()
+			return
+		}
+		sort.Slice(batch, func(i, j int) bool {
+			return batch[i].LastModTime.After(batch[j].LastModTime)
+		})
+		if len(batch) > titleTranslateBatchSize {
+			batch = batch[:titleTranslateBatchSize]
+		}
+		for _, c := range batch {
+			delete(ts.pendingAuto, c.CascadeID)
+			ts.inFlightAuto[c.CascadeID] = true
+		}
+		ts.mu.Unlock()
+
+		var (
+			translated int
+			err        error
+		)
+		func() {
+			defer func() {
+				ts.mu.Lock()
+				for _, c := range batch {
+					delete(ts.inFlightAuto, c.CascadeID)
+				}
+				ts.mu.Unlock()
+			}()
+			ctx, cancel := context.WithTimeout(baseCtx, titleTranslateBatchTimeout)
+			defer cancel()
+			translated, _, err = p.translateAndApplyCandidatesWithSnapshot(ctx, batch, targetLang, targetLangName, snap)
+		}()
+
+		ts.mu.Lock()
+		closed := ts.closed
+		hasMore := !closed && len(ts.pendingAuto) > 0
+		ts.mu.Unlock()
+
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("[TitleTranslate] Auto-translate batch failed", "err", err)
+		}
+		if translated > 0 && !closed {
+			p.invalidateAllTrajectories()
+		}
+		if !hasMore {
+			return
+		}
 	}
 }
 
@@ -1600,7 +1916,7 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 		llmCalls++
 		totalUsage.Add(usedModel.Usage)
 		if err != nil {
-			if snap.current(p) {
+			if !errors.Is(err, context.Canceled) && snap.current(p) {
 				p.markTitleBackoff(candidates[0].CascadeID)
 			}
 			return 0, 1, err
@@ -1617,7 +1933,7 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 		llmCalls++
 		totalUsage.Add(usedModel.Usage)
 		if err != nil {
-			if snap.current(p) {
+			if !errors.Is(err, context.Canceled) && snap.current(p) {
 				for _, c := range candidates {
 					p.markTitleBackoff(c.CascadeID)
 				}
@@ -1648,9 +1964,9 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 	// Retry any missing, malformed, or untranslated-echo items using a stronger fallback model.
 	// On custom APIs (fbModel == nil), NEVER explode into 1-by-1 retries for items the same model
 	// already returned cleanly in valid JSON; only recover up to 3 items when batch JSON itself failed.
-	if len(retryIndices) > 0 && !useMachine && snap.current(p) {
+	if len(retryIndices) > 0 && !useMachine && ctx.Err() == nil && snap.current(p) {
 		fbModel := p.ResolveTranslationFallbackModel(ctx, primaryModel.Enum)
-		if fbModel != nil || (batchParseFailed && len(candidates) > 1) {
+		if ctx.Err() == nil && (fbModel != nil || (batchParseFailed && len(candidates) > 1)) {
 			fbName := primaryModel.ID
 			if fbModel != nil {
 				fbName = fbModel.ID
@@ -1687,7 +2003,7 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 					if firstErr == nil {
 						firstErr = fbErr
 					}
-					if !errors.Is(fbErr, ErrAIAssistRateLimited) {
+					if !errors.Is(fbErr, ErrAIAssistRateLimited) && !errors.Is(fbErr, context.Canceled) && ctx.Err() == nil {
 						singleRetryIndices = retryIndices
 					}
 				}
@@ -1701,7 +2017,7 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 				singleRetryIndices = singleRetryIndices[:maxSingleTitleRetries]
 			}
 			for _, origIdx := range singleRetryIndices {
-				if !snap.current(p) {
+				if ctx.Err() != nil || !snap.current(p) {
 					break
 				}
 				c := candidates[origIdx]
@@ -1714,7 +2030,7 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 					if firstErr == nil {
 						firstErr = oneErr
 					}
-					if errors.Is(oneErr, ErrAIAssistRateLimited) {
+					if errors.Is(oneErr, ErrAIAssistRateLimited) || errors.Is(oneErr, context.Canceled) || ctx.Err() != nil {
 						break
 					}
 					continue
@@ -1729,6 +2045,9 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 	var samples []TranslationLogSample
 	skippedNotFound := 0
 	for i, c := range candidates {
+		if ctx.Err() != nil {
+			return translated, failed, ctx.Err()
+		}
 		if !snap.current(p) {
 			return translated, failed, context.Canceled
 		}
@@ -1770,6 +2089,9 @@ func (p *Proxy) translateAndApplyCandidatesWithSnapshot(ctx context.Context, can
 				samples = append(samples, TranslationLogSample{Source: c.SourceTitle, Translated: newTitle})
 			}
 		}
+	}
+	if ctx.Err() != nil {
+		return translated, failed, ctx.Err()
 	}
 	engMode, prov, mdl := snap.logMeta(primaryModel)
 	logStatus := "ok"
@@ -1856,8 +2178,14 @@ func (p *Proxy) applyTranslatedTitle(ctx context.Context, cand titleCandidate, t
 		if !snap.current(p) {
 			return false, context.Canceled
 		}
-		if err := p.writeUpstreamConversationTitle(ctx, cand.CascadeID, translatedTitle); err != nil {
-			return false, err
+		if cand.IsSideQuestion {
+			if err := p.writeUpstreamSideQuestionTitle(ctx, cand.CascadeID, cand.ParentCascadeID, translatedTitle); err != nil {
+				return false, err
+			}
+		} else {
+			if err := p.writeUpstreamConversationTitle(ctx, cand.CascadeID, translatedTitle); err != nil {
+				return false, err
+			}
 		}
 		// Warm liveTextTranslator cache so ApplyLiveSummaryTitleTranslationsForLang & trajectory
 		// overlays get instant 0-cost cache hits without ever translating the same title twice.
@@ -1869,6 +2197,9 @@ func (p *Proxy) applyTranslatedTitle(ctx context.Context, cand titleCandidate, t
 				return false, context.Canceled
 			}
 			lt.putLocked(makeLiveTextCacheKey(liveTextKindStep, targetLang, cand.SourceTitle), translatedTitle)
+			if alt := strings.TrimSpace(cand.AltSourceTitle); alt != "" && alt != cand.SourceTitle {
+				lt.putLocked(makeLiveTextCacheKey(liveTextKindStep, targetLang, alt), translatedTitle)
+			}
 			lt.mu.Unlock()
 		}
 	}
@@ -1917,5 +2248,121 @@ func (p *Proxy) writeUpstreamConversationTitle(ctx context.Context, cascadeID, t
 		p.summariesHub.PatchEntryTitle(port, cascadeID, title)
 	}
 	MarkCascadeMutated(cascadeID, 4*time.Second)
+	return nil
+}
+
+func (p *Proxy) findParentForSideQuestion(sideID string) string {
+	sideID = strings.TrimSpace(sideID)
+	if sideID == "" || p == nil {
+		return ""
+	}
+	if entry, ok := defaultBtwTracker.getSide(sideID); ok && strings.TrimSpace(entry.ParentCascadeID) != "" {
+		return strings.TrimSpace(entry.ParentCascadeID)
+	}
+	var rawEntries map[string]json.RawMessage
+	p.allTrajectories.mu.Lock()
+	if len(p.allTrajectories.entries) > 0 {
+		rawEntries = make(map[string]json.RawMessage, len(p.allTrajectories.entries))
+		for k, v := range p.allTrajectories.entries {
+			rawEntries[k] = v
+		}
+	}
+	p.allTrajectories.mu.Unlock()
+	if len(rawEntries) == 0 {
+		if port, _ := p.ActiveUpstream(); port > 0 {
+			if snap, ok := p.summariesHub.SnapshotEntries(port); ok {
+				rawEntries = snap
+			}
+		}
+	}
+	for pid, raw := range rawEntries {
+		if pid == sideID || len(raw) == 0 {
+			continue
+		}
+		for _, linked := range extractSideQuestionIDsFromRawSummary(raw) {
+			if linked == sideID {
+				return pid
+			}
+		}
+	}
+	return ""
+}
+
+// writeUpstreamSideQuestionTitle writes a translated side-question title back both to the side
+// cascade itself and (merged with existing sibling side questions) to its parent conversation's
+// annotations.sideQuestionTitles so Antigravity Desktop tabs, Overview, and mobile clients stay in sync.
+func (p *Proxy) writeUpstreamSideQuestionTitle(ctx context.Context, sideID, parentID, title string) error {
+	sideID = strings.TrimSpace(sideID)
+	parentID = strings.TrimSpace(parentID)
+	title = strings.TrimSpace(title)
+	if sideID == "" || isUntitledPlaceholderTitle(title) {
+		return fmt.Errorf("invalid side cascadeId or title")
+	}
+	if err := p.writeUpstreamConversationTitle(ctx, sideID, title); err != nil {
+		return err
+	}
+	if parentID == "" {
+		parentID = p.findParentForSideQuestion(sideID)
+	}
+	if entry, ok := defaultBtwTracker.getSide(sideID); ok {
+		entry.Title = title
+		if entry.ParentCascadeID == "" && parentID != "" {
+			entry.ParentCascadeID = parentID
+		}
+		defaultBtwTracker.record(entry)
+	}
+	if parentID == "" || parentID == sideID || IsDeletedCascade(sideID) || isKnownStandaloneCascade(sideID) {
+		return nil
+	}
+	if p.sideQuestionTitleWriteHook != nil {
+		if err := p.sideQuestionTitleWriteHook(ctx, parentID, sideID, title); err != nil {
+			slog.Debug("[TitleTranslate] sideQuestionTitleWriteHook failed", "parent_id", shortCascadeID(parentID), "side_id", shortCascadeID(sideID), "err", err)
+		}
+		return nil
+	}
+	port, _ := p.ActiveUpstream()
+	if port <= 0 {
+		return nil
+	}
+	rpcCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	keepIDs, tmap := p.collectMergedParentSideQuestions(rpcCtx, parentID, "", nil)
+	stillLinked := false
+	for _, kid := range keepIDs {
+		if kid == sideID {
+			stillLinked = true
+			break
+		}
+	}
+	if !stillLinked {
+		if _, inMap := tmap[sideID]; inMap {
+			stillLinked = true
+		}
+	}
+	if !stillLinked {
+		return nil
+	}
+	if tmap == nil {
+		tmap = make(map[string]string, 1)
+	}
+	tmap[sideID] = title
+	p.SuppressDesktopFocus(AntiReflectionDuration)
+	raw, status, err := p.callUpstreamRPC(rpcCtx, "UpdateConversationAnnotations", map[string]interface{}{
+		"cascadeIds":       []string{parentID},
+		"mergeAnnotations": true,
+		"annotations": map[string]interface{}{
+			"sideQuestionTitles": tmap,
+		},
+	})
+	if err != nil || status >= 400 {
+		slog.Debug("[TitleTranslate] sync parent sideQuestionTitles failed",
+			"parent_id", shortCascadeID(parentID), "side_id", shortCascadeID(sideID),
+			"status", status, "err", err, "body", strings.TrimSpace(string(raw)))
+		return nil
+	}
+	p.SuppressDesktopFocus(AntiReflectionDuration)
+	p.summariesHub.PatchEntrySideQuestionTitle(port, parentID, sideID, title)
+	p.notifyStreamTouch(parentID)
+	p.notifyStreamTouch(sideID)
 	return nil
 }

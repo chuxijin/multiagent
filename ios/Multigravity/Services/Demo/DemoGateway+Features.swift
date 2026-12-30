@@ -310,6 +310,91 @@ extension DemoGateway {
         var updatedAt: String
     }
 
+    // MARK: - Demo 5h Quota Auto-Warmup State
+
+    static var demoWarmupEnabled: Bool = false
+    static var demoWarmupMode: String = "smart"
+    static var demoWarmupStart: String = "07:30"
+    static var demoWarmupEnd: String = "20:00"
+    static var demoWarmupSlots: [String] = ["07:30", "12:35", "17:40"]
+    static var demoWarmupMaxPerDay: Int = 2
+    static var demoWarmupTriggersToday: Int = 0
+    static var demoWarmupLastTriggerAt: Int64 = 0
+    static var demoWarmupLastDurationMs: Int64 = 0
+
+    func quotaWarmupPayload(triggerResult: [String: Any]? = nil) -> [String: Any] {
+        lock.lock()
+        defer { lock.unlock() }
+        let state: String
+        if !Self.demoWarmupEnabled {
+            state = "disabled"
+        } else if Self.demoWarmupTriggersToday >= Self.demoWarmupMaxPerDay {
+            state = "daily_cap_reached"
+        } else if Self.demoWarmupLastTriggerAt > 0 {
+            state = "triggered"
+        } else {
+            state = "watching"
+        }
+        var status: [String: Any] = [
+            "state": state,
+            "triggers_today": Self.demoWarmupTriggersToday,
+            "last_cleanup_ok": Self.demoWarmupLastTriggerAt > 0
+        ]
+        if Self.demoWarmupLastTriggerAt > 0 {
+            status["last_trigger_at"] = Self.demoWarmupLastTriggerAt
+            status["last_trigger_duration_ms"] = Self.demoWarmupLastDurationMs
+            status["last_trigger_model"] = "gemini-4-hydrogen-low"
+        } else if Self.demoWarmupMode == "scheduled", let first = Self.demoWarmupSlots.first {
+            status["next_check_hint"] = first
+        }
+        var out: [String: Any] = [
+            "config": [
+                "enabled": Self.demoWarmupEnabled,
+                "mode": Self.demoWarmupMode,
+                "active_start": Self.demoWarmupStart,
+                "active_end": Self.demoWarmupEnd,
+                "scheduled_times": Self.demoWarmupSlots,
+                "max_triggers_per_day": Self.demoWarmupMaxPerDay,
+                "min_weekly_remaining_pct": 5.0,
+                "model_id": "gemini-4-hydrogen-low"
+            ],
+            "status": status
+        ]
+        if let triggerResult {
+            out["trigger_result"] = triggerResult
+        }
+        return out
+    }
+
+    func updateQuotaWarmup(patch: [String: Any]) -> [String: Any] {
+        lock.lock()
+        if let v = patch["enabled"] as? Bool { Self.demoWarmupEnabled = v }
+        if let v = patch["mode"] as? String, v == "smart" || v == "scheduled" { Self.demoWarmupMode = v }
+        if let v = patch["active_start"] as? String, !v.isEmpty { Self.demoWarmupStart = v }
+        if let v = patch["active_end"] as? String, !v.isEmpty { Self.demoWarmupEnd = v }
+        if let arr = patch["scheduled_times"] as? [String], !arr.isEmpty {
+            Self.demoWarmupSlots = Array(Set(arr)).sorted().prefix(4).map { $0 }
+        }
+        if let v = patch["max_triggers_per_day"] as? Int, (1...4).contains(v) { Self.demoWarmupMaxPerDay = v }
+        lock.unlock()
+        return quotaWarmupPayload()
+    }
+
+    func triggerQuotaWarmup() -> [String: Any] {
+        lock.lock()
+        Self.demoWarmupTriggersToday += 1
+        Self.demoWarmupLastTriggerAt = Int64(Date().timeIntervalSince1970 * 1000)
+        Self.demoWarmupLastDurationMs = 3180
+        lock.unlock()
+        return quotaWarmupPayload(triggerResult: [
+            "ok": true,
+            "model_id": "gemini-4-hydrogen-low",
+            "model_enum": "MODEL_PLACEHOLDER_M527",
+            "duration_ms": 3180,
+            "cleanup_ok": true
+        ])
+    }
+
     static var demoModelPrefsByAccount: [String: DemoModelPrefEntry] = [:]
     static var demoModelPrefsDefault: DemoModelPrefEntry? = nil
 
@@ -485,13 +570,13 @@ extension DemoGateway {
     static func localizedPermissionLabel(forMode mode: String) -> String {
         switch mode {
         case "strict", "default":
-            return Self.t("请求审批 (沙箱)", "請求審批 (沙盒)", "Request Review (Sandbox)", "承認を求める (サンドボックス)", "Onay İste (Sanal Alan)", vi: "Yêu cầu duyệt (Sandbox)", ko: "검토 요청 (샌드박스)", ptBR: "Solicitar revisão (Sandbox)", ru: "Запрашивать проверку (Песочница)", es: "Solicitar revisión (Sandbox)", de: "Prüfung anfordern (Sandbox)", fr: "Demander validation (Bac à sable)", id: "Minta Tinjauan (Sandbox)", th: "ขออนุมัติ (แซนด์บ็อกซ์)", it: "Richiedi revisione (Sandbox)", pl: "Wymagaj przeglądu (Sandbox)", ar: "طلب المراجعة (بيئة معزولة)", uk: "Запит перевірки (пісочниця)", he: "בקשת אישור (ארגז חול)", ms: "Minta Semakan (Kotak Pasir)")
+            return Self.t("请求审批 (沙箱)", "請求審核 (沙盒)", "Request Review (Sandbox)", "承認を求める（サンドボックス）", "Onay İste (Sanal Alan)", vi: "Yêu cầu duyệt (Sandbox)", ko: "검토 요청 (샌드박스)", ptBR: "Solicitar revisão (Sandbox)", ru: "Запрашивать проверку (песочница)", es: "Solicitar revisión (Sandbox)", de: "Prüfung anfordern (Sandbox)", fr: "Demander validation (Bac à sable)", id: "Minta Tinjauan (Sandbox)", th: "ขออนุมัติ (แซนด์บ็อกซ์)", it: "Richiedi revisione (Sandbox)", pl: "Wymagaj akceptacji (sandbox)", ar: "طلب مراجعة (معزول)", uk: "Запит перевірки (пісочниця)", he: "בקשת אישור (ארגז חול)", ms: "Minta Semakan (Kotak Pasir)")
         case "auto":
-            return Self.t("智能自动 (沙箱)", "智慧自動 (沙箱)", "Smart Auto (Sandbox)", "スマート自動 (サンドボックス)", "Akıllı Otomatik (Sandbox)", vi: "Tự động thông minh (Sandbox)", ko: "스마트 자동 (샌드박스)", ptBR: "Auto Inteligente (Sandbox)", ru: "Умный авто (Sandbox)", es: "Auto inteligente (Sandbox)", de: "Smart-Auto (Sandbox)", fr: "Auto intelligent (Sandbox)", id: "Auto Cerdas (Sandbox)", th: "อัตโนมัติอัจฉริยะ (Sandbox)", it: "Auto intelligente (Sandbox)", pl: "Inteligentny Auto (Sandbox)", ar: "تلقائي ذكي (Sandbox)", uk: "Розумне авто (Sandbox)", he: "אוטומטי חכם (Sandbox)", ms: "Auto Pintar (Sandbox)")
+            return Self.t("智能自动 (沙箱)", "智慧自動 (沙盒)", "Smart Auto (Sandbox)", "スマート自動（サンドボックス）", "Akıllı Otomatik (Sanal Alan)", vi: "Tự động thông minh (Sandbox)", ko: "스마트 자동 (샌드박스)", ptBR: "Auto inteligente (Sandbox)", ru: "Умный авто (песочница)", es: "Auto inteligente (Sandbox)", de: "Smart Auto (Sandbox)", fr: "Auto intelligent (Bac à sable)", id: "Otomatis Cerdas (Sandbox)", th: "อัตโนมัติอัจฉริยะ (แซนด์บ็อกซ์)", it: "Auto intelligente (Sandbox)", pl: "Inteligentny auto (sandbox)", ar: "تلقائي ذكي (معزول)", uk: "Розумне авто (пісочниця)", he: "אוטומטי חכם (ארגז חול)", ms: "Auto Pintar (Kotak Pasir)")
         case "turbo":
-            return Self.t("全自动 (无沙箱)", "全自動 (無沙箱)", "Turbo (No Sandbox)", "フル自動 (サンドボックスなし)", "Turbo (Sandbox Yok)", vi: "Turbo (Không Sandbox)", ko: "터보 (샌드박스 없음)", ptBR: "Turbo (Sem Sandbox)", ru: "Турбо (без песочницы)", es: "Turbo (sin Sandbox)", de: "Turbo (ohne Sandbox)", fr: "Turbo (sans Sandbox)", id: "Turbo (Tanpa Sandbox)", th: "เทอร์โบ (ไม่มี Sandbox)", it: "Turbo (senza Sandbox)", pl: "Turbo (bez Sandbox)", ar: "Turbo (بدون Sandbox)", uk: "Турбо (без Sandbox)", he: "טורבו (ללא Sandbox)", ms: "Turbo (Tanpa Sandbox)")
+            return Self.t("Turbo 全自动 (无沙箱)", "Turbo 全自動 (無沙盒)", "Turbo (No Sandbox)", "Turbo（サンドボックスなし）", "Turbo (Sanal Alan Yok)", vi: "Turbo (Không sandbox)", ko: "Turbo (샌드박스 없음)", ptBR: "Turbo (Sem Sandbox)", ru: "Turbo (без песочницы)", es: "Turbo (Sin sandbox)", de: "Turbo (ohne Sandbox)", fr: "Turbo (Sans bac à sable)", id: "Turbo (Tanpa Sandbox)", th: "Turbo (ไม่ใช้แซนด์บ็อกซ์)", it: "Turbo (Senza sandbox)", pl: "Turbo (bez sandboxa)", ar: "Turbo (بدون عزل)", uk: "Turbo (без пісочниці)", he: "Turbo (ללא ארגז חול)", ms: "Turbo (Tanpa Kotak Pasir)")
         default:
-            return Self.t("请求审批 (沙箱)", "請求審批 (沙盒)", "Request Review (Sandbox)", "承認を求める (サンドボックス)", "Onay İste (Sanal Alan)", vi: "Yêu cầu duyệt (Sandbox)", ko: "검토 요청 (샌드박스)", ptBR: "Solicitar revisão (Sandbox)", ru: "Запрашивать проверку (Песочница)", es: "Solicitar revisión (Sandbox)", de: "Prüfung anfordern (Sandbox)", fr: "Demander validation (Bac à sable)", id: "Minta Tinjauan (Sandbox)", th: "ขออนุมัติ (แซนด์บ็อกซ์)", it: "Richiedi revisione (Sandbox)", pl: "Wymagaj przeglądu (Sandbox)", ar: "طلب المراجعة (بيئة معزولة)", uk: "Запит перевірки (пісочниця)", he: "בקשת אישור (ארגז חול)", ms: "Minta Semakan (Kotak Pasir)")
+            return Self.t("请求审批 (沙箱)", "請求審核 (沙盒)", "Request Review (Sandbox)", "承認を求める（サンドボックス）", "Onay İste (Sanal Alan)", vi: "Yêu cầu duyệt (Sandbox)", ko: "검토 요청 (샌드박스)", ptBR: "Solicitar revisão (Sandbox)", ru: "Запрашивать проверку (песочница)", es: "Solicitar revisión (Sandbox)", de: "Prüfung anfordern (Sandbox)", fr: "Demander validation (Bac à sable)", id: "Minta Tinjauan (Sandbox)", th: "ขออนุมัติ (แซนด์บ็อกซ์)", it: "Richiedi revisione (Sandbox)", pl: "Wymagaj akceptacji (sandbox)", ar: "طلب مراجعة (معزول)", uk: "Запит перевірки (пісочниця)", he: "בקשת אישור (ארגז חול)", ms: "Minta Semakan (Kotak Pasir)")
         }
     }
 
@@ -904,6 +989,155 @@ extension DemoGateway {
                 "title": role
             ]
         )
+    }
+
+    // MARK: - Scheduled Prompts (Demo Mode)
+
+    func scheduledPromptDictsLocked(cascadeId: String) -> [[String: Any]] {
+        let matched = scheduledPrompts
+            .filter { $0.cascadeId == cascadeId }
+            .sorted { a, b in
+                if a.isError != b.isError { return a.isError }
+                if a.deliverAtMs != b.deliverAtMs { return a.deliverAtMs < b.deliverAtMs }
+                return a.createdAtMs < b.createdAtMs
+            }
+        guard let data = try? JSONEncoder().encode(matched),
+              let arr = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            return []
+        }
+        return arr
+    }
+
+    func scheduledPromptsPayload(cascadeId: String?) -> Data {
+        lock.lock()
+        let filtered: [ScheduledPromptItem]
+        if let cid = cascadeId, !cid.isEmpty {
+            filtered = scheduledPrompts.filter { $0.cascadeId == cid }
+        } else {
+            filtered = scheduledPrompts
+        }
+        let sorted = filtered.sorted { a, b in
+            if a.isError != b.isError { return a.isError }
+            if a.deliverAtMs != b.deliverAtMs { return a.deliverAtMs < b.deliverAtMs }
+            return a.createdAtMs < b.createdAtMs
+        }
+        lock.unlock()
+        let resp = ScheduledPromptsResponse(items: sorted, graceWindowSec: 1200, serverNowMs: Int64(Date().timeIntervalSince1970 * 1000.0))
+        return (try? JSONEncoder().encode(resp)) ?? Data("{\"items\":[]}".utf8)
+    }
+
+    func createScheduledPromptPayload(data: Data) -> (Int, Data) {
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let cascadeId = ((obj["cascadeId"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let deliverAtMs = (obj["deliverAtMs"] as? NSNumber)?.int64Value ?? 0
+        let text = ((obj["text"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let triggerKind = (obj["triggerKind"] as? String) ?? "custom"
+        let model = obj["model"] as? String
+        let modelName = obj["targetModelName"] as? String
+        let media = (obj["media"] as? [[String: Any]])?.compactMap { $0["inlineData"] as? String }
+        let attIds = (obj["attachmentIds"] as? [String]) ?? []
+        let attCount = (media?.count ?? 0) + attIds.count
+        guard !cascadeId.isEmpty else {
+            return (400, Data("{\"error\":\"cascadeId is required\"}".utf8))
+        }
+        guard !text.isEmpty || attCount > 0 else {
+            return (400, Data("{\"error\":\"text or attachment is required\"}".utf8))
+        }
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        guard deliverAtMs > nowMs else {
+            return (400, Data("{\"error\":\"deliverAtMs must be in the future\"}".utf8))
+        }
+        lock.lock()
+        nextIdCounter += 1
+        let item = ScheduledPromptItem(
+            id: "sp-demo-\(nextIdCounter)",
+            cascadeId: cascadeId,
+            clientMessageId: "sp-demo-\(nextIdCounter)",
+            text: text,
+            deliverAtMs: deliverAtMs,
+            createdAtMs: nowMs,
+            updatedAtMs: nowMs,
+            triggerKind: triggerKind,
+            status: "scheduled",
+            targetModel: model,
+            targetModelName: modelName,
+            media: (media?.isEmpty == false) ? media : nil,
+            attachmentCount: attCount > 0 ? attCount : nil
+        )
+        scheduledPrompts.append(item)
+        lock.unlock()
+        let resp = ScheduledPromptMutationResponse(ok: true, item: item, graceWindowSec: 1200, serverNowMs: nowMs, code: nil, error: nil)
+        return (200, (try? JSONEncoder().encode(resp)) ?? Data("{\"ok\":true}".utf8))
+    }
+
+    func updateScheduledPromptPayload(id: String, data: Data) -> (Int, Data) {
+        let obj = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000.0)
+        lock.lock()
+        guard let idx = scheduledPrompts.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return (404, Data("{\"error\":\"scheduled prompt not found\"}".utf8))
+        }
+        let cur = scheduledPrompts[idx]
+        let nextText = (obj["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? cur.text
+        let nextDeliverAtMs = (obj["deliverAtMs"] as? NSNumber)?.int64Value ?? cur.deliverAtMs
+        let nextTrigger = (obj["triggerKind"] as? String) ?? cur.triggerKind
+        let nextModel = (obj["model"] as? String) ?? cur.targetModel
+        let nextModelName = (obj["targetModelName"] as? String) ?? cur.targetModelName
+        let updated = ScheduledPromptItem(
+            id: cur.id,
+            cascadeId: cur.cascadeId,
+            clientMessageId: cur.clientMessageId,
+            text: nextText,
+            deliverAtMs: nextDeliverAtMs,
+            createdAtMs: cur.createdAtMs,
+            updatedAtMs: nowMs,
+            triggerKind: nextTrigger,
+            status: "scheduled",
+            missedAtMs: nil,
+            errorCode: nil,
+            lastError: nil,
+            targetModel: nextModel,
+            targetModelName: nextModelName,
+            media: cur.media,
+            imageUrls: cur.imageUrls,
+            attachmentCount: cur.attachmentCount
+        )
+        scheduledPrompts[idx] = updated
+        lock.unlock()
+        let resp = ScheduledPromptMutationResponse(ok: true, item: updated, graceWindowSec: 1200, serverNowMs: nowMs, code: nil, error: nil)
+        return (200, (try? JSONEncoder().encode(resp)) ?? Data("{\"ok\":true}".utf8))
+    }
+
+    func deleteScheduledPromptPayload(id: String) -> (Int, Data) {
+        lock.lock()
+        let before = scheduledPrompts.count
+        scheduledPrompts.removeAll { $0.id == id }
+        let removed = scheduledPrompts.count < before
+        lock.unlock()
+        if !removed {
+            return (404, Data("{\"error\":\"scheduled prompt not found\"}".utf8))
+        }
+        return (200, Data("{\"ok\":true}".utf8))
+    }
+
+    func sendScheduledPromptNowPayload(id: String) -> (Int, Data) {
+        lock.lock()
+        guard let idx = scheduledPrompts.firstIndex(where: { $0.id == id }) else {
+            lock.unlock()
+            return (404, Data("{\"error\":\"scheduled prompt not found\"}".utf8))
+        }
+        let item = scheduledPrompts.remove(at: idx)
+        lock.unlock()
+        if let err = send(
+            cascadeId: item.cascadeId,
+            text: item.text,
+            clientMessageId: item.clientMessageId,
+            media: item.media
+        ) {
+            return (400, (try? JSONSerialization.data(withJSONObject: ["error": err])) ?? Data("{\"error\":\"send failed\"}".utf8))
+        }
+        return (200, Data("{\"ok\":true}".utf8))
     }
 
     static func mime(for name: String) -> String {

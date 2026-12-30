@@ -6,6 +6,9 @@ import UserNotifications
 
 public enum SettingsInitialDestination: Hashable, Sendable {
     case hostUpdates(profileId: String? = nil)
+    case pairedHosts
+    case networkDiagnostics
+    case notificationAlerts
 }
 
 public struct SettingsSheet: View {
@@ -17,9 +20,11 @@ public struct SettingsSheet: View {
     @State private var connectionManager = ConnectionManager.shared
     @State private var pushManager = PushNotificationManager.shared
     @State private var aiAssist = AIAssistManager.shared
+    @State private var tipJar = TipJarManager.shared
     @State private var versionGuard = GatewayVersionGuard.shared
     @State private var navPath = NavigationPath()
     @State private var hasAppliedInitialDestination: Bool = false
+    @State private var showTipJarSheet: Bool = false
     @State private var showClearCacheAlert: Bool = false
     @State private var showUnpairAlert: Bool = false
     @State private var lanAddress: String = ""
@@ -32,7 +37,7 @@ public struct SettingsSheet: View {
     @State private var cfAccessSecretVisible: Bool = false
     @State private var cfAccessHasSaved: Bool = false
     @State private var cfAccessSavedFeedback: Bool = false
-    @State private var openedProfileId: String? = nil
+    @State private var openedProfileId: String?
     @State private var modelCatalog = ModelCatalogStore.shared
     @State private var showMcpSkillsSheet: Bool = false
     @State private var webSheetURL: IdentifiableURL? = nil
@@ -40,8 +45,9 @@ public struct SettingsSheet: View {
     @State private var showLicensesSheet: Bool = false
     @State private var desktopUpdateStatus: DesktopUpdateStatus? = nil
     @State private var gatewayUpdateStatus: GatewaySelfUpdateStatus? = nil
-    @State private var permissionPreset: String = AppSettings.shared.cachedPermissionPreset
-    @State private var confirmedPermissionPreset: String = AppSettings.shared.cachedPermissionPreset
+    @State private var permissionPreset: String
+    @State private var confirmedPermissionPreset: String
+    @State private var showPermissionSandboxLabels: Bool = true
     @State private var showAutoPermissionConfirm: Bool = false
     @State private var permissionErrorMessage: String? = nil
     @State private var probeTask: Task<Void, Never>? = nil
@@ -65,8 +71,60 @@ public struct SettingsSheet: View {
         self.initialDestination = initialDestination
         self.onAddGateway = onAddGateway
         self.onUpstreamLaunched = onUpstreamLaunched
+        let appSettings = AppSettings.shared
+        let curLan = appSettings.lanServerURL ?? ""
+        let curCustom = appSettings.customServerURL ?? ""
+        let savedCfId = appSettings.cfAccessClientId ?? ""
+        let savedCfSecret = appSettings.cfAccessClientSecret ?? ""
+        let normCached = PermissionStateResponse.canonicalMode(from: appSettings.cachedPermissionPreset)
+        _openedProfileId = State(initialValue: GatewayProfileStore.shared.activeProfileId)
+        _lanAddress = State(initialValue: curLan)
+        _customAddress = State(initialValue: curCustom)
+        _initialLanAddress = State(initialValue: Self.normalizeURLString(curLan))
+        _initialCustomAddress = State(initialValue: Self.normalizeURLString(curCustom))
+        _cfAccessClientId = State(initialValue: savedCfId)
+        _cfAccessClientSecret = State(initialValue: savedCfSecret)
+        _cfAccessHasSaved = State(initialValue: !savedCfId.isEmpty && !savedCfSecret.isEmpty)
+        _permissionPreset = State(initialValue: normCached)
+        _confirmedPermissionPreset = State(initialValue: normCached)
+    }
+
+    private func desktopUpdateDestinationView(requestedProfileId: String?) -> some View {
+        let resolvedProfileId = requestedProfileId ?? openedProfileId ?? gatewayStore.activeProfileId
+        let matchesLoadedCache = (resolvedProfileId == nil || resolvedProfileId == openedProfileId)
+        return DesktopUpdateSheet(
+            targetProfileId: resolvedProfileId,
+            initialStatus: matchesLoadedCache ? desktopUpdateStatus : nil,
+            initialGatewayStatus: matchesLoadedCache ? gatewayUpdateStatus : nil,
+            onStatusUpdated: { dStatus, gStatus in
+                guard resolvedProfileId == nil || resolvedProfileId == GatewayProfileStore.shared.activeProfileId else {
+                    return
+                }
+                if let dStatus { desktopUpdateStatus = dStatus }
+                if let gStatus { gatewayUpdateStatus = gStatus }
+            }
+        )
     }
     
+    private var pairedHostsDestinationView: some View {
+        PairedHostsSettingsView(
+            onAddGateway: {
+                if let onAddGateway {
+                    onAddGateway()
+                    dismiss()
+                } else {
+                    dismiss()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        NotificationCenter.default.post(name: .requestAddGatewayFromSettings, object: nil)
+                    }
+                }
+            },
+            onDismissSettings: {
+                dismiss()
+            }
+        )
+    }
+
     public var body: some View {
         NavigationStack(path: $navPath) {
             Form {
@@ -92,22 +150,7 @@ public struct SettingsSheet: View {
                 ) {
                     if canManageHosts {
                         NavigationLink {
-                            PairedHostsSettingsView(
-                                onAddGateway: {
-                                    if let onAddGateway {
-                                        onAddGateway()
-                                        dismiss()
-                                    } else {
-                                        dismiss()
-                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                                            NotificationCenter.default.post(name: .requestAddGatewayFromSettings, object: nil)
-                                        }
-                                    }
-                                },
-                                onDismissSettings: {
-                                    dismiss()
-                                }
-                            )
+                            pairedHostsDestinationView
                         } label: {
                             HStack(spacing: 8) {
                                 Text("已配对主机")
@@ -449,6 +492,7 @@ public struct SettingsSheet: View {
                     NavigationLink {
                         AgentPermissionSettingsView(
                             confirmedPermissionPreset: $confirmedPermissionPreset,
+                            showSandboxLabels: showPermissionSandboxLabels,
                             onApplyPreset: { next in
                                 applyPermissionPreset(next)
                             }
@@ -530,20 +574,7 @@ public struct SettingsSheet: View {
                                 .foregroundColor(.secondary)
                         }
                     } else if pushManager.authorizationStatus == .denied {
-                        Button {
-                            if let url = URL(string: UIApplication.openSettingsURLString) {
-                                UIApplication.shared.open(url)
-                            }
-                        } label: {
-                            HStack {
-                                Text("推送通知")
-                                    .foregroundColor(.primary)
-                                Spacer()
-                                Text("前往系统设置开启")
-                                    .font(.subheadline)
-                                    .foregroundColor(.indigo)
-                            }
-                        }
+                        SystemSettingsRedirectRow(title: "推送通知")
                     } else if pushManager.authorizationStatus == .notDetermined {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -571,19 +602,26 @@ public struct SettingsSheet: View {
                             }
                     }
 
-                    NavigationLink {
-                        LiveActivitySettingsView()
-                    } label: {
-                        HStack(spacing: 8) {
-                            Text("灵动岛与实时活动")
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.84)
-                                .layoutPriority(1)
-                            Spacer(minLength: 6)
-                            Text(settings.enableLiveActivities ? String(localized: "已启用") : String(localized: "已关闭"))
-                                .font(.subheadline)
-                                .foregroundColor(.secondary)
-                                .lineLimit(1)
+                    if PushPermissionSyncPolicy.shouldShowLiveActivitySystemSettingsPrompt(
+                        isDemoMode: settings.isDemoMode,
+                        systemEnabled: pushManager.liveActivityAuthorizationEnabled
+                    ) {
+                        SystemSettingsRedirectRow(title: "灵动岛与实时活动")
+                    } else {
+                        NavigationLink {
+                            LiveActivitySettingsView()
+                        } label: {
+                            HStack(spacing: 8) {
+                                Text("灵动岛与实时活动")
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.84)
+                                    .layoutPriority(1)
+                                Spacer(minLength: 6)
+                                Text(settings.enableLiveActivities ? String(localized: "已启用") : String(localized: "已关闭"))
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
 
@@ -617,6 +655,25 @@ public struct SettingsSheet: View {
                                 .allowsTightening(true)
                         }
                     }
+
+                    if NavigationPopWorkaround.isPhoneDuoHardware {
+                        Picker(selection: $settings.duoNotificationTapBehavior) {
+                            ForEach(DuoNotificationTapBehavior.allCases, id: \.self) { option in
+                                Text(option.localizedTitle).tag(option)
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("点击推送通知时")
+                                Text("多任务并行时可选择先打开通知中心总览全部状态")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .onChange(of: settings.duoNotificationTapBehavior) { _, _ in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        }
+                        .accessibilityIdentifier("mgy.duoPushTapBehaviorPicker")
+                    }
                 }
                 
                 // MARK: - 5. 外观与界面
@@ -636,14 +693,21 @@ public struct SettingsSheet: View {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
 
-                    Picker("字号缩放", selection: $settings.fontSizeScale) {
-                        ForEach(AppSettings.FontSizeScale.allCases) { scale in
-                            Text(scale.displayName).tag(scale)
+                    NavigationLink {
+                        FontSizeSettingsView()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("字号缩放")
+                                .lineLimit(1)
+                                .layoutPriority(1)
+                            Spacer(minLength: 8)
+                            Text(settings.fontSizeScale.displayName)
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                                .monospacedDigit()
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
                         }
-                    }
-                    .pickerStyle(.menu)
-                    .onChange(of: settings.fontSizeScale) { _, _ in
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
 
                     NavigationLink {
@@ -789,7 +853,9 @@ public struct SettingsSheet: View {
                         let gwBehind = versionGuard.activeMismatch != nil
                         let anyHostUpdate = (desktopUpdateStatus?.hasUpdate == true) || (gatewayUpdateStatus?.hasUpdate == true) || gwBehind
                         let hasHostStatus = (desktopUpdateStatus != nil) || (gatewayUpdateStatus != nil)
-                        NavigationLink(value: SettingsInitialDestination.hostUpdates(profileId: gatewayStore.activeProfileId)) {
+                        NavigationLink {
+                            desktopUpdateDestinationView(requestedProfileId: gatewayStore.activeProfileId)
+                        } label: {
                             HStack(spacing: 6) {
                                 Text("宿主机更新")
                                 Spacer()
@@ -817,13 +883,50 @@ public struct SettingsSheet: View {
                             }
                         }
                     }
+                    if !settings.isDemoMode {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            if let url = URL(string: "https://apps.apple.com/app/id6835508934?action=write-review") {
+                                openURL(url)
+                            }
+                        } label: {
+                            HStack {
+                                Text("在 App Store 评分")
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 8)
+                                Image(systemName: "star")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                        .accessibilityIdentifier("mgy_external_link_app_store_review")
+                    }
+                    if tipJar.hasAvailableProducts {
+                        Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showTipJarSheet = true
+                        } label: {
+                            HStack {
+                                Text("支持 Multigravity")
+                                    .foregroundColor(.primary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Spacer(minLength: 8)
+                                Image(systemName: "cup.and.saucer")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                        }
+                    }
                     if let shareURL = appShareURL {
                         Button {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             NativeSharePresenter.shareURL(
                                 shareURL,
-                                title: "MultiAgent",
-                                subject: "MultiAgent",
+                                title: "Multigravity",
+                                subject: "Multigravity",
                                 message: appShareMessage,
                                 icon: UIImage(named: "AppLogo")
                             )
@@ -838,9 +941,14 @@ public struct SettingsSheet: View {
                             }
                         }
                     }
+                    let isSimplifiedChinese = AppUILanguage.current == .zhHans
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        if let url = URL(string: "https://github.com/chuxijin/multiagent/issues") {
+                        if isSimplifiedChinese {
+                            if let url = URL(string: "https://multigravity.app/wechat") {
+                                webSheetURL = IdentifiableURL(url: url)
+                            }
+                        } else if let url = URL(string: "https://t.me/mgyapp") {
                             openURL(url)
                         }
                     } label: {
@@ -850,7 +958,7 @@ public struct SettingsSheet: View {
                                 .lineLimit(1)
                                 .minimumScaleFactor(0.85)
                             Spacer(minLength: 8)
-                            Text(verbatim: "GitHub")
+                            Text(verbatim: isSimplifiedChinese ? "微信群" : "Telegram")
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                                 .fixedSize()
@@ -862,7 +970,7 @@ public struct SettingsSheet: View {
                     .accessibilityIdentifier("mgy_external_link_community")
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        if let url = URL(string: "https://github.com/chuxijin/multiagent") {
+                        if let url = URL(string: "https://github.com/GHSaiMo/antigravity-mobile") {
                             openURL(url)
                         }
                     } label: {
@@ -918,20 +1026,16 @@ public struct SettingsSheet: View {
             .navigationDestination(for: SettingsInitialDestination.self) { dest in
                 switch dest {
                 case .hostUpdates(let requestedProfileId):
-                    let resolvedProfileId = requestedProfileId ?? openedProfileId ?? gatewayStore.activeProfileId
-                    let matchesLoadedCache = (resolvedProfileId == nil || resolvedProfileId == openedProfileId)
-                    DesktopUpdateSheet(
-                        targetProfileId: resolvedProfileId,
-                        initialStatus: matchesLoadedCache ? desktopUpdateStatus : nil,
-                        initialGatewayStatus: matchesLoadedCache ? gatewayUpdateStatus : nil,
-                        onStatusUpdated: { dStatus, gStatus in
-                            guard resolvedProfileId == nil || resolvedProfileId == GatewayProfileStore.shared.activeProfileId else {
-                                return
-                            }
-                            if let dStatus { desktopUpdateStatus = dStatus }
-                            if let gStatus { gatewayUpdateStatus = gStatus }
-                        }
+                    desktopUpdateDestinationView(requestedProfileId: requestedProfileId)
+                case .pairedHosts:
+                    pairedHostsDestinationView
+                case .networkDiagnostics:
+                    NetworkDiagnosticsSettingsView(
+                        linkMonitor: linkMonitor,
+                        onUpstreamLaunched: onUpstreamLaunched
                     )
+                case .notificationAlerts:
+                    NotificationAlertsSettingsView()
                 }
             }
         }
@@ -939,21 +1043,21 @@ public struct SettingsSheet: View {
         .onAppear {
             if !hasAppliedInitialDestination, let dest = initialDestination {
                 hasAppliedInitialDestination = true
-                if settings.isPaired && !settings.isDemoMode {
-                    navPath.append(dest)
+                let canOpenInitialDestination: Bool = switch dest {
+                case .networkDiagnostics, .notificationAlerts:
+                    settings.isPaired
+                case .hostUpdates, .pairedHosts:
+                    settings.isPaired && !settings.isDemoMode
+                }
+                if canOpenInitialDestination {
+                    // Defer programmatic push past the initial `.onAppear` / NavigationRequestObserver frame.
+                    DispatchQueue.main.async {
+                        if navPath.isEmpty {
+                            navPath.append(dest)
+                        }
+                    }
                 }
             }
-            openedProfileId = GatewayProfileStore.shared.activeProfileId
-            let curLan = settings.lanServerURL ?? ""
-            let curCustom = settings.customServerURL ?? ""
-            lanAddress = curLan
-            customAddress = curCustom
-            initialLanAddress = normalizeURLString(curLan)
-            initialCustomAddress = normalizeURLString(curCustom)
-            reloadCFAccessFields()
-            let normCached = PermissionStateResponse.canonicalMode(from: settings.cachedPermissionPreset)
-            permissionPreset = normCached
-            confirmedPermissionPreset = normCached
         }
         .onChange(of: settings.lanServerURL) { _, newValue in
             guard openedProfileId == GatewayProfileStore.shared.activeProfileId else { return }
@@ -1001,14 +1105,21 @@ public struct SettingsSheet: View {
         }
         .task {
             DiagnosticLogStore.shared.setCurrentScreen("Settings")
+            // Let the sheet presentation transition and any dismissing split-search keyboard settle
+            // before mutating `@Observable` singletons read by `SettingsSheet`'s `NavigationStack`
+            // and the parent `ConversationListView` (prevents NavigationRequestObserver re-entrancy).
+            try? await Task.sleep(nanoseconds: 380_000_000)
+            guard !Task.isCancelled else { return }
+            ActivityManager.shared.reconcileActiveActivities()
             async let authRefresh: Void = pushManager.refreshAuthorizationStatus()
             async let aiAssistRefresh: Void = aiAssist.fetchStatus()
             async let alertPrefsRefresh: Void = pushManager.fetchAlertPreferences()
+            async let tipJarRefresh: Void = tipJar.loadProductsIfNeeded()
             async let cacheBytesCalc: Int64 = Task.detached(priority: .utility) {
                 CacheManager.shared.totalLocalCacheBytes()
             }.value
             _ = await connectionManager.probeEndpoints()
-            _ = await (authRefresh, aiAssistRefresh, alertPrefsRefresh)
+            _ = await (authRefresh, aiAssistRefresh, alertPrefsRefresh, tipJarRefresh)
             localCacheBytes = await cacheBytesCalc
 
             guard !Task.isCancelled else { return }
@@ -1040,6 +1151,9 @@ public struct SettingsSheet: View {
                     }
                     if permissionPreset != state.effectiveMode {
                         permissionPreset = state.effectiveMode
+                    }
+                    if showPermissionSandboxLabels != state.showSandboxLabels {
+                        showPermissionSandboxLabels = state.showSandboxLabels
                     }
                 }
                 if !settings.isDemoMode {
@@ -1096,6 +1210,7 @@ public struct SettingsSheet: View {
             gatewayUpdateStatus = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            ActivityManager.shared.reconcileActiveActivities()
             Task {
                 await pushManager.refreshAuthorizationStatus()
             }
@@ -1105,6 +1220,7 @@ public struct SettingsSheet: View {
                 settings.cachedPermissionPreset = state.effectiveMode
                 confirmedPermissionPreset = state.effectiveMode
                 permissionPreset = state.effectiveMode
+                showPermissionSandboxLabels = state.showSandboxLabels
             }
         }
         .alert("开启全自动 (无沙箱)？", isPresented: $showAutoPermissionConfirm) {
@@ -1159,6 +1275,7 @@ public struct SettingsSheet: View {
             Button("清空", role: .destructive) {
                 CacheManager.shared.clearCache()
                 DocumentCacheManager.shared.clearCache()
+                RoamingDraftSyncManager.shared.clearUploadedImageCache()
                 AppSettings.purgeTransientRenderingCaches(includeSessions: false)
                 localCacheBytes = 0
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1185,15 +1302,22 @@ public struct SettingsSheet: View {
         .sheet(isPresented: $showLicensesSheet) {
             OpenSourceLicensesSheet()
         }
+        .sheet(isPresented: $showTipJarSheet) {
+            TipJarSheet()
+        }
     }
 
-    private func normalizeURLString(_ raw: String) -> String {
+    private static func normalizeURLString(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         guard !trimmed.isEmpty else { return "" }
         if !trimmed.lowercased().hasPrefix("http://") && !trimmed.lowercased().hasPrefix("https://") {
             return "http://" + trimmed
         }
         return trimmed
+    }
+
+    private func normalizeURLString(_ raw: String) -> String {
+        Self.normalizeURLString(raw)
     }
 
     private func saveLanAddress() {
@@ -1311,6 +1435,7 @@ public struct SettingsSheet: View {
                 settings.cachedPermissionPreset = state.effectiveMode
                 confirmedPermissionPreset = state.effectiveMode
                 permissionPreset = state.effectiveMode
+                showPermissionSandboxLabels = state.showSandboxLabels
                 NotificationCenter.default.post(name: .permissionPresetDidChange, object: state)
             } catch {
                 permissionPreset = confirmedPermissionPreset
@@ -1325,7 +1450,7 @@ public struct SettingsSheet: View {
             && !settings.showConversationBranchBadge
             && settings.cardIconWorkspaceFilterEnabled
             && settings.weeklyPaceCursorEnabled
-            && !(gatewayStore.profiles.count > 1 && settings.showActiveHostAsHomeTitle)
+            && !settings.showActiveHostAsHomeTitle
         return isDefault ? String(localized: "默认") : String(localized: "自定义")
     }
 
@@ -1375,10 +1500,21 @@ public struct SettingsSheet: View {
         return "\(completeName) · \(actionName) · \(errorName)"
     }
 
-    private var appShareURL: URL? { URL(string: "https://github.com/chuxijin/multiagent") }
+    private var appShareURL: URL? {
+        switch AppUILanguage.current {
+        case .zhHans:
+            return URL(string: "https://multigravity.app/zh.html")
+        case .zhHant:
+            return URL(string: "https://multigravity.app/zh-hant.html")
+        case .ja:
+            return URL(string: "https://multigravity.app/ja.html")
+        case .en, .tr, .vi, .ko, .ptBR, .ru, .es, .de, .fr, .id, .th, .it, .pl, .ar, .uk, .he, .ms:
+            return URL(string: "https://multigravity.app/")
+        }
+    }
 
     private var appShareMessage: String {
-        String(localized: "推荐 MultiAgent —— 支持实时审批、任务进度与额度监控的开源移动客户端")
+        String(localized: "推荐 Multigravity —— Google Antigravity 原生移动客户端，支持实时审批、任务进度与额度监控")
     }
 }
 
@@ -1556,6 +1692,7 @@ extension SettingsSheet {
         let q = settingsSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let entries: [(id: String, title: String, keywords: String)] = {
             var list: [(id: String, title: String, keywords: String)] = [
+                ("fontSize", String(localized: "字号缩放"), "font size text scale zoom slider preview 90 95 100 105 110 115 120 125 130 字号 字体 缩放 滑块 预览 大小"),
                 ("homeList", String(localized: "首页界面"), "home interface home list title quota group workspace folder status filter git branch pace cursor host aggregate project icon 首页 界面 列表 标题 配额 分组 工作区 状态 筛选 分支 标签 配额条 匀速 刻度 主机名 项目聚合 聚合 卡片 图标"),
                 ("chatInterface", String(localized: "对话界面"), "chat interface bubble color style indigo gray blue iceblue sage teal warm task assist overview hub top bar badge floating pill bottom bar tool details context meter launchpad model picker quota window 对话 界面 气泡 配色 颜色 经典靛蓝 柔和灰 沉稳蓝 雾蓝灰 松雾绿 深松石 暖沙纸 任务辅助 顶栏徽标 悬浮胶囊 概览 浮层 底部任务栏 工具 详情 上下文 胶囊 启动台 模型 余量 窗口"),
                 ("inputInteraction", String(localized: "输入与交互"), "input interaction floating composer glass attachment popover voice call voice name dictation queue merge confirm stop 输入 交互 悬浮输入框 气泡 附件 语音 通话 音色 听写 队列 合并 停止 二次确认"),
@@ -1564,8 +1701,8 @@ extension SettingsSheet {
                 ("ai", String(localized: "AI 辅助与生命周期 Hooks"), "ai assist hooks prompt rehydrate engine api key 钩子 回灌 提示词 智能辅助 推理引擎"),
                 ("liveActivity", String(localized: "灵动岛与实时活动"), "live activity dynamic island lock screen stop approve button summary 灵动岛 实时活动 锁屏 停止 审批 按钮 标题 摘要"),
                 ("alerts", String(localized: "提醒内容"), ExternalPushChannelType.isSimplifiedChineseLocale
-                    ? "notification alert push bark feishu dingtalk webhook 通知 提醒 推送 外部推送 飞书 钉钉"
-                    : "notification alert push telegram discord slack webhook 通知 提醒 推送 外部推送"),
+                    ? "notification alert push approval error fail bark feishu dingtalk webhook 通知 提醒 推送 审批 提问 失败 错误 异常 外部推送 飞书 钉钉"
+                    : "notification alert push approval error fail telegram discord slack webhook 通知 提醒 推送 审批 提问 失败 错误 异常 外部推送"),
                 ("sounds", String(localized: "通知提示音"), "sound ringtone audio 提示音 声音 铃声"),
                 ("network", String(localized: "网络连接与诊断"), "network lan custom url probe diagnostics 网络 诊断 局域网 测速"),
                 ("files", String(localized: "文件与存储"), "files storage cache preview download 文件 存储 缓存 预览 下载"),
@@ -1582,6 +1719,11 @@ extension SettingsSheet {
                 list.insert(
                     ("translate", String(localized: "智能翻译"), "smart translation translate title outline status step swarm voice logs 翻译 智能翻译 标题 导轨 状态 步骤 蜂群 通话摘要 日志 诊断"),
                     at: 6
+                )
+            }
+            if NavigationPopWorkaround.isPhoneDuoHardware {
+                list.append(
+                    ("duoPushTap", String(localized: "点击推送通知时"), "notification center push tap behavior duo open session directly 通知中心 点击 推送 跳转 行为")
                 )
             }
             return list.filter { entry in
@@ -1604,6 +1746,10 @@ extension SettingsSheet {
                         .onChange(of: settings.tabletDesktopWorkbenchEnabled) { _, _ in
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
+                    case "fontSize":
+                        NavigationLink(item.title) {
+                            FontSizeSettingsView()
+                        }
                     case "homeList":
                         NavigationLink(item.title) {
                             HomeListSettingsView()
@@ -1620,6 +1766,7 @@ extension SettingsSheet {
                         NavigationLink(item.title) {
                             AgentPermissionSettingsView(
                                 confirmedPermissionPreset: $confirmedPermissionPreset,
+                                showSandboxLabels: showPermissionSandboxLabels,
                                 onApplyPreset: { applyPermissionPreset($0) }
                             )
                         }
@@ -1637,6 +1784,15 @@ extension SettingsSheet {
                     case "sounds":
                         NavigationLink(item.title) {
                             NotificationSoundSettingsView()
+                        }
+                    case "duoPushTap":
+                        Picker(item.title, selection: $settings.duoNotificationTapBehavior) {
+                            ForEach(DuoNotificationTapBehavior.allCases, id: \.self) { option in
+                                Text(option.localizedTitle).tag(option)
+                            }
+                        }
+                        .onChange(of: settings.duoNotificationTapBehavior) { _, _ in
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         }
                     case "network":
                         NavigationLink(item.title) {

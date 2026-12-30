@@ -57,6 +57,17 @@ const (
 
 var attachmentIDPattern = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
+// ErrAttachmentNotFoundInInbox indicates a client-referenced attachment ID is missing or expired in host Inbox.
+var ErrAttachmentNotFoundInInbox = errors.New("attachment not found in inbox")
+
+type attachmentNotFoundError struct {
+	id  string
+	msg string
+}
+
+func (e *attachmentNotFoundError) Error() string { return e.msg }
+func (e *attachmentNotFoundError) Unwrap() error { return ErrAttachmentNotFoundInInbox }
+
 // attachmentExts maps known file extensions (lower-case, without dot) to their human category.
 var attachmentExts = buildAttachmentExts()
 
@@ -147,7 +158,16 @@ func sanitizeAttachmentName(raw string) string {
 		for !utf8.ValidString(stem) && len(stem) > 0 {
 			stem = stem[:len(stem)-1]
 		}
-		name = stem + ext
+		stem = strings.TrimRight(stem, ". ")
+		if ext == "" {
+			name = stem
+		} else {
+			name = stem + ext
+		}
+		name = strings.TrimSpace(strings.Trim(strings.TrimSpace(name), "."))
+		if name == "" {
+			return "file"
+		}
 	}
 	return name
 }
@@ -198,7 +218,7 @@ func attachmentFromPath(path string) (Attachment, bool) {
 	if !attachmentIDPattern.MatchString(id) {
 		return Attachment{}, false
 	}
-	st, err := os.Stat(path)
+	st, err := os.Lstat(path)
 	if err != nil || !st.Mode().IsRegular() {
 		return Attachment{}, false
 	}
@@ -402,11 +422,19 @@ func findAttachment(inbox, id string) (Attachment, bool) {
 	if !attachmentIDPattern.MatchString(id) {
 		return Attachment{}, false
 	}
+	resolvedInbox, inboxOK := evalSymlinksExistingPrefixChecked(inbox)
+	if !inboxOK {
+		return Attachment{}, false
+	}
 	matches, err := filepath.Glob(filepath.Join(inbox, "*", id+"-*"))
 	if err != nil {
 		return Attachment{}, false
 	}
 	for _, m := range matches {
+		resolvedMatch, matchOK := evalSymlinksExistingPrefixChecked(m)
+		if !matchOK || !isPathWithinHome(resolvedInbox, resolvedMatch) || isBlockedSensitiveResolvedPath(resolvedMatch) {
+			continue
+		}
 		if a, ok := attachmentFromPath(m); ok {
 			return a, true
 		}
@@ -528,12 +556,14 @@ func (p *Proxy) HandleAttachmentUpload(w http.ResponseWriter, r *http.Request) {
 
 	inbox, err := AttachmentInboxDir()
 	if err != nil {
-		writeAttachmentError(w, http.StatusInternalServerError, "inbox_unavailable", err.Error())
+		slog.Warn("[Attachments] inbox unavailable", "err", err)
+		writeAttachmentError(w, http.StatusInternalServerError, "inbox_unavailable", "电脑端收件箱不可用")
 		return
 	}
 	tmpDir := filepath.Join(inbox, ".tmp")
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
-		writeAttachmentError(w, http.StatusInternalServerError, "inbox_unavailable", err.Error())
+		slog.Warn("[Attachments] failed creating tmp dir", "err", err)
+		writeAttachmentError(w, http.StatusInternalServerError, "inbox_unavailable", "电脑端收件箱不可用")
 		return
 	}
 	quota := int64(envInt("MGY_INBOX_QUOTA_MB", defaultInboxQuotaMB)) * 1024 * 1024
@@ -544,7 +574,8 @@ func (p *Proxy) HandleAttachmentUpload(w http.ResponseWriter, r *http.Request) {
 
 	tmp, err := os.CreateTemp(tmpDir, "upload-*")
 	if err != nil {
-		writeAttachmentError(w, http.StatusInternalServerError, "inbox_unavailable", err.Error())
+		slog.Warn("[Attachments] failed creating upload temp file", "err", err)
+		writeAttachmentError(w, http.StatusInternalServerError, "inbox_unavailable", "电脑端收件箱不可用")
 		return
 	}
 	tmpPath := tmp.Name()
@@ -559,7 +590,7 @@ func (p *Proxy) HandleAttachmentUpload(w http.ResponseWriter, r *http.Request) {
 
 	hasher := sha256.New()
 	body := http.MaxBytesReader(w, r.Body, maxBytes)
-	head := &headCapture{limit: 8}
+	head := &headCapture{limit: 16}
 	n, err := io.Copy(io.MultiWriter(tmp, hasher, head), body)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
@@ -582,16 +613,21 @@ func (p *Proxy) HandleAttachmentUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		writeAttachmentError(w, http.StatusInternalServerError, "write_failed", err.Error())
+		slog.Warn("[Attachments] failed closing temp file", "err", err)
+		writeAttachmentError(w, http.StatusInternalServerError, "write_failed", "附件保存失败")
 		return
 	}
 
 	// Antigravity 2.36.0 parity: validate uploaded image integrity before committing to inbox
 	// so corrupt or truncated images cannot enter a conversation and break subsequent turns.
-	if imgErr := validateUploadedImageFile(tmpPath, name, mimeForName(name)); imgErr != nil {
+	resolvedMime := mimeForName(name)
+	if imgErr := validateUploadedImageFile(tmpPath, name, resolvedMime); imgErr != nil {
 		slog.Warn("[Attachments] rejected invalid uploaded image", "name", name, "size", n, "err", imgErr)
 		writeAttachmentError(w, http.StatusBadRequest, "invalid_image", imgErr.Error())
 		return
+	}
+	if canonicalMime := canonicalImageMime(detectImageFormatFromHead(head.buf)); canonicalMime != "" {
+		resolvedMime = canonicalMime
 	}
 
 	sum := hex.EncodeToString(hasher.Sum(nil))
@@ -606,21 +642,26 @@ func (p *Proxy) HandleAttachmentUpload(w http.ResponseWriter, r *http.Request) {
 		monthDir := filepath.Join(inbox, time.Now().Format("2006-01"))
 		if err := os.MkdirAll(monthDir, 0o700); err != nil {
 			commitInboxBytes(inbox, -n, 0)
-			writeAttachmentError(w, http.StatusInternalServerError, "write_failed", err.Error())
+			slog.Warn("[Attachments] failed creating month dir", "err", err)
+			writeAttachmentError(w, http.StatusInternalServerError, "write_failed", "附件保存失败")
 			return
 		}
 		finalPath := filepath.Join(monthDir, id+"-"+name)
 		if err := os.Rename(tmpPath, finalPath); err != nil {
 			commitInboxBytes(inbox, -n, 0)
-			writeAttachmentError(w, http.StatusInternalServerError, "write_failed", err.Error())
+			slog.Warn("[Attachments] failed committing upload", "err", err)
+			writeAttachmentError(w, http.StatusInternalServerError, "write_failed", "附件保存失败")
 			return
 		}
 		committed = true
-		att = Attachment{ID: id, Path: finalPath, Name: name, Size: n, Mime: mimeForName(name), Kind: kind}
+		att = Attachment{ID: id, Path: finalPath, Name: name, Size: n, Mime: resolvedMime, Kind: kind}
 	} else {
 		// Touch so TTL cleanup keeps a re-uploaded file alive.
 		now := time.Now()
 		_ = os.Chtimes(att.Path, now, now)
+		if canonicalMime := canonicalImageMime(detectImageFormatFromHead(head.buf)); canonicalMime != "" {
+			att.Mime = canonicalMime
+		}
 	}
 	att.SHA256 = sum
 	att.Line = attachmentLine(att)
@@ -675,7 +716,7 @@ func resolveAttachmentRefs(ids []string) ([]Attachment, error) {
 		seen[id] = true
 		a, ok := findAttachment(inbox, id)
 		if !ok {
-			return nil, fmt.Errorf("附件不存在或已过期: %s", id)
+			return nil, &attachmentNotFoundError{id: id, msg: fmt.Sprintf("附件不存在或已过期: %s", id)}
 		}
 		total += a.Size
 		if isLargeMediaKind(a.Kind) {
@@ -1030,7 +1071,7 @@ func cleanupStagedMediaPaths(rawMap map[string]interface{}) {
 }
 
 const (
-	maxHydratedMediaItems = 12
+	maxHydratedMediaItems = maxAttachmentsPerMsg
 	maxHydratedImageBytes = 20 * 1024 * 1024 // 20 MiB per inline image
 )
 
@@ -1059,7 +1100,7 @@ func hydrateMediaAttachmentIDs(rawMap map[string]interface{}, inbox string, mark
 		}
 		att, ok := findAttachment(inbox, cleanID)
 		if !ok {
-			return nil, fmt.Errorf("media attachment %s not found in inbox", cleanID)
+			return nil, &attachmentNotFoundError{id: cleanID, msg: fmt.Sprintf("media attachment %s not found in inbox", cleanID)}
 		}
 		info, statErr := os.Stat(att.Path)
 		if statErr != nil {
@@ -1090,13 +1131,22 @@ func hydrateMediaAttachmentIDs(rawMap map[string]interface{}, inbox string, mark
 		if len(rawBytes) == 0 {
 			return nil, fmt.Errorf("media attachment %s is empty", cleanID)
 		}
-		detectedMime := strings.ToLower(strings.TrimSpace(http.DetectContentType(rawBytes)))
-		mimeType := strings.TrimSpace(att.Mime)
-		if mimeType == "" || strings.EqualFold(mimeType, "application/octet-stream") || !strings.HasPrefix(strings.ToLower(mimeType), "image/") {
-			if strings.HasPrefix(detectedMime, "image/") {
-				mimeType = detectedMime
+		detectedFmt := detectImageFormatFromHead(rawBytes)
+		mimeType := canonicalImageMime(detectedFmt)
+		if mimeType == "" {
+			sniffed := strings.ToLower(strings.TrimSpace(http.DetectContentType(rawBytes)))
+			if strings.HasPrefix(sniffed, "image/") {
+				mimeType = sniffed
+			}
+		}
+		if mimeType == "" {
+			cand := strings.TrimSpace(att.Mime)
+			if detectedFmt == imgFmtISOBMFF && strings.HasPrefix(strings.ToLower(cand), "image/") {
+				mimeType = cand
+			} else if detectedFmt == imgFmtISOBMFF {
+				mimeType = "image/heic"
 			} else {
-				return nil, fmt.Errorf("media attachment %s content is not a supported image (%s)", cleanID, detectedMime)
+				return nil, fmt.Errorf("media attachment %s content is not a supported image (%s)", cleanID, strings.ToLower(strings.TrimSpace(http.DetectContentType(rawBytes))))
 			}
 		}
 		hydratedIDs = append(hydratedIDs, cleanID)
@@ -1530,6 +1580,14 @@ func CleanupInbox(inbox string, ttl time.Duration) int {
 	tmpCutoff := now.Add(-tmpTTL)
 	tmpDir := filepath.Clean(filepath.Join(inbox, ".tmp"))
 	protectedIDs := ActiveDraftAttachmentIDs()
+	if schedIDs := ActiveScheduledAttachmentIDs(); len(schedIDs) > 0 {
+		if protectedIDs == nil {
+			protectedIDs = make(map[string]struct{}, len(schedIDs))
+		}
+		for id := range schedIDs {
+			protectedIDs[id] = struct{}{}
+		}
+	}
 
 	attachmentMetaMu.Lock()
 	metaItems := loadAttachmentMetaLocked(inbox)

@@ -393,13 +393,13 @@ function scrollAndHighlightMovedFolder(listEl, folderKey) {
 }
 
 function reorderWorkspaceFolderKeys(listEl, fromKey, toKeyOrDelta) {
-  if (!listEl || !fromKey) return false;
+  if (!listEl || !fromKey || isPinnedConvsSectionKey(fromKey)) return false;
   listEl.classList.remove("is-folder-drag-collapsing");
   const pinnedSet = new Set(gatewayOrderState.pinnedFolderIds || []);
   const isPinned = pinnedSet.has(fromKey);
-  const peerKeys = Array.from(listEl.querySelectorAll(".conv-ws-folder[data-ws-folder-key]"))
+  const peerKeys = Array.from(listEl.querySelectorAll('.conv-ws-folder[data-ws-folder-key]:not([data-ws-pinned-section="1"])'))
     .map((el) => el.getAttribute("data-ws-folder-key"))
-    .filter((k) => Boolean(k) && pinnedSet.has(k) === isPinned);
+    .filter((k) => Boolean(k) && !isPinnedConvsSectionKey(k) && pinnedSet.has(k) === isPinned);
   const fromIdx = peerKeys.indexOf(fromKey);
   if (fromIdx < 0) return false;
   const toIdx = typeof toKeyOrDelta === "number"
@@ -424,7 +424,7 @@ function reorderWorkspaceFolderKeys(listEl, fromKey, toKeyOrDelta) {
 }
 
 function toggleWorkspaceFolderPin(key) {
-  if (!key) return;
+  if (!key || isPinnedConvsSectionKey(key)) return;
   const set = new Set(gatewayOrderState.pinnedFolderIds || []);
   if (set.has(key)) set.delete(key);
   else set.add(key);
@@ -436,12 +436,12 @@ function toggleWorkspaceFolderPin(key) {
 }
 
 function openWorkspaceFolderActionSheet(listEl, key, name) {
-  if (!window.MgyDialog?.actionSheet || !listEl || !key) return;
+  if (!window.MgyDialog?.actionSheet || !listEl || !key || isPinnedConvsSectionKey(key)) return;
   const pinnedSet = new Set(gatewayOrderState.pinnedFolderIds || []);
   const isPinned = pinnedSet.has(key);
-  const peerKeys = Array.from(listEl.querySelectorAll(".conv-ws-folder[data-ws-folder-key]"))
+  const peerKeys = Array.from(listEl.querySelectorAll('.conv-ws-folder[data-ws-folder-key]:not([data-ws-pinned-section="1"])'))
     .map((el) => el.getAttribute("data-ws-folder-key"))
-    .filter((k) => Boolean(k) && pinnedSet.has(k) === isPinned);
+    .filter((k) => Boolean(k) && !isPinnedConvsSectionKey(k) && pinnedSet.has(k) === isPinned);
   const idx = peerKeys.indexOf(key);
   const _t = (s) => (typeof t === "function" ? t(s) : s);
   const actions = [];
@@ -478,11 +478,12 @@ function bindConversationDragAndFolderControls(listEl) {
   listEl.addEventListener("touchstart", (e) => {
     const head = e.target.closest?.("[data-ws-folder-toggle]");
     if (!head || e.target.closest?.("[data-ws-folder-pin]") || e.touches.length !== 1) return;
+    const key = head.getAttribute("data-ws-folder-toggle");
+    if (!key || isPinnedConvsSectionKey(key)) return;
     suppressClickAfterLongPress = false;
     lpStartX = e.touches[0].clientX;
     lpStartY = e.touches[0].clientY;
     clearLP();
-    const key = head.getAttribute("data-ws-folder-toggle");
     const name = head.getAttribute("data-ws-folder-name") || "";
     lpTimer = setTimeout(() => {
       lpTimer = null;
@@ -503,10 +504,12 @@ function bindConversationDragAndFolderControls(listEl) {
   listEl.addEventListener("contextmenu", (e) => {
     const head = e.target.closest?.("[data-ws-folder-toggle]");
     if (!head || e.target.closest?.("[data-ws-folder-pin]")) return;
+    const key = head.getAttribute("data-ws-folder-toggle");
+    if (!key || isPinnedConvsSectionKey(key)) return;
     e.preventDefault();
     openWorkspaceFolderActionSheet(
       listEl,
-      head.getAttribute("data-ws-folder-toggle"),
+      key,
       head.getAttribute("data-ws-folder-name") || ""
     );
   });
@@ -530,7 +533,9 @@ function bindConversationDragAndFolderControls(listEl) {
     if (!key) return;
     const currentlyCollapsed = isWsFolderCollapsed(key);
     setWsFolderCollapsed(key, !currentlyCollapsed);
-    persistCollapsedWsFolders();
+    if (!isPinnedConvsSectionKey(key)) {
+      persistCollapsedWsFolders();
+    }
     renderConversationList(currentTrajectories || {}, { forceReorder: false });
   });
 
@@ -552,13 +557,14 @@ function bindConversationDragAndFolderControls(listEl) {
       return;
     }
     const head = e.target.closest?.(".conv-ws-folder-head");
-    const sec = head?.closest?.(".conv-ws-folder[data-ws-folder-key]");
+    const sec = head?.closest?.('.conv-ws-folder[data-ws-folder-key]:not([data-ws-pinned-section="1"])');
     if (!head || !sec) return;
     if (e.target.closest?.("[data-ws-folder-pin]")) {
       e.preventDefault();
       return;
     }
     const folderKey = sec.getAttribute("data-ws-folder-key");
+    if (!folderKey || isPinnedConvsSectionKey(folderKey)) return;
     dragPayload = { type: "folder", key: folderKey };
     sec.classList.add("is-dragging");
     if (e.dataTransfer) {
@@ -610,10 +616,10 @@ function bindConversationDragAndFolderControls(listEl) {
       return;
     }
     if (dragPayload.type === "folder") {
-      const sec = e.target.closest?.(".conv-ws-folder[data-ws-folder-key]");
+      const sec = e.target.closest?.('.conv-ws-folder[data-ws-folder-key]:not([data-ws-pinned-section="1"])');
       if (!sec) return;
       const folderKey = sec.getAttribute("data-ws-folder-key");
-      if (!folderKey || folderKey === dragPayload.key) return;
+      if (!folderKey || isPinnedConvsSectionKey(folderKey) || folderKey === dragPayload.key) return;
       const pinnedSet = new Set(gatewayOrderState.pinnedFolderIds || []);
       if (pinnedSet.has(dragPayload.key) !== pinnedSet.has(folderKey)) return;
       e.preventDefault();
@@ -688,13 +694,13 @@ function bindConversationDragAndFolderControls(listEl) {
       return;
     }
     if (dragPayload.type === "folder") {
-      const sec = e.target.closest?.(".conv-ws-folder[data-ws-folder-key]");
+      const sec = e.target.closest?.('.conv-ws-folder[data-ws-folder-key]:not([data-ws-pinned-section="1"])');
       if (!sec) return;
       const folderKey = sec.getAttribute("data-ws-folder-key");
       e.preventDefault();
       sec.classList.remove("is-drop-target");
       const fromKey = dragPayload.key;
-      if (!fromKey || !folderKey || fromKey === folderKey) {
+      if (!fromKey || !folderKey || isPinnedConvsSectionKey(fromKey) || isPinnedConvsSectionKey(folderKey) || fromKey === folderKey) {
         flushPendingListRenderAfterDrag();
         return;
       }
@@ -934,14 +940,8 @@ function renderArchivedConversationsModalBody() {
       ev.stopPropagation();
       const cid = btn.getAttribute("data-arch-unarchive");
       if (!cid) return;
-      await toggleArchiveConversation(cid, false);
-      archivedPageState.items = archivedPageState.items.filter((x) => x.id !== cid);
-      if (typeof archivedPageState.total === "number" && archivedPageState.total > 0) {
-        archivedPageState.total -= 1;
-      }
-      if (typeof serverArchivedCount === "number" && serverArchivedCount > 0) {
-        serverArchivedCount -= 1;
-      }
+      const ok = await toggleArchiveConversation(cid, false);
+      if (!ok) return;
       renderArchivedConversationsModalBody();
     });
   });
@@ -959,9 +959,80 @@ function attachConversationCardInteractions() {
 
 let pendingDeleteCascadeId = null;
 
+function computeDeleteCascadeImpact(targetId, trajectories) {
+  const rootId = typeof targetId === "string" ? targetId.trim() : "";
+  if (!rootId || !trajectories || typeof trajectories !== "object") {
+    return { descendantIds: [], totalCount: 0, runningCount: 0, hasSideBranches: false };
+  }
+  const childrenByParent = new Map();
+  for (const [cid, item] of Object.entries(trajectories)) {
+    if (!item || item.isSideQuestion !== true) continue;
+    const nodeId = typeof cid === "string" ? cid.trim() : "";
+    if (!nodeId || nodeId === rootId) continue;
+    const parentId = typeof item.branchParentId === "string" ? item.branchParentId.trim() : "";
+    if (!parentId) continue;
+    let bucket = childrenByParent.get(parentId);
+    if (!bucket) {
+      bucket = [];
+      childrenByParent.set(parentId, bucket);
+    }
+    bucket.push({ id: nodeId, item });
+  }
+  if (!childrenByParent.has(rootId)) {
+    return { descendantIds: [], totalCount: 0, runningCount: 0, hasSideBranches: false };
+  }
+  const visited = new Set([rootId]);
+  const queue = [rootId];
+  const descendantIds = [];
+  let runningCount = 0;
+  for (let i = 0; i < queue.length; i++) {
+    const children = childrenByParent.get(queue[i]);
+    if (!children) continue;
+    for (const child of children) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
+      descendantIds.push(child.id);
+      const st = child.item.status || "";
+      const rs = child.item.resolvedStatus || "";
+      if (child.item.isWorking === true || st === "CASCADE_RUN_STATUS_RUNNING" || rs === "RUNNING") {
+        runningCount += 1;
+      }
+      queue.push(child.id);
+    }
+  }
+  return {
+    descendantIds,
+    totalCount: descendantIds.length,
+    runningCount,
+    hasSideBranches: descendantIds.length > 0,
+  };
+}
+
+function formatDeleteCascadeSubtitle(impact) {
+  const tr = (s) => (typeof t === "function" ? t(s) : s);
+  if (!impact || !impact.hasSideBranches) {
+    return tr("此操作将永久删除会话记录且无法撤销。");
+  }
+  if (impact.runningCount > 0) {
+    if (impact.totalCount === 1) {
+      return tr("该会话下有 1 个正在运行的 /btw 旁路分支将被一并永久删除，且无法撤销。");
+    }
+    return tr(`该会话下有 ${impact.totalCount} 个 /btw 旁路分支（含 ${impact.runningCount} 个运行中）将被一并永久删除，且无法撤销。`);
+  }
+  if (impact.totalCount === 1) {
+    return tr("该会话下有 1 个 /btw 旁路分支将被一并永久删除，且无法撤销。");
+  }
+  return tr(`该会话下有 ${impact.totalCount} 个 /btw 旁路分支将被一并永久删除，且无法撤销。`);
+}
+
 function openDeleteActionSheet(id) {
   pendingDeleteCascadeId = id;
   const sheet = document.getElementById("actionsheet-delete");
+  const subtitleEl = document.getElementById("actionsheet-delete-subtitle");
+  if (subtitleEl) {
+    const impact = computeDeleteCascadeImpact(id, typeof currentTrajectories !== "undefined" ? currentTrajectories : null);
+    subtitleEl.textContent = formatDeleteCascadeSubtitle(impact);
+  }
   if (sheet) sheet.classList.remove("hidden");
 }
 
@@ -1019,13 +1090,19 @@ async function confirmArchiveConversation() {
 }
 
 async function toggleArchiveConversation(id, archived) {
-  if (!id || currentTrajectories?.[id]?.isSideQuestion) return;
+  if (!id || currentTrajectories?.[id]?.isSideQuestion) return false;
   if (lastReturnedCascadeId === id) {
     lastReturnedCascadeId = "";
     syncReturnedConversationCard();
   }
   closeOtherCards();
-  const prev = currentTrajectories?.[id]?.annotations?.archived;
+  const prevServerArchivedCount = serverArchivedCount;
+  const prevArchivedItems = archivedPageState.items.slice();
+  const prevArchivedTotal = archivedPageState.total;
+  const hadTrajectory = Boolean(currentTrajectories && Object.prototype.hasOwnProperty.call(currentTrajectories, id));
+  const prevTrajectory = hadTrajectory && currentTrajectories[id]
+    ? { ...currentTrajectories[id], annotations: { ...(currentTrajectories[id].annotations || {}) } }
+    : null;
   if (serverArchivedCount !== null) {
     serverArchivedCount = Math.max(0, serverArchivedCount + (archived ? 1 : -1));
   }
@@ -1036,12 +1113,19 @@ async function toggleArchiveConversation(id, archived) {
       existing.annotations.archived = true;
       if (serverArchivedCount !== null) {
         archivedPageState.items = [{ id, ...existing }, ...archivedPageState.items.filter((x) => x.id !== id)];
+        if (typeof archivedPageState.total === "number") {
+          archivedPageState.total = Math.max(archivedPageState.items.length, archivedPageState.total + 1);
+        }
         delete currentTrajectories[id];
       }
     }
   } else {
+    const existedInArchived = archivedPageState.items.some((x) => x.id === id);
     const restored = archivedPageState.items.find((x) => x.id === id) || currentTrajectories?.[id];
     archivedPageState.items = archivedPageState.items.filter((x) => x.id !== id);
+    if (existedInArchived && typeof archivedPageState.total === "number" && archivedPageState.total > 0) {
+      archivedPageState.total -= 1;
+    }
     if (restored && currentTrajectories) {
       const copy = { ...restored, annotations: { ...(restored.annotations || {}), archived: false } };
       delete copy.id;
@@ -1056,19 +1140,32 @@ async function toggleArchiveConversation(id, archived) {
       mergeAnnotations: true,
     });
     showToast?.(archived ? "已归档会话" : "已取消归档");
+    return true;
   } catch (err) {
     console.error("Failed to update archive state:", err);
-    if (currentTrajectories && currentTrajectories[id]?.annotations) {
-      currentTrajectories[id].annotations.archived = prev;
+    serverArchivedCount = prevServerArchivedCount;
+    archivedPageState.items = prevArchivedItems;
+    archivedPageState.total = prevArchivedTotal;
+    if (currentTrajectories) {
+      if (hadTrajectory && prevTrajectory) {
+        currentTrajectories[id] = prevTrajectory;
+      } else {
+        delete currentTrajectories[id];
+      }
       renderConversationList(currentTrajectories, { forceReorder: true });
     }
     showToast?.("归档操作失败", 2600);
+    return false;
   }
 }
 
 function closeDeleteActionSheet() {
   pendingDeleteCascadeId = null;
   const sheet = document.getElementById("actionsheet-delete");
+  const subtitleEl = document.getElementById("actionsheet-delete-subtitle");
+  if (subtitleEl) {
+    subtitleEl.textContent = formatDeleteCascadeSubtitle(null);
+  }
   if (sheet) sheet.classList.add("hidden");
 }
 
@@ -1076,24 +1173,28 @@ async function confirmDeleteConversation() {
   const id = pendingDeleteCascadeId;
   closeDeleteActionSheet();
   if (!id) return;
-  if (lastReturnedCascadeId === id) {
+  const impact = computeDeleteCascadeImpact(id, currentTrajectories || {});
+  const removedIds = [id, ...impact.descendantIds];
+  if (removedIds.includes(lastReturnedCascadeId)) {
     lastReturnedCascadeId = "";
     syncReturnedConversationCard();
   }
 
-  const safeIdSel = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : escapeHtml(id);
-  const wrapper = document.querySelector(`.conv-card-wrapper[data-id="${safeIdSel}"]`);
-  if (wrapper) {
-    wrapper.classList.add("deleting");
-    setTimeout(() => wrapper.remove(), 280);
-  }
+  for (const rid of removedIds) {
+    const safeIdSel = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(rid) : escapeHtml(rid);
+    const wrapper = document.querySelector(`.conv-card-wrapper[data-id="${safeIdSel}"]`);
+    if (wrapper) {
+      wrapper.classList.add("deleting");
+      setTimeout(() => wrapper.remove(), 280);
+    }
 
-  delete currentTrajectories[id];
-  delete sessionStepsCache[id];
-  PersistentStepsCache.delete(id);
-  const lruIdx = sessionStepsLRU.indexOf(id);
-  if (lruIdx !== -1) sessionStepsLRU.splice(lruIdx, 1);
-  DraftManager.clear(id);
+    delete currentTrajectories[rid];
+    delete sessionStepsCache[rid];
+    PersistentStepsCache.delete(rid);
+    const lruIdx = sessionStepsLRU.indexOf(rid);
+    if (lruIdx !== -1) sessionStepsLRU.splice(lruIdx, 1);
+    DraftManager.clear(rid);
+  }
 
   try {
     await rpc("DeleteCascadeTrajectory", { cascadeId: id });
@@ -1184,22 +1285,6 @@ function initPullToRefresh() {
   const shimmerRectEl = document.getElementById("ptr-shimmer-rect");
   const shimmerGradEl = document.getElementById("ptr-shimmer-grad");
 
-  // Intent-driven prefetch on tap/pointerdown and desktop pointer hover (90ms debounce)
-  let hoverPrefetchTimer = null;
-  listEl.addEventListener("pointerdown", (e) => {
-    const wrapper = e.target.closest?.(".conv-card-wrapper[data-id]");
-    const cid = wrapper?.getAttribute("data-id");
-    if (cid) prefetchConversationOnIntent(cid);
-  }, { passive: true });
-  listEl.addEventListener("pointerover", (e) => {
-    if (e.pointerType !== "mouse") return;
-    const wrapper = e.target.closest?.(".conv-card-wrapper[data-id]");
-    const cid = wrapper?.getAttribute("data-id");
-    if (!cid) return;
-    clearTimeout(hoverPrefetchTimer);
-    hoverPrefetchTimer = setTimeout(() => prefetchConversationOnIntent(cid), 90);
-  }, { passive: true });
-
   const M_RAW_W = 832.48;
   const M_RAW_H = 508.53;
   const M_ASPECT = 1.6370;
@@ -1209,7 +1294,7 @@ function initPullToRefresh() {
   const HOLD_HEIGHT_PX = 76;
   const CONVERGE_SEC = 0.54;
   const MIN_ACTIVE_MS = 880;
-  const EXIT_SEC = 0.62;
+  const EXIT_SEC = 0.66;
 
   // 7 whisper-light translucent rainbow spring coils (Red closest -> Indigo-Violet topmost; zero magenta)
   const COILS = [
@@ -1487,7 +1572,7 @@ function initPullToRefresh() {
         const lift = Math.max(0, liveSpan * spec.coilFrac + coilOsc[i]);
         const py = mainCenterY - lift;
         const revealK = smoothstep(1.5, 10.0 + spec.coilFrac * 18.0, lift);
-        if (lift > 0.8 && revealK > 0.01 && py > 2 && py < h - 2) {
+        if (lift > 0.8 && revealK > 0.01 && py + BASE_H * 0.6 > 0 && py < h - 2) {
           const stretchRatio = clamp((lift - spec.coilFrac * 42) / 95, 0, 1);
           const scaleK = clamp(lift / Math.max(12, spec.coilFrac * 56), 0, 1);
           const s = lerp(0.98, spec.scale, easeOutCubic(scaleK));
@@ -1499,11 +1584,10 @@ function initPullToRefresh() {
           phantomEls[i].setAttribute("opacity", "0");
         }
       }
-      const topEdgeFrost = 1 - smoothstep(4, 28, mainCenterY);
       lastRenderedMainY = mainCenterY;
       lastRenderedScaleX = mainScale;
       lastRenderedScaleY = mainScale;
-      setMainFrostBlur(Math.max(collapseFrost * 0.55, topEdgeFrost * 0.75));
+      setMainFrostBlur(collapseFrost * 0.35);
       setGroupTransform(mMainEl, cx, mainCenterY, mainScale, mainScale, mainAlpha);
     } else if (phase === "converging") {
       const elapsed = Math.max(0, (nowMs - phaseStartMs) / 1000);
@@ -1592,22 +1676,22 @@ function initPullToRefresh() {
       lastRenderedScaleY = 1 + breathW * 0.028;
       setGroupTransform(mMainEl, cx, mCenterY, lastRenderedScaleX, lastRenderedScaleY, collapseAlpha);
     } else if (phase === "completing") {
-      // Stage 4: Anti-Gravity Weightless Upward Float & Slow Frosted Dissolve
+      // Stage 4: Anti-Gravity Weightless Upward Float & Uniform Dissolve (zero mid-air mask or clipping)
       const elapsed = Math.max(0, (nowMs - phaseStartMs) / 1000);
       const t = clamp(elapsed / EXIT_SEC, 0, 1);
 
       hidePhantoms();
 
-      const lift = 0.35 * (t * t) + 0.65 * smoothstep(0, 1, t);
+      const lift = 0.30 * (t * t) + 0.70 * smoothstep(0, 1, t);
       const mCenterY = exitStartY - lift * exitLiftDistance;
       const launchBreath = Math.sin(clamp(t / 0.36, 0, 1) * Math.PI) * 0.032;
       const sx = lerp(exitStartScaleX, 0.86, lift) + launchBreath;
       const sy = lerp(exitStartScaleY, 0.88, lift) + launchBreath;
 
       const shimmerU = clamp(t / 0.42, 0, 1);
-      const fadeU = smoothstep(0.18, 0.96, t);
-      const mAlpha = Math.pow(Math.max(0, 1 - fadeU), 1.25);
-      const frostAmt = smoothstep(0.24, 0.92, t) * 0.85;
+      const fadeU = smoothstep(0.14, 0.96, t);
+      const mAlpha = Math.pow(Math.max(0, 1 - fadeU), 1.35);
+      const frostAmt = smoothstep(0.32, 0.96, t) * 0.38;
 
       const eu = clamp((t - 0.04) / 0.56, 0, 1);
       if (eu > 0 && eu < 1) {
@@ -1685,6 +1769,7 @@ function initPullToRefresh() {
     refreshBar.classList.remove("pulling", "refreshing");
     refreshBar.style.height = "0";
     refreshBar.style.opacity = "0";
+    if (svgEl) svgEl.style.height = "";
     hidePhantoms();
     if (ringEl) ringEl.setAttribute("opacity", "0");
     setShimmer(null);
@@ -1736,6 +1821,7 @@ function initPullToRefresh() {
       refreshBar.classList.add("pulling");
       refreshBar.style.height = `${pullDistance.toFixed(1)}px`;
       refreshBar.style.opacity = `${Math.min(1, pullDistance / 18).toFixed(3)}`;
+      if (svgEl && svgEl.style.height) svgEl.style.height = "";
 
       if (pullDistance >= TRIGGER_PX && !didFireThresholdHaptic) {
         didFireThresholdHaptic = true;
@@ -1828,12 +1914,13 @@ function initPullToRefresh() {
         exitStartY = lastRenderedMainY > 1 ? lastRenderedMainY : HOLD_HEIGHT_PX * 0.5;
         exitStartScaleX = lastRenderedScaleX;
         exitStartScaleY = lastRenderedScaleY;
-        exitLiftDistance = Math.min(54, Math.max(36, exitStartY + 10));
+        exitLiftDistance = 104;
+        if (svgEl) svgEl.style.height = `${HOLD_HEIGHT_PX}px`;
         phaseStartMs = performance.now();
         phase = "completing";
         startLoop();
 
-        await new Promise((resolve) => setTimeout(resolve, Math.round(EXIT_SEC * 520)));
+        await new Promise((resolve) => setTimeout(resolve, Math.round(EXIT_SEC * 360)));
         if (phase !== "completing") return;
         refreshBar.classList.remove("refreshing");
         refreshBar.style.height = "0";
@@ -1843,7 +1930,7 @@ function initPullToRefresh() {
           if (phase === "completing") {
             resetToIdle();
           }
-        }, Math.round(EXIT_SEC * 520));
+        }, Math.round(EXIT_SEC * 660) + 40);
       }
     } else {
       pullDistance = 0;

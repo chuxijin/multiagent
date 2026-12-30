@@ -137,14 +137,39 @@ internal fun ConversationListViewModel.setConversationUnreadImpl(cascadeId: Stri
     }
 }
 
+private fun ConversationListViewModel.pruneArchivedStateForDeletedConversation(cascadeId: String) {
+    val wasInArchivedPage = archivedPageItems.any { it.id == cascadeId }
+    val wasArchivedInRaw = rawConversations.any { it.id == cascadeId && it.isArchived }
+    if (!wasInArchivedPage && !wasArchivedInRaw) return
+    if (wasInArchivedPage) {
+        archivedPageItems = archivedPageItems.filterNot { it.id == cascadeId }
+        _archivedConversations.value = archivedPageItems
+    }
+    serverArchivedCount?.let { cnt ->
+        val nextCnt = maxOf(0, cnt - 1)
+        serverArchivedCount = nextCnt
+        _archivedCount.value = nextCnt
+    }
+    if (_selectedWorkspaceFilter.value == WorkspaceFilter.Archived &&
+        archivedPageItems.isEmpty() &&
+        rawConversations.none { !it.isSubagent && it.isArchived && it.id != cascadeId }
+    ) {
+        _selectedWorkspaceFilter.value = null
+    }
+}
+
+internal fun ConversationListViewModel.deleteCascadeImpactImpl(cascadeId: String): ConversationDeleteCascadeImpact {
+    return computeConversationDeleteCascadeImpactForItems(cascadeId, rawConversations)
+}
+
 internal fun ConversationListViewModel.deleteConversationImpl(cascadeId: String) {
-    onConversationDeletedFromList?.invoke(cascadeId)
-    clearReturnedConversation(cascadeId)
-    liveActivityManager?.cancelActivity(cascadeId)
-    deletedCascadeIds.add(cascadeId)
-    prefs.recordDeletedConversation(cascadeId)
-    cacheManager?.deleteSession(cascadeId)
     if (cascadeId.startsWith("local_draft_")) {
+        onConversationDeletedFromList?.invoke(cascadeId)
+        clearReturnedConversation(cascadeId)
+        liveActivityManager?.cancelActivity(cascadeId)
+        deletedCascadeIds.add(cascadeId)
+        prefs.recordDeletedConversation(cascadeId)
+        cacheManager?.deleteSession(cascadeId)
         draftSyncManager?.deleteDraftRemotely(cascadeId, reason = "deleted", force = true)
         prefs.deleteLocalDraftSession(cascadeId)
         rawConversations = rawConversations.filter { it.id != cascadeId }
@@ -152,18 +177,38 @@ internal fun ConversationListViewModel.deleteConversationImpl(cascadeId: String)
         applyFilter()
         return
     }
-    rawConversations = rawConversations.filter { it.id != cascadeId }
+    val descendantIds = deleteCascadeImpactImpl(cascadeId).descendantIds
+    val removedIds = buildList(1 + descendantIds.size) {
+        add(cascadeId)
+        addAll(descendantIds)
+    }
+    val removedSet = removedIds.toSet()
+    for (id in removedIds) {
+        onConversationDeletedFromList?.invoke(id)
+        clearReturnedConversation(id)
+        liveActivityManager?.cancelActivity(id)
+        deletedCascadeIds.add(id)
+        prefs.recordDeletedConversation(id)
+        cacheManager?.deleteSession(id)
+    }
+    pruneArchivedStateForDeletedConversation(cascadeId)
+    rawConversations = rawConversations.filter { it.id !in removedSet }
     persistConversationsToCache(rawConversations)
     applyFilter()
 
+    val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
     viewModelScope.launch {
         apiClient.deleteConversation(cascadeId).onSuccess {
-            loadConversations()
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                loadConversations()
+            }
         }.onFailure { error ->
             Log.e("ConvListVM", "Failed to delete conversation $cascadeId: ${error.message}", error)
-            deletedCascadeIds.remove(cascadeId)
-            prefs.clearDeletedConversation(cascadeId)
-            loadConversations()
+            if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+                deletedCascadeIds.remove(cascadeId)
+                prefs.clearDeletedConversation(cascadeId)
+                loadConversations()
+            }
         }
     }
 }
@@ -179,11 +224,15 @@ internal fun ConversationListViewModel.removeConversationLocallyImpl(cascadeId: 
     deletedCascadeIds.add(cascadeId)
     prefs.recordDeletedConversation(cascadeId)
     cacheManager?.deleteSession(cascadeId)
+    pruneArchivedStateForDeletedConversation(cascadeId)
     rawConversations = rawConversations.filter { it.id != cascadeId }
     persistConversationsToCache(rawConversations)
     applyFilter()
+    val startEpoch = com.antigravity.mobile.data.model.GatewayRuntimeState.epoch
     viewModelScope.launch {
-        loadConversations()
+        if (com.antigravity.mobile.data.model.GatewayRuntimeState.epoch == startEpoch) {
+            loadConversations()
+        }
     }
 }
 
@@ -727,11 +776,23 @@ internal fun ConversationListViewModel.unpairActiveGatewayImpl(onAllRemoved: () 
 
 internal fun ConversationListViewModel.unpairImpl(onComplete: () -> Unit = {}) {
     val client = apiClient
-    viewModelScope.launch {
+    // Snapshot endpoint/credentials BEFORE prefs.clear() wipes them synchronously below,
+    // and dispatch on bounded appScope so the server-side unpair survives ViewModel teardown.
+    val store = com.antigravity.mobile.data.service.GatewayProfileStore.sharedOrNull()
+    val unpairCtx = store?.activeProfileId?.let { store.requestContext(it) }
+    val snapBaseUrl = client.currentBaseUrl?.trim()?.trimEnd('/')
+    val snapToken = prefs.deviceToken
+    com.antigravity.mobile.MultigravityApplication.appScope.launch {
         try {
             withTimeoutOrNull(3000) {
-                client.unpair()
+                if (unpairCtx != null) {
+                    client.unpairContext(unpairCtx)
+                } else {
+                    client.unpair(baseUrlOverride = snapBaseUrl, tokenOverride = snapToken)
+                }
             }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
         } catch (e: Exception) {
             Log.w("ConversationListVM", "Gateway unpair failed: ${e.message}")
         }

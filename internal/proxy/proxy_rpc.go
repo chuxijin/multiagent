@@ -23,7 +23,73 @@ func isTerminalRPCPath(reqPath string) bool {
 		strings.HasSuffix(reqPath, "/CreateTerminal") ||
 		strings.HasSuffix(reqPath, "/SendTerminalInput") ||
 		strings.HasSuffix(reqPath, "/CloseTerminal") ||
-		strings.HasSuffix(reqPath, "/StreamTerminalOutput")
+		strings.HasSuffix(reqPath, "/StreamTerminalOutput") ||
+		strings.HasSuffix(reqPath, "/StreamTerminalShellCommand") ||
+		strings.HasSuffix(reqPath, "/ValidateTerminalSetupScript")
+}
+
+const maxJSONDuplicateKeyDepth = 64
+
+// jsonHasDuplicateOrInvalidKeys reports whether data is malformed JSON, contains trailing tokens,
+// exceeds maxJSONDuplicateKeyDepth nesting, or defines duplicate keys in any JSON object.
+// Security-sensitive policy checks fail closed when this returns true so duplicate-key smuggling
+// (e.g. {"permissionPreset":"TURBO","permissionPreset":"DEFAULT"}) cannot evade Go's last-key-wins map unmarshaling.
+func jsonHasDuplicateOrInvalidKeys(data []byte) bool {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if !validateJSONValueNoDupKeys(dec, 0) {
+		return true
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return true
+	}
+	return false
+}
+
+func validateJSONValueNoDupKeys(dec *json.Decoder, depth int) bool {
+	if depth > maxJSONDuplicateKeyDepth {
+		return false
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return false
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return true
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			key, ok := kTok.(string)
+			if !ok {
+				return false
+			}
+			if _, dup := seen[key]; dup {
+				return false
+			}
+			seen[key] = struct{}{}
+			if !validateJSONValueNoDupKeys(dec, depth+1) {
+				return false
+			}
+		}
+		endTok, err := dec.Token()
+		return err == nil && endTok == json.Delim('}')
+	case '[':
+		for dec.More() {
+			if !validateJSONValueNoDupKeys(dec, depth+1) {
+				return false
+			}
+		}
+		endTok, err := dec.Token()
+		return err == nil && endTok == json.Delim(']')
+	default:
+		return false
+	}
 }
 
 var allowedUpstreamRPCServicePrefixes = []string{
@@ -124,6 +190,9 @@ func updatePermissionSettingsRequestsTurbo(body []byte) bool {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return false
 	}
+	if jsonHasDuplicateOrInvalidKeys(body) {
+		return true
+	}
 	var root map[string]interface{}
 	if err := json.Unmarshal(body, &root); err != nil || root == nil {
 		// Fail closed on non-JSON (e.g. binary protobuf) or non-object JSON when MGY_DISABLE_TURBO=1.
@@ -132,7 +201,11 @@ func updatePermissionSettingsRequestsTurbo(body []byte) bool {
 	if permissionObjectRequestsTurbo(root) {
 		return true
 	}
-	if rawSettings, exists := root["settings"]; exists && rawSettings != nil {
+	for _, key := range []string{"settings", "permissionSettings", "permission_settings", "userSettings", "user_settings"} {
+		rawSettings, exists := root[key]
+		if !exists || rawSettings == nil {
+			continue
+		}
 		settingsMap, ok := rawSettings.(map[string]interface{})
 		if !ok {
 			return true
@@ -144,14 +217,18 @@ func updatePermissionSettingsRequestsTurbo(body []byte) bool {
 	return false
 }
 
-func extractJetboxWriteStateUserSettings(body []byte) (map[string]interface{}, bool) {
+func extractJetboxWriteStateUserSettingsList(body []byte) ([]map[string]interface{}, bool) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return nil, true
+	}
+	if jsonHasDuplicateOrInvalidKeys(body) {
+		return nil, false
 	}
 	var root map[string]interface{}
 	if err := json.Unmarshal(body, &root); err != nil || root == nil {
 		return nil, false
 	}
+	var list []map[string]interface{}
 	for _, cfgKey := range []string{"userConfig", "user_config"} {
 		rawCfg, exists := root[cfgKey]
 		if !exists || rawCfg == nil {
@@ -170,33 +247,40 @@ func extractJetboxWriteStateUserSettings(body []byte) (map[string]interface{}, b
 			if !ok {
 				return nil, false
 			}
-			return usMap, true
+			list = append(list, usMap)
 		}
 	}
-	return nil, true
+	return list, true
 }
 
 func jetboxWriteStateRequestsTurbo(body []byte) bool {
-	usMap, ok := extractJetboxWriteStateUserSettings(body)
+	list, ok := extractJetboxWriteStateUserSettingsList(body)
 	if !ok {
 		return true
 	}
-	return permissionObjectRequestsTurbo(usMap)
+	for _, usMap := range list {
+		if permissionObjectRequestsTurbo(usMap) {
+			return true
+		}
+	}
+	return false
 }
 
 func jetboxWriteStateTouchesPermissions(body []byte) bool {
-	usMap, ok := extractJetboxWriteStateUserSettings(body)
-	if !ok || len(usMap) == 0 {
+	list, ok := extractJetboxWriteStateUserSettingsList(body)
+	if !ok || len(list) == 0 {
 		return false
 	}
-	for _, k := range []string{
-		"permissionPreset", "permission_preset",
-		"autoExecutionPolicy", "auto_execution_policy",
-		"nonWorkspaceFileAccessPolicy", "non_workspace_file_access_policy",
-		"enableTerminalSandbox", "enable_terminal_sandbox",
-	} {
-		if _, exists := usMap[k]; exists {
-			return true
+	for _, usMap := range list {
+		for _, k := range []string{
+			"permissionPreset", "permission_preset",
+			"autoExecutionPolicy", "auto_execution_policy",
+			"nonWorkspaceFileAccessPolicy", "non_workspace_file_access_policy",
+			"enableTerminalSandbox", "enable_terminal_sandbox",
+		} {
+			if _, exists := usMap[k]; exists {
+				return true
+			}
 		}
 	}
 	return false
@@ -245,7 +329,7 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, "remote update disabled by host policy", http.StatusForbidden)
 		return
 	}
-	if strings.HasSuffix(reqPath, "/UpdatePermissionSettings") {
+	if strings.HasSuffix(reqPath, "/UpdatePermissionSettings") || strings.HasSuffix(reqPath, "/SetUserSettings") {
 		if config.GetDisableTurbo() {
 			if r.Method != http.MethodPost {
 				writeJSONError(w, "turbo mode disabled by host policy", http.StatusForbidden)
@@ -269,6 +353,13 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			p.noteUserPermissionMutation()
 		}
+	}
+	if config.GetDisableTurbo() && r.Method != http.MethodPost &&
+		(strings.HasSuffix(reqPath, "/JetboxWriteState") ||
+			strings.HasSuffix(reqPath, "/UpdateConversationAnnotations") ||
+			strings.HasSuffix(reqPath, "/SetCascadeTrajectoryMetadata")) {
+		writeJSONError(w, "turbo mode disabled by host policy", http.StatusForbidden)
+		return
 	}
 	if strings.HasSuffix(reqPath, "/SearchConversations") && r.Method == http.MethodPost {
 		p.handleSearchConversations(w, r, rp, reqPath)
@@ -332,6 +423,10 @@ func (p *Proxy) handleRpcProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	if strings.HasSuffix(reqPath, "/ReadProjects") && r.Method == http.MethodPost {
 		p.handleReadProjects(w, r, rp, reqPath)
+		return
+	}
+	if strings.HasSuffix(reqPath, "/SetProjectArchived") && r.Method == http.MethodPost {
+		p.handleSetProjectArchivedRPC(w, r, rp, reqPath)
 		return
 	}
 	if (strings.HasSuffix(reqPath, "/CancelCascadeInvocation") || strings.HasSuffix(reqPath, "/ForceStopCascadeTree")) && r.Method == http.MethodPost {
@@ -856,6 +951,7 @@ func (p *Proxy) handleReadProjects(w http.ResponseWriter, r *http.Request, rp ht
 	}
 	defer cleanup()
 
+	diskFPBefore := currentGeminiConfigDiskFP()
 	rec := newBufferedResponseWriter()
 	defer rec.release()
 
@@ -869,9 +965,14 @@ func (p *Proxy) handleReadProjects(w http.ResponseWriter, r *http.Request, rp ht
 
 	if rec.wroteHeader && rec.statusCode == http.StatusOK && rec.body.Len() > 0 {
 		respBytes := rec.body.Bytes()
+		parsedArch := parseReadProjectsArchivedMap(respBytes)
+		now := time.Now()
 		p.projectsCacheMu.Lock()
 		p.lastReadProjectsResp = make([]byte, len(respBytes))
 		copy(p.lastReadProjectsResp, respBytes)
+		p.lastReadProjectsAt = now
+		p.lastReadProjectsDiskFP = diskFPBefore
+		p.lastReadProjectsArchived = parsedArch
 		p.projectsCacheMu.Unlock()
 		syncDiscoveredWorkspaceRootsFromReadProjectsJSON(respBytes)
 
@@ -900,6 +1001,51 @@ func (p *Proxy) handleReadProjects(w http.ResponseWriter, r *http.Request, rp ht
 		return
 	}
 
+	copyHeadersCloned(w.Header(), rec.header)
+	w.WriteHeader(rec.statusCode)
+	w.Write(rec.body.Bytes())
+}
+
+// handleSetProjectArchivedRPC intercepts direct upstream LanguageServerService/SetProjectArchived
+// RPCs (e.g. from Desktop Web) so project archive state and trajectory caches stay immediately in sync.
+func (p *Proxy) handleSetProjectArchivedRPC(w http.ResponseWriter, r *http.Request, rp http.Handler, reqPath string) {
+	bodyBytes, cleanup, err := readBodyToPool(r.Body, 16*1024)
+	if err != nil {
+		writeJSONError(w, "Failed to read request body", http.StatusBadRequest)
+		return
+	}
+	defer cleanup()
+
+	var req struct {
+		ID       string `json:"id"`
+		Archived bool   `json:"archived"`
+	}
+	_ = json.Unmarshal(bodyBytes, &req)
+
+	rec := newBufferedResponseWriter()
+	defer rec.release()
+
+	fwdReq := r.Clone(r.Context())
+	fwdReq.URL.Path = reqPath
+	fwdReq.URL.RawPath = ""
+	fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
+	fwdReq.ContentLength = int64(len(bodyBytes))
+	fwdReq.Header.Set("Content-Length", strconv.Itoa(len(bodyBytes)))
+
+	rp.ServeHTTP(rec, fwdReq)
+
+	if rec.wroteHeader && rec.statusCode == http.StatusOK {
+		if pid := strings.TrimSpace(req.ID); pid != "" && pid != "outside-of-project" {
+			p.recordProjectArchiveOverride(pid, req.Archived)
+		}
+		p.invalidateProjectsCache()
+		p.invalidateAllTrajectories()
+	}
+
+	if !rec.wroteHeader {
+		writeJSONError(w, "Upstream SetProjectArchived failed", http.StatusBadGateway)
+		return
+	}
 	copyHeadersCloned(w.Header(), rec.header)
 	w.WriteHeader(rec.statusCode)
 	w.Write(rec.body.Bytes())
@@ -935,6 +1081,9 @@ func writeCodedJSONError(w http.ResponseWriter, status int, code, msg string) {
 	payload := map[string]string{"error": msg}
 	if code != "" {
 		payload["code"] = code
+		if strings.TrimSpace(w.Header().Get(HeaderMgyError)) == "" {
+			w.Header().Set(HeaderMgyError, code)
+		}
 	}
 	body, _ := json.Marshal(payload)
 	w.Header().Set("Content-Type", "application/json")

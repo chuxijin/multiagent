@@ -131,8 +131,35 @@ public final class ConversationListViewModel {
     @ObservationIgnored var branchExpansionRevision: UInt64 = 0
     @ObservationIgnored var manualOrderRevision: UInt64 = 0
 
+    @ObservationIgnored private var isInitialized: Bool = false
+    @ObservationIgnored private var pendingDuoReconcileWorkItem: DispatchWorkItem? = nil
+
     public var conversations: [ConversationItem] = [] {
-        didSet { conversationsRevision &+= 1 }
+        didSet {
+            conversationsRevision &+= 1
+            if isInitialized {
+                scheduleDuoNotificationReconcile()
+            }
+        }
+    }
+
+    /// Coalesces iPhone Duo Notification Center reconciliation onto the next main-queue turn so
+    /// `conversations.didSet` never queries `UIWindow.safeAreaInsets` or mutates another `@Observable`
+    /// store synchronously during `ConversationListViewModel.init()` / SwiftUI `AttributeGraph` passes.
+    /// Synchronous `safeAreaInsets` queries during initial `@State` evaluation trigger an iOS 27.1+
+    /// `AttributeGraph` cycle (`Cycle detected through attribute`) that breaks `NavigationStack` pushes.
+    private func scheduleDuoNotificationReconcile() {
+        guard pendingDuoReconcileWorkItem == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingDuoReconcileWorkItem = nil
+                guard self.settings.isPaired else { return }
+                DuoNotificationStore.shared.reconcileConversations(self.conversations)
+            }
+        }
+        pendingDuoReconcileWorkItem = work
+        DispatchQueue.main.async(execute: work)
     }
     public var archivedProjects: [ProjectItem] = []
     public var isLoadingArchivedProjects: Bool = false
@@ -452,11 +479,11 @@ public final class ConversationListViewModel {
     static let reorderCooldownSeconds: TimeInterval = 8.0
     var lastReorderUptime: TimeInterval = 0
     var pendingReorderTask: Task<Void, Never>? = nil
-    var lastCompatRefresh: Date = .distantPast
-    var isRefreshingCompat: Bool = false
-    var accountSwitchCompatTask: Task<Void, Never>? = nil
-    var lastResumeTime: Date = .distantPast
-    var lastNotifiedRouteURL: String? = nil
+    @ObservationIgnored var lastCompatRefresh: Date = .distantPast
+    @ObservationIgnored var isRefreshingCompat: Bool = false
+    @ObservationIgnored var accountSwitchCompatTask: Task<Void, Never>? = nil
+    @ObservationIgnored var lastResumeTime: Date = .distantPast
+    @ObservationIgnored var lastNotifiedRouteURL: String? = nil
     struct OrderSyncField: OptionSet {
         let rawValue: Int
         static let orderMode               = OrderSyncField(rawValue: 1 << 0)
@@ -500,6 +527,7 @@ public final class ConversationListViewModel {
     }
 
     deinit {
+        pendingDuoReconcileWorkItem?.cancel()
         deltaDisplayLink?.invalidate()
         for observer in notificationObservers {
             NotificationCenter.default.removeObserver(observer)
@@ -621,6 +649,7 @@ public final class ConversationListViewModel {
                 self.reapplyCurrentSortOrder()
             }
         })
+        self.isInitialized = true
     }
 
     @MainActor
@@ -900,6 +929,7 @@ public final class ConversationListViewModel {
         func orderingDate(_ item: ConversationItem) -> Date {
             switch order {
             case .recentActivity: item.effectiveLastModified
+            case .lastPrompt: item.serverLastUserInputAt
             case .creationTime: item.createdAt ?? .distantPast
             }
         }
@@ -1073,6 +1103,10 @@ public final class ConversationListViewModel {
             (selectedWorkspaceFilter != nil || settings.conversationGroupBy == .project) &&
             selectedWorkspaceFilter != .archived && selectedWorkspaceFilter != .starred &&
             searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    func canReorderConversation(_ item: ConversationItem) -> Bool {
+        (settings.conversationListOrder == .creationTime || item.isPinned) && canDragReorderConversations
     }
 
     var canDragReorderConversations: Bool {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/auth"
+	"antigravity-mobile/internal/codexbridge"
 	"antigravity-mobile/internal/config"
 	"antigravity-mobile/internal/i18n"
 	"antigravity-mobile/internal/logx"
@@ -27,7 +28,7 @@ import (
 // Version represents the MultiAgent Gateway release version.
 // Keep in sync with android/app/build.gradle.kts (versionName); Makefile and
 // .github/workflows/release.yml override this at build time via -ldflags -X main.Version.
-var Version = "1.3.9"
+var Version = "1.4.0"
 
 // Product branding defaults to MultiAgent. Release builds may override these
 // linker variables while retaining the upstream version number.
@@ -80,6 +81,14 @@ func normalizeTopLevelCommand(arg string) string {
 }
 
 func main() {
+	if os.Getenv("MCODEX_CODEX_BRIDGE") == "1" {
+		if err := codexbridge.Run(); err != nil {
+			fmt.Fprintln(os.Stderr, "MCG Codex bridge:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Fast-path: Antigravity PreInvocation hook (`mgy rehydrate-hook`) must emit pure JSON on stdout
 	// with zero console initialization or banner noise.
 	if len(os.Args) >= 2 && os.Args[1] == "rehydrate-hook" {
@@ -87,6 +96,12 @@ func main() {
 			_, _ = io.WriteString(os.Stdout, "{}\n")
 		}
 		return
+	}
+
+	// Fast-path: internal Windows out-of-job self-restart helper (`mgy __self-restart-helper`)
+	// must run before loading gateway config, i18n, or acquiring the instance lock.
+	if len(os.Args) >= 2 && os.Args[1] == selfRestartHelperSubcommand {
+		os.Exit(runSelfRestartHelperCmd(os.Args[2:]))
 	}
 
 	// 0. Initialize CLI language early from --lang / env so even flag parse errors are localized.

@@ -348,7 +348,9 @@ func (p *Proxy) handleDeleteCascadeTrajectory(w http.ResponseWriter, r *http.Req
 	// S3 fix: only set the in-memory tombstone pre-emptively (so stream/list filters
 	// hide the cascade immediately). File deletion is deferred to the success branch
 	// below — doing it here would permanently destroy local files if upstream rejects.
+	var cascadeSideIDs []string
 	if isSafeCascadeID {
+		cascadeSideIDs = p.collectDescendantSideQuestionIDs(reqData.CascadeID)
 		RecordDeletedCascade(reqData.CascadeID)
 	}
 
@@ -391,33 +393,49 @@ func (p *Proxy) handleDeleteCascadeTrajectory(w http.ResponseWriter, r *http.Req
 			if rawSummary, ok := p.lookupCachedSummaryRaw(reqData.CascadeID); ok {
 				defaultProjectActivity.RecordRawSummary(reqData.CascadeID, rawSummary)
 			}
-			RecordDeletedCascade(reqData.CascadeID)
-			p.liveTextTranslator.PurgeCascade(reqData.CascadeID)
-			ClearTrajectoryCache(reqData.CascadeID)
-			ClearCascadeMuted(reqData.CascadeID)
-			ClearCascadeRevertEpoch(reqData.CascadeID)
-			ClearAttentionDismissed(reqData.CascadeID, "all")
-			ClearManagedQueueStateForCascade(reqData.CascadeID)
-			p.OnCascadeDeletedForGuestShare(reqData.CascadeID)
-			p.summariesHub.DeleteEntry(reqData.CascadeID)
+			agDirs := p.antigravityHomeCandidatesFresh()
+			cleanupLocalCascade := func(cid string) {
+				RecordDeletedCascade(cid)
+				p.ClearActiveSideQuestion(cid)
+				defaultSummaryEnrichment.Invalidate(cid)
+				p.liveTextTranslator.PurgeCascade(cid)
+				ClearTrajectoryCache(cid)
+				ClearCascadeMuted(cid)
+				ClearCascadeRevertEpoch(cid)
+				ClearAttentionDismissed(cid, "all")
+				ClearManagedQueueStateForCascade(cid)
+				p.OnCascadeDeletedForGuestShare(cid)
+				p.summariesHub.DeleteEntry(cid)
+				p.MarkDraftDeletedForCascade(cid)
+				cockpit.ArchiveConversationTokens(cid)
+				for _, agDir := range agDirs {
+					annPath := filepath.Join(agDir, "annotations", cid+".pbtxt")
+					_ = os.Remove(annPath)
+
+					convDir := filepath.Join(agDir, "conversations")
+					_ = os.Remove(filepath.Join(convDir, cid+".db"))
+					_ = os.Remove(filepath.Join(convDir, cid+".db-wal"))
+					_ = os.Remove(filepath.Join(convDir, cid+".db-shm"))
+
+					brainDir := filepath.Join(agDir, "brain", cid)
+					_ = os.RemoveAll(brainDir)
+				}
+			}
+			cleanupLocalCascade(reqData.CascadeID)
 			p.invalidateProjectsListCache()
 			p.notifySideQuestionDeleted(reqData.CascadeID)
-			p.MarkDraftDeletedForCascade(reqData.CascadeID)
-			// Clean up local files only after upstream confirms deletion.
-			cockpit.ArchiveConversationTokens(reqData.CascadeID)
-			for _, agDir := range p.antigravityHomeCandidatesFresh() {
-				annPath := filepath.Join(agDir, "annotations", reqData.CascadeID+".pbtxt")
-				_ = os.Remove(annPath)
-
-				convDir := filepath.Join(agDir, "conversations")
-				_ = os.Remove(filepath.Join(convDir, reqData.CascadeID+".db"))
-				_ = os.Remove(filepath.Join(convDir, reqData.CascadeID+".db-wal"))
-				_ = os.Remove(filepath.Join(convDir, reqData.CascadeID+".db-shm"))
-
-				brainDir := filepath.Join(agDir, "brain", reqData.CascadeID)
-				_ = os.RemoveAll(brainDir)
+			for _, sid := range cascadeSideIDs {
+				if isKnownStandaloneCascade(sid) {
+					continue
+				}
+				defaultBtwTracker.remove(sid)
+				cleanupLocalCascade(sid)
 			}
-			slog.Info(fmt.Sprintf("[Proxy] 🗑️ 删除会话: %s", shortCascadeID(reqData.CascadeID)))
+			if len(cascadeSideIDs) > 0 {
+				slog.Info(fmt.Sprintf("[Proxy] 🗑️ 删除会话: %s (连带清理 %d 个旁路)", shortCascadeID(reqData.CascadeID), len(cascadeSideIDs)))
+			} else {
+				slog.Info(fmt.Sprintf("[Proxy] 🗑️ 删除会话: %s", shortCascadeID(reqData.CascadeID)))
+			}
 		}
 	} else if !rec.wroteHeader || rec.statusCode >= 400 {
 		// Upstream rejected deletion or aborted before writing headers; release tombstone so cascade reappears.
@@ -531,37 +549,52 @@ func annotationPayloadRequestsTurbo(bodyBytes []byte) bool {
 	if len(trimmed) == 0 {
 		return false
 	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &top); err != nil {
+	if jsonHasDuplicateOrInvalidKeys(trimmed) {
 		return true
 	}
-	rawAnn, ok := top["annotations"]
-	if !ok || len(bytes.TrimSpace(rawAnn)) == 0 || bytes.Equal(bytes.TrimSpace(rawAnn), []byte("null")) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &top); err != nil || top == nil {
+		return true
+	}
+	checkAnnObj := func(rawObj json.RawMessage) bool {
+		rawObj = bytes.TrimSpace(rawObj)
+		if len(rawObj) == 0 || bytes.Equal(rawObj, []byte("null")) {
+			return false
+		}
+		var ann map[string]json.RawMessage
+		if err := json.Unmarshal(rawObj, &ann); err != nil {
+			return true
+		}
+		for _, key := range []string{"permissionPreset", "permission_preset"} {
+			rawPreset, exists := ann[key]
+			if !exists {
+				continue
+			}
+			rawPreset = bytes.TrimSpace(rawPreset)
+			if len(rawPreset) == 0 || bytes.Equal(rawPreset, []byte("null")) {
+				continue
+			}
+			var presetStr string
+			if err := json.Unmarshal(rawPreset, &presetStr); err != nil {
+				// Non-string (e.g. numeric proto enum) fails closed when turbo is disabled.
+				return true
+			}
+			if _, err := strconv.Atoi(strings.TrimSpace(presetStr)); err == nil {
+				// Numeric-string enum fails closed for parity with permissionObjectRequestsTurbo.
+				return true
+			}
+			if isTurboOrAutoRunMode(presetStr) {
+				return true
+			}
+		}
 		return false
 	}
-	var ann map[string]json.RawMessage
-	if err := json.Unmarshal(rawAnn, &ann); err != nil {
+	if rawAnn, ok := top["annotations"]; ok && checkAnnObj(rawAnn) {
 		return true
 	}
-	for _, key := range []string{"permissionPreset", "permission_preset"} {
-		rawPreset, exists := ann[key]
-		if !exists {
-			continue
-		}
-		rawPreset = bytes.TrimSpace(rawPreset)
-		if len(rawPreset) == 0 || bytes.Equal(rawPreset, []byte("null")) {
-			continue
-		}
-		var presetStr string
-		if err := json.Unmarshal(rawPreset, &presetStr); err != nil {
-			// Non-string (e.g. numeric proto enum) fails closed when turbo is disabled.
-			return true
-		}
-		if _, err := strconv.Atoi(strings.TrimSpace(presetStr)); err == nil {
-			// Numeric-string enum fails closed for parity with permissionObjectRequestsTurbo.
-			return true
-		}
-		if isTurboOrAutoRunMode(presetStr) {
+	if rawMeta, ok := top["metadata"]; ok {
+		trimmedMeta := bytes.TrimSpace(rawMeta)
+		if len(trimmedMeta) > 0 && trimmedMeta[0] == '{' && checkAnnObj(trimmedMeta) {
 			return true
 		}
 	}
@@ -585,8 +618,9 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 		CascadeIDs  []string `json:"cascadeIds"`
 		CascadeID   string   `json:"cascadeId"`
 		Annotations struct {
-			Title            string  `json:"title"`
-			MarkedAsUnread   *bool   `json:"markedAsUnread,omitempty"`
+			Title                 string            `json:"title"`
+			SideQuestionTitles    map[string]string `json:"sideQuestionTitles,omitempty"`
+			MarkedAsUnread        *bool             `json:"markedAsUnread,omitempty"`
 			LastUserViewTime string  `json:"lastUserViewTime,omitempty"`
 			Pinned           *bool   `json:"pinned,omitempty"`
 			Archived         *bool   `json:"archived,omitempty"`
@@ -641,6 +675,7 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 
 		var effectiveReadViewTime time.Time
 		isTitleMutation := title != "" && title != "未命名会话"
+		isSideQuestionTitleMutation := len(payload.Annotations.SideQuestionTitles) > 0
 		isPinnedMutation := payload.Annotations.Pinned != nil
 		isArchivedMutation := payload.Annotations.Archived != nil
 		isStarredMutation := payload.Annotations.Starred != nil
@@ -735,7 +770,7 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 		fwdReq.URL.RawPath = ""
 		fwdReq.Body = io.NopCloser(bytes.NewReader(bodyBytes))
 		fwdReq.ContentLength = int64(len(bodyBytes))
-		if pendingPermPreset != nil || isReadStateMutation || isTitleMutation || isPinnedMutation || isArchivedMutation || isStarredMutation || isProjectIDMutation {
+		if pendingPermPreset != nil || isReadStateMutation || isTitleMutation || isSideQuestionTitleMutation || isPinnedMutation || isArchivedMutation || isStarredMutation || isProjectIDMutation {
 			rw := newBufferedResponseWriter()
 			defer rw.release()
 			rp.ServeHTTP(rw, fwdReq)
@@ -772,13 +807,40 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 						invalidateAnnotationCache(cid)
 					}
 				}
-				if isPinnedMutation {
-					for _, cid := range activeIDs {
-						if cid != "" {
-							writeAnnotationPinnedInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, *payload.Annotations.Pinned)
+				if isSideQuestionTitleMutation {
+					for rawSID, rawSTitle := range payload.Annotations.SideQuestionTitles {
+						sid := strings.TrimSpace(rawSID)
+						sTitle := strings.TrimSpace(rawSTitle)
+						if sid == "" || !cascadeIDRe.MatchString(sid) || sTitle == "" || sTitle == "未命名会话" {
+							continue
 						}
+						setCachedCascadeTitle(sid, sTitle)
+						p.MarkConversationTitleUserEdited(sid, sTitle)
+						if entry, ok := defaultBtwTracker.getSide(sid); ok {
+							entry.Title = sTitle
+							defaultBtwTracker.record(entry)
+						}
+						for _, pid := range activeIDs {
+							if pid != "" {
+								p.summariesHub.PatchEntrySideQuestionTitle(port, pid, sid, sTitle)
+							}
+						}
+						MarkCascadeMutated(sid, 4*time.Second)
 					}
-					p.SyncPinnedConversationFromAnnotation(activeIDs, *payload.Annotations.Pinned)
+				}
+				if isPinnedMutation {
+					pinnedVal := *payload.Annotations.Pinned
+					for _, cid := range activeIDs {
+						if cid == "" {
+							continue
+						}
+						if !p.IsCloudCascade(cid) && !p.IsRemoteControlCascade(cid) {
+							writeAnnotationPinnedInDir(p.resolveAnnotationWriteDirForCascade(cid), cid, pinnedVal)
+						}
+						p.summariesHub.PatchEntryPinned(port, cid, pinnedVal)
+						MarkCascadeMutated(cid, 4*time.Second)
+					}
+					p.SyncPinnedConversationFromAnnotation(activeIDs, pinnedVal)
 				}
 				if isArchivedMutation {
 					for _, cid := range activeIDs {
@@ -798,6 +860,12 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 					}
 				}
 				if isReadStateMutation {
+					isExplicitMarkUnread := payload.Annotations.MarkedAsUnread != nil && *payload.Annotations.MarkedAsUnread
+					isMarkRead := !isExplicitMarkUnread && ((payload.Annotations.MarkedAsUnread != nil && !*payload.Annotations.MarkedAsUnread) || !effectiveReadViewTime.IsZero())
+					readAt := effectiveReadViewTime
+					if readAt.IsZero() {
+						readAt = time.Now()
+					}
 					for _, cid := range activeIDs {
 						if cid == "" {
 							continue
@@ -805,6 +873,9 @@ func (p *Proxy) handleUpdateConversationAnnotations(w http.ResponseWriter, r *ht
 						p.summariesHub.PatchEntryReadState(port, cid, effectiveReadViewTime, payload.Annotations.MarkedAsUnread)
 						MarkCascadeMutated(cid, 4*time.Second)
 						invalidateAnnotationCache(cid)
+						if isMarkRead {
+							p.notifyCascadeRead(cid, readAt)
+						}
 					}
 				}
 				if isProjectIDMutation {

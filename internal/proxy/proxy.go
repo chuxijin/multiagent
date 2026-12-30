@@ -88,6 +88,14 @@ type CascadeAlertClearSink interface {
 	OnCascadeAlertCleared(cascadeID, dismissKey, finalStatus string)
 }
 
+// CascadeReadSyncSink is an optional extension of NotificationSink invoked when
+// a conversation is opened or marked read (via UpdateConversationAnnotations,
+// mobile focus, or Desktop .pbtxt annotations), allowing the notifier to
+// immediately dismiss any retained completed/failed Live Activity.
+type CascadeReadSyncSink interface {
+	OnCascadeRead(cascadeID string, readAt time.Time)
+}
+
 type flightCall[T any] struct {
 	done chan struct{}
 	val  T
@@ -222,16 +230,25 @@ type Proxy struct {
 	desktopRemoteUpdate        desktopRemoteUpdateState
 	desktopRemoteUpdateCheckFn func(ctx context.Context, curVer string, force bool) (string, error)
 
-	slashCache  slashCommandCache
-	compat      compatState
-	autoCompact autoCompactTracker
+	slashCache         slashCommandCache
+	compat             compatState
+	autoCompact        autoCompactTracker
+	ephemeralWarmupMu  sync.RWMutex
+	ephemeralWarmupIDs map[string]time.Time
 
 	// allTrajectories shares one GetAllCascadeTrajectories response across Watcher, list polls and lookups.
 	allTrajectories allTrajectoriesSnapshot
 
 	// enrichedList caches enriched GetAllCascadeTrajectories responses (for ETag/304) and tracks
 	// per-cascade baselines for /gateway/events?delta=1 incremental summaries_delta push.
-	enrichedList enrichedListCache
+	enrichedList        enrichedListCache
+	enrichedListFlights flightGroup[enrichedListFlightResult]
+
+	bgProbeOverflowMu      sync.Mutex
+	bgProbeOverflowRunning bool
+	bgProbeOverflowPending []probeCandidate
+	bgProbeOverflowPort    int
+	bgProbeOverflowToken   string
 
 	// rescanFlights coalesces concurrent on-demand upstream rescans when activePort == 0.
 	rescanFlights flightGroup[*inspector.InstanceInfo]
@@ -278,6 +295,10 @@ type Proxy struct {
 	queueStopCh      chan struct{}
 	queueStopOnce    sync.Once
 
+	schedWatcherOnce sync.Once
+	schedStopCh      chan struct{}
+	schedStopOnce    sync.Once
+
 	msgDedupMu            sync.Mutex
 	msgDedup              map[string]time.Time
 	supersededClientMsgMu sync.Mutex
@@ -295,12 +316,17 @@ type Proxy struct {
 	suppressDesktopFocusUntil time.Time
 	mobileStickyDuration      time.Duration
 
-	projectsCacheMu      sync.RWMutex
-	lastReadProjectsResp []byte
-	cachedProjectsKey    string
-	cachedProjectsList   []ProjectItem
-	cachedProjectsAt     time.Time
-	projectsFlights      flightGroup[[]ProjectItem]
+	projectsCacheMu          sync.RWMutex
+	lastReadProjectsResp     []byte
+	lastReadProjectsAt       time.Time
+	lastReadProjectsDiskFP   string
+	lastReadProjectsArchived map[string]bool
+	cachedProjectsKey        string
+	cachedProjectsList       []ProjectItem
+	cachedProjectsAt         time.Time
+	cachedProjectsDiskFP     string
+	projectArchiveOverrides  map[string]projectArchiveOverride
+	projectsFlights          flightGroup[[]ProjectItem]
 
 	cloneJobsMu        sync.Mutex
 	cloneJobs          map[string]*cloneRepoJob
@@ -369,6 +395,7 @@ type Proxy struct {
 	// /gateway/mcp/oauth/start (bounded map with 15m TTL) + shared proxy-less loopback HTTP client.
 	oauthLoopbackMu      sync.Mutex
 	oauthLoopbackTargets map[oauthLoopbackKey]time.Time
+	oauthLoopbackStates  map[oauthLoopbackKey]*oauthLoopbackStateBinding
 	oauthLoopbackNow     func() time.Time
 	oauthLoopbackClient  *http.Client
 
@@ -390,9 +417,10 @@ type Proxy struct {
 	nextPrompt             nextPromptEngine
 	aiAssistRateGuard      aiAssistRateLimiter
 	builtinPrimaryRejected atomic.Bool
-	lsModelResponseHook    func(ctx context.Context, prompt, modelEnum string) (string, error)
-	titleWriteHook         func(ctx context.Context, cascadeID, title string) error
-	ciActions              githubActionsState
+	lsModelResponseHook        func(ctx context.Context, prompt, modelEnum string) (string, error)
+	titleWriteHook             func(ctx context.Context, cascadeID, title string) error
+	sideQuestionTitleWriteHook func(ctx context.Context, parentCascadeID, sideCascadeID, title string) error
+	ciActions                  githubActionsState
 }
 
 const activeUserStatusTTL = 30 * time.Second
@@ -586,6 +614,7 @@ func NewProxy(insp inspector.UpstreamDiscoverer) *Proxy {
 		},
 		mobileStickyDuration: DefaultMobileStickyDuration,
 		queueStopCh:          make(chan struct{}),
+		schedStopCh:          make(chan struct{}),
 	}
 	p.events.rev = uint64(time.Now().UnixNano()&0xfffffff) + 1
 	p.events.accountEpoch = cockpit.CurrentAccountEpoch()
@@ -594,6 +623,7 @@ func NewProxy(insp inspector.UpstreamDiscoverer) *Proxy {
 		p.dataDirScope = scoped.TargetScope()
 	}
 	p.resumePersistedManagedQueues()
+	p.resumePersistedScheduledPrompts()
 
 	insp.OnUpdate(func(info inspector.InstanceInfo) {
 		p.updateUpstream(info)
@@ -858,6 +888,7 @@ func (p *Proxy) Shutdown() {
 		warmCancel()
 	}
 	p.stopManagedQueueWatcher()
+	p.stopScheduledPromptWatcher()
 	p.stopUpstreamLaunchProbes()
 	p.cancelPendingPermissionRestore()
 	p.streamHub.StopAll()
@@ -866,8 +897,11 @@ func (p *Proxy) Shutdown() {
 	p.cancelAllCloneJobs()
 	p.cancelAllRemoteJobs()
 	p.titleTranslator.stopTimers()
-	p.liveTextTranslator.stopTimers()
 	p.stepDetailTranslator.stopTimers()
+	p.liveTextTranslator.stopTimers()
+	p.translationLogs.close()
+	clearBackgroundTasksCache(p)
+	invalidateAdminControlsCache(p)
 	_ = defaultProjectActivity.Flush()
 	_ = defaultSummaryEnrichment.Flush()
 
@@ -1272,6 +1306,10 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.URL.Path == "/gateway/queue-mode/dispatch":
 		p.HandleQueueModeDispatch(w, r)
+		return
+	case r.URL.Path == "/gateway/scheduled-prompts",
+		strings.HasPrefix(r.URL.Path, "/gateway/scheduled-prompts/"):
+		p.HandleScheduledPrompts(w, r)
 		return
 	case r.URL.Path == "/gateway/voice/settings":
 		p.HandleVoiceSettings(w, r)

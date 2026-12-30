@@ -21,12 +21,9 @@ if (-not (Test-Path -LiteralPath $envFile) -and (Test-Path -LiteralPath $envTemp
 }
 $env:MULTIGRAVITY_DATA_DIR = $dataDir
 $env:MULTIGRAVITY_UPDATE_CHECK = "0"
-# Scheduled tasks can inherit a stale environment block from the logon session.
-# Read the shared Codex endpoint from the current user profile on every launch.
-$codexAppServerUrl = [Environment]::GetEnvironmentVariable("CODEX_APP_SERVER_WS_URL", "User")
-if (-not [string]::IsNullOrWhiteSpace($codexAppServerUrl)) {
-    $env:CODEX_APP_SERVER_WS_URL = $codexAppServerUrl.Trim()
-}
+# Shared Codex Desktop launches select a fresh private socket through MCG.
+# Do not re-inject a stale user-level WebSocket endpoint from an older setup.
+Remove-Item Env:CODEX_APP_SERVER_WS_URL -ErrorAction SilentlyContinue
 # Follow OpenCode Desktop's registered background service (dynamic URL and auth).
 $env:OPENCODE_SERVER_MODE = "desktop"
 

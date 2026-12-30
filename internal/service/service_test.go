@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -8,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -361,6 +364,150 @@ func TestTailAndFollowLogs(t *testing.T) {
 	}
 }
 
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestFollowLogsDetectsRotationWithEqualOrLargerSize(t *testing.T) {
+	origInterval := followLogsPollInterval
+	followLogsPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { followLogsPollInterval = origInterval })
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "service.log")
+	if err := os.WriteFile(logPath, []byte("old-line-1\nold-line-2\n"), 0o600); err != nil {
+		t.Fatalf("write initial log: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out syncBuffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- FollowLogs(ctx, logPath, 1, &out)
+	}()
+
+	waitFor := func(substr string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(out.String(), substr) {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %q in output:\n%s", substr, out.String())
+	}
+
+	waitFor("old-line-2\n")
+
+	// Rotate the log file and immediately create a replacement that is larger than the
+	// previous file's size so a size-only check (fi.Size() < offset) would miss the head.
+	if err := os.Rename(logPath, logPath+".1"); err != nil {
+		t.Fatalf("rename log: %v", err)
+	}
+	rotatedContent := "new-line-1\nnew-line-2\nnew-line-3\n"
+	if err := os.WriteFile(logPath, []byte(rotatedContent), 0o600); err != nil {
+		t.Fatalf("write rotated log: %v", err)
+	}
+
+	waitFor(rotatedContent)
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("FollowLogs returned error: %v", err)
+	}
+}
+
+type rotatingHookWriter struct {
+	mu      sync.Mutex
+	buf     bytes.Buffer
+	once    sync.Once
+	onWrite func()
+}
+
+func (w *rotatingHookWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	n, err := w.buf.Write(p)
+	w.mu.Unlock()
+	if w.onWrite != nil {
+		w.once.Do(w.onWrite)
+	}
+	return n, err
+}
+
+func (w *rotatingHookWriter) String() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.buf.String()
+}
+
+func TestFollowLogsCapturesRotationDuringInitialOutputWrite(t *testing.T) {
+	origInterval := followLogsPollInterval
+	followLogsPollInterval = 15 * time.Millisecond
+	t.Cleanup(func() { followLogsPollInterval = origInterval })
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "service.log")
+	if err := os.WriteFile(logPath, []byte("old-line-1\nold-line-2\n"), 0o600); err != nil {
+		t.Fatalf("write initial log: %v", err)
+	}
+
+	rotatedContent := "new-line-1\nnew-line-2\nnew-line-3\n"
+	rotateErrCh := make(chan error, 1)
+	out := &rotatingHookWriter{
+		onWrite: func() {
+			if err := os.Rename(logPath, logPath+".1"); err != nil {
+				rotateErrCh <- err
+				return
+			}
+			rotateErrCh <- os.WriteFile(logPath, []byte(rotatedContent), 0o600)
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- FollowLogs(ctx, logPath, 1, out)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(out.String(), rotatedContent) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := <-rotateErrCh; err != nil {
+		t.Fatalf("rotate during initial write: %v", err)
+	}
+	if !strings.Contains(out.String(), rotatedContent) {
+		cancel()
+		<-errCh
+		t.Fatalf("timed out waiting for %q after rotation during initial output write; got:\n%s", rotatedContent, out.String())
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("FollowLogs returned error: %v", err)
+	}
+}
+
 func TestEncodePowerShellCommandAndTaskStateCOMScript(t *testing.T) {
 	script := BuildWindowsTaskStateCOMScript("My'Task")
 	for _, want := range []string{
@@ -478,6 +625,11 @@ func TestBuildWindowsTaskGrantUserExecuteACLScript(t *testing.T) {
 		"NTAccount('PC\\O''Brien')",
 		"GetSecurityDescriptor(0x4)",
 		"CommonSecurityDescriptor($false, $false, $sddl)",
+		"if (-not $sd.DiscretionaryAcl.IsCanonical)",
+		"New-Object System.Security.AccessControl.RawAcl($sd.DiscretionaryAcl.Revision, $sd.DiscretionaryAcl.Count)",
+		"if ($ace.IsInherited)",
+		"$raw.InsertAce($raw.Count, $a)",
+		"New-Object System.Security.AccessControl.DiscretionaryAcl($false, $false, $raw)",
 		"AddAccess([System.Security.AccessControl.AccessControlType]::Allow, $sid, 0x1200A9,",
 		"SetSecurityDescriptor($newSddl, 0)",
 		"MGY_ACL_OK",
@@ -489,5 +641,119 @@ func TestBuildWindowsTaskGrantUserExecuteACLScript(t *testing.T) {
 	// Security guard: must only grant Read+Execute (0x1200A9), never FullControl/Write.
 	if strings.Contains(script, "0x1F01FF") || strings.Contains(script, "FullControl") {
 		t.Fatalf("ACL grant script must not grant FullControl/Write:\n%s", script)
+	}
+}
+
+func TestResolveWindowsTaskLogonOnly(t *testing.T) {
+	cases := []struct {
+		name     string
+		cfg      InstallConfig
+		elevated bool
+		want     bool
+	}{
+		{
+			name:     "desktop_run_admin_defaults_to_interactive",
+			cfg:      InstallConfig{Mode: "run"},
+			elevated: true,
+			want:     true,
+		},
+		{
+			name:     "node_admin_defaults_to_interactive",
+			cfg:      InstallConfig{Mode: "node"},
+			elevated: true,
+			want:     true,
+		},
+		{
+			name:     "non_headless_hub_admin_defaults_to_interactive",
+			cfg:      InstallConfig{Mode: "hub", Headless: false},
+			elevated: true,
+			want:     true,
+		},
+		{
+			name:     "headless_hub_admin_defaults_to_s4u",
+			cfg:      InstallConfig{Mode: "hub", Headless: true},
+			elevated: true,
+			want:     false,
+		},
+		{
+			name:     "headless_hub_admin_explicit_logon_only_overrides",
+			cfg:      InstallConfig{Mode: "hub", Headless: true, WindowsLogonOnly: true},
+			elevated: true,
+			want:     true,
+		},
+		{
+			name:     "desktop_run_admin_explicit_s4u_opt_in",
+			cfg:      InstallConfig{Mode: "run", WindowsBootS4U: true},
+			elevated: true,
+			want:     false,
+		},
+		{
+			name:     "standard_user_always_interactive",
+			cfg:      InstallConfig{Mode: "hub", Headless: true, WindowsBootS4U: true},
+			elevated: false,
+			want:     true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ResolveWindowsTaskLogonOnly(tc.cfg, tc.elevated); got != tc.want {
+				t.Fatalf("ResolveWindowsTaskLogonOnly(%+v, elevated=%v) = %v, want %v", tc.cfg, tc.elevated, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNormalizeInstallConfig_RejectsLogonOnlyAndS4U(t *testing.T) {
+	_, err := NormalizeInstallConfig(InstallConfig{
+		BinaryPath:       "/usr/local/bin/mgy",
+		Mode:             "run",
+		WindowsLogonOnly: true,
+		WindowsBootS4U:   true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "-logon-only") || !strings.Contains(err.Error(), "-s4u") {
+		t.Fatalf("expected mutually exclusive flag error, got %v", err)
+	}
+}
+
+func TestIsWindowsNonHeadlessS4UTask(t *testing.T) {
+	cases := []struct {
+		name string
+		meta WindowsTaskMetadata
+		want bool
+	}{
+		{
+			name: "s4u_desktop_run_warns",
+			meta: WindowsTaskMetadata{LogonType: "S4U", Arguments: `run -qr=false -log-file "C:\Users\Admin\.multigravity\logs\service.log"`},
+			want: true,
+		},
+		{
+			name: "s4u_node_warns",
+			meta: WindowsTaskMetadata{LogonType: "S4U", Arguments: `node -qr=false -hub http://192.168.1.2:58900`},
+			want: true,
+		},
+		{
+			name: "s4u_headless_hub_no_warn",
+			meta: WindowsTaskMetadata{LogonType: "S4U", Arguments: `hub -qr=false -headless -log-file "C:\mgy\service.log"`},
+			want: false,
+		},
+		{
+			name: "s4u_headless_equals_true_no_warn",
+			meta: WindowsTaskMetadata{LogonType: "S4U", Arguments: `hub -qr=false --headless=true`},
+			want: false,
+		},
+		{
+			name: "interactive_desktop_no_warn",
+			meta: WindowsTaskMetadata{LogonType: "InteractiveToken", Arguments: `--headless "C:\Users\Admin\.local\bin\mgy.exe" run -qr=false`},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsWindowsNonHeadlessS4UTask(tc.meta); got != tc.want {
+				t.Fatalf("IsWindowsNonHeadlessS4UTask(%+v) = %v, want %v", tc.meta, got, tc.want)
+			}
+		})
 	}
 }

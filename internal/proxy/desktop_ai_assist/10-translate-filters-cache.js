@@ -82,8 +82,18 @@
   const RE_SHELL_ENV = /^[A-Za-z_][A-Za-z0-9_]*=\S*$/;
   const RE_SHELL_FLAG = /(?:^|\s)--?[A-Za-z0-9][A-Za-z0-9_-]*(?:=\S*)?/;
   const RE_SHELL_CHAIN = /(?:\s\|\s|\s&&\s|\s\|\|\s|;\s|\s2>&1|\s>>?\s|\$\(|\$\{)/;
-  const RE_SHELL_PATH_URL = /(?:^|\s)(?:\.\.?\/|~\/|\/[A-Za-z0-9_.\-/]+|https?:\/\/\S+|:[0-9]{2,5}\b)/;
+  const RE_SHELL_PATH_URL = /(?:^|\s)(?:\.\.?\/|~\/|\/[A-Za-z0-9_.\-/]+|[A-Za-z]:\\[^\s<>)"']+|https?:\/\/\S+|:[0-9]{2,5}\b)/;
+  const RE_PS_PROMPT = /^(?:PS(?:\s+[A-Za-z]:\\[^>\s]*)?>|\$|%)\s+/;
+  const RE_PS_CMDLET = /^(?:Get|Set|New|Remove|Add|Clear|Copy|Move|Rename|Select|Where|Sort|Group|Measure|Format|Out|ConvertTo|ConvertFrom|Import|Export|Invoke|Start|Stop|Restart|Test|Resolve|Join|Split|Write|Read|ForEach|Compare|Tee|Update|Enable|Disable|Register|Unregister|Wait|Watch|Show|Hide|Push|Pop|Enter|Exit|Expand|Compress|Send|Receive|Resume|Suspend|Find|Install|Uninstall|Save|Publish|Trace|Debug|Use)-[A-Z][A-Za-z0-9]+$/;
+  const RE_PS_CMDLET_INLINE = /\b(?:Get|Set|New|Remove|Add|Clear|Copy|Move|Rename|Select|Where|Sort|Group|Measure|Format|Out|ConvertTo|ConvertFrom|Import|Export|Invoke|Start|Stop|Restart|Test|Resolve|Join|Split|Write|Read|ForEach|Compare|Tee|Update|Enable|Disable|Register|Unregister|Wait|Watch|Show|Hide|Push|Pop|Enter|Exit|Expand|Compress|Send|Receive|Resume|Suspend|Find|Install|Uninstall|Save|Publish|Trace|Debug|Use)-[A-Z][A-Za-z0-9]+\b/g;
+  const RE_PS_VAR = /\$(?:_|[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?)\b/;
   const RE_PROSE_GLUE_TOKEN = /^(?:the|and|is|are|was|were|that|this|should|would|could|will|into|from|with|for|before|after|when|while|your|our|their|about|because|please|ensure|make|sure)$/;
+  const WINDOWS_SHELL_CMDS = new Set([
+    "powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe",
+    "winget", "choco", "scoop", "wmic", "netsh", "reg", "reg.exe", "sc.exe",
+    "tasklist", "taskkill", "findstr", "robocopy", "xcopy", "icacls", "takeown",
+    "schtasks", "certutil", "wsl", "wsl.exe", "where.exe"
+  ]);
   const UNAMBIGUOUS_SHELL_CMDS = new Set([
     "git", "gh", "curl", "wget", "npm", "npx", "pnpm", "yarn", "bun", "node", "deno",
     "gofmt", "golangci-lint", "cargo", "rustc", "rustup", "python", "python3", "pip", "pip3", "uv", "pytest", "poetry",
@@ -99,29 +109,37 @@
     "tsc", "eslint", "prettier", "vite", "webpack", "esbuild", "playwright", "vitest", "jest", "mocha", "cypress", "mgy"
   ]);
   const AMBIGUOUS_SHELL_CMDS = new Set([
-    "go", "make", "find", "open", "cat", "head", "tail", "sort", "cut", "diff", "kill", "time", "watch", "test",
+    "go", "swarm", "make", "find", "open", "cat", "head", "tail", "sort", "cut", "diff", "kill", "time", "watch", "test",
     "set", "echo", "export", "source", "patch", "date", "touch", "less", "more", "read", "wait", "sleep", "which", "ping", "env"
   ]);
   const GO_SUBCMDS = new Set([
     "build", "test", "run", "mod", "get", "vet", "fmt", "install", "tool", "env", "version", "generate", "work", "clean", "doc", "list"
   ]);
+  const SWARM_SUBCMDS = new Set([
+    "status", "models", "add", "model", "kill", "title"
+  ]);
 
   function looksLikeShellCommand(raw) {
     let s = String(raw || "").trim();
     if (!s || !/[ \t]/.test(s) || s.includes("\n\n") || /\[\[MGY_\d+\]\]/.test(s)) return false;
-    if (s.startsWith("$ ") || s.startsWith("% ")) s = s.slice(2).trim();
+    s = s.replace(RE_PS_PROMPT, "").trim();
+    if (!s) return false;
     const unquoted = s.replace(RE_SHELL_QUOTED, " ");
     const fields = unquoted.trim().split(/\s+/).filter(Boolean);
     if (fields.length < 2) return false;
     let glueCount = 0;
+    let hasPsCmdlet = false;
     for (let i = 0; i < fields.length; i++) {
-      const tok = fields[i].toLowerCase().replace(/^[.,;:!?()[\]{}]+|[.,;:!?()[\]{}]+$/g, "");
+      const cleanTok = fields[i].replace(/^[.,;:!?()[\]{}|&]+|[.,;:!?()[\]{}|&]+$/g, "");
+      if (RE_PS_CMDLET.test(cleanTok)) hasPsCmdlet = true;
+      const tok = cleanTok.toLowerCase();
       if (RE_PROSE_GLUE_TOKEN.test(tok)) glueCount++;
     }
     const hasFlag = RE_SHELL_FLAG.test(unquoted);
     const hasChain = RE_SHELL_CHAIN.test(unquoted);
     const hasPath = RE_SHELL_PATH_URL.test(unquoted);
-    if ((unquoted.includes(". ") || (unquoted.trim().endsWith(".") && !hasChain && !hasFlag)) && glueCount >= 2) {
+    const hasPsVar = RE_PS_VAR.test(unquoted);
+    if ((unquoted.includes(". ") || (unquoted.trim().endsWith(".") && !hasChain && !hasFlag && !hasPsCmdlet)) && glueCount >= 2) {
       return false;
     }
     let idx = 0;
@@ -132,8 +150,17 @@
     }
     if (idx >= fields.length) return hadEnv;
     const cmd = fields[idx];
-    if (cmd.startsWith("./") || cmd.startsWith("../") || cmd.startsWith("/") || cmd.startsWith("~/")) {
+    const cmdClean = cmd.replace(/^[(&|]+|[;,)]+$/g, "");
+    const cmdLower = cmdClean.toLowerCase();
+    if (cmdClean.startsWith("./") || cmdClean.startsWith("../") || cmdClean.startsWith("/") || cmdClean.startsWith("~/") || /^[A-Za-z]:\\/.test(cmdClean) || cmdClean.startsWith(".\\")) {
       return glueCount <= 1;
+    }
+    if (RE_PS_CMDLET.test(cmdClean)) {
+      return glueCount <= 2 || hasFlag || hasChain || hasPsVar;
+    }
+    if (WINDOWS_SHELL_CMDS.has(cmdLower)) {
+      if (glueCount >= 3 && !hasFlag && !hasChain && !hasPath && !hasPsCmdlet) return false;
+      return true;
     }
     if (UNAMBIGUOUS_SHELL_CMDS.has(cmd)) {
       if (glueCount >= 3 && !hasFlag && !hasChain && !hasPath) return false;
@@ -141,12 +168,14 @@
     }
     if (AMBIGUOUS_SHELL_CMDS.has(cmd)) {
       if (cmd === "go" && idx + 1 < fields.length && GO_SUBCMDS.has(fields[idx + 1]) && glueCount <= 1) return true;
-      if ((hasFlag || hasChain || hasPath || hadEnv || (cmd === "export" && idx + 1 < fields.length && fields[idx + 1].includes("="))) && glueCount <= 1) {
+      if (cmd === "swarm" && idx + 1 < fields.length && SWARM_SUBCMDS.has(fields[idx + 1]) && glueCount <= 1) return true;
+      if ((hasFlag || hasChain || hasPath || hadEnv || hasPsCmdlet || (cmd === "export" && idx + 1 < fields.length && fields[idx + 1].includes("="))) && glueCount <= 1) {
         return true;
       }
       return false;
     }
-    if (hasChain && (hasFlag || hasPath || hadEnv) && glueCount <= 1) return true;
+    if (hasPsCmdlet && hasChain && glueCount <= 1) return true;
+    if (hasChain && (hasFlag || hasPath || hadEnv || hasPsVar) && glueCount <= 1) return true;
     return false;
   }
 
@@ -157,7 +186,10 @@
       .replace(/\]\((?:https?:|file:|\/)[^)\s]*\)/gi, "]")
       .replace(/\b(?:https?|file):\/\/[^\s<>)"']+/gi, " ")
       .replace(/(?:^|[\s(])(?:\/[\w.+\-]+){2,}/g, " ")
-      .replace(/\b[\w.+\-]+\.(?:tsx?|jsx?|go|swift|py|rs|md|json|ya?ml|css|scss|html|sh|sql|proto|pb|xcstrings|toml|lock|mjs|cjs|vue|svelte|kt|java|c|cpp|h|hpp)\b/gi, " ")
+      .replace(/(?:^|[\s(])[A-Za-z]:\\[^\s<>)"']+/g, " ")
+      .replace(RE_PS_CMDLET_INLINE, " ")
+      .replace(/\$(?:_|[A-Za-z_][A-Za-z0-9_]*(?::[A-Za-z0-9_]+)?)\b/g, " ")
+      .replace(/\b[\w.+\-]+\.(?:tsx?|jsx?|go|swift|py|rs|md|json|ya?ml|css|scss|html|sh|ps1|psm1|bat|cmd|exe|sql|proto|pb|xcstrings|toml|lock|mjs|cjs|vue|svelte|kt|java|c|cpp|h|hpp)\b/gi, " ")
       .replace(/\b(?:[a-z]+[A-Z]\w*|\w+_\w+)\b/g, " ")
       .trim();
   }
@@ -167,7 +199,7 @@
     if (!t || t.length < 4 || t.length > 2400) return false;
     if (isEnglishTarget(targetLang)) return false;
     if ((t.startsWith("{") && t.endsWith("}")) || (t.startsWith("[") && t.endsWith("]"))) return false;
-    if (!t.includes(" ") && (t.startsWith("/") || t.includes("/Users/") || t.includes("C:\\") || /[._/:\\]/.test(t))) return false;
+    if (!t.includes(" ") && (t.startsWith("/") || t.includes("/Users/") || t.includes("C:\\") || /[._/:\\]/.test(t) || /^[a-z][a-z0-9_-]*$/.test(t))) return false;
     if (looksLikeShellCommand(t)) return false;
 
     const prose = stripNonProseTokens(t);
@@ -241,6 +273,7 @@
   const MAX_CACHE_ENTRIES = 3000;
   const FAIL_BACKOFF_MS = 10 * 60 * 1000;
   const NETWORK_FAIL_BACKOFF_MS = 5 * 60 * 1000;
+  const RATE_LIMIT_BACKOFF_MS = 35 * 1000;
 
   function pruneFailedUntil(now) {
     const tsNow = typeof now === "number" ? now : Date.now();
@@ -304,7 +337,7 @@
 
   function normalizeCacheKind(kind) {
     const k = String(kind || "").toLowerCase().trim();
-    if (!k || k === "detail" || k === "prose" || k === "manual_reply" || k === "tool_title" || k === "thought" || k === "artifact" || k === "focus" || k === "subagent" || k === "task" || k === "title") {
+    if (!k || k === "detail" || k === "prose" || k === "manual_reply" || k === "tool_title" || k === "thought" || k === "artifact" || k === "focus" || k === "subagent" || k === "task" || k === "title" || k === "side_question_title") {
       return "text";
     }
     return k;
@@ -317,7 +350,7 @@
   function isDomTranslationActive() {
     if (!state.loaded || IS_EN || !state.translateAvailable) return false;
     if (isEnglishTarget(effectiveTargetLang())) return false;
-    return !!(state.prefs.stepDetailTranslateEnabled || state.prefs.focusTranslateEnabled || state.prefs.stepPlanTranslateEnabled);
+    return !!(state.prefs.stepDetailTranslateEnabled || state.prefs.focusTranslateEnabled || state.prefs.stepPlanTranslateEnabled || state.prefs.titleTranslateEnabled);
   }
 
   function isKindEnabled(kind) {
@@ -329,6 +362,7 @@
     if (k === "thought" || k === "artifact") return !!state.prefs.stepDetailTranslateEnabled;
     if (k === "voice_summary") return !!state.prefs.voiceSummaryTranslateEnabled;
     if (k === "title" || k === "task") return !!(state.prefs.focusTranslateEnabled || state.prefs.stepPlanTranslateEnabled);
+    if (k === "side_question_title") return !!(state.prefs.titleTranslateEnabled || state.prefs.focusTranslateEnabled || state.prefs.stepPlanTranslateEnabled);
     if (k === "subagent") {
       return !!(state.prefs.stepDetailTranslateEnabled || state.prefs.focusTranslateEnabled || state.prefs.stepPlanTranslateEnabled);
     }
@@ -406,11 +440,13 @@
         if (st.sealedTimer) { clearTimeout(st.sealedTimer); st.sealedTimer = null; }
         if (st.tailTimer) { clearTimeout(st.tailTimer); st.tailTimer = null; }
         st.showingTr = false;
-        const sourceRoot = panelEl.firstElementChild;
-        const trBody = panelEl.querySelector(':scope > [data-mgy-thought-body="1"]');
-        if (sourceRoot && sourceRoot.getAttribute("data-mgy-ai-ui") !== "1") {
-          sourceRoot.style.display = "";
+        for (let i = 0; i < panelEl.children.length; i++) {
+          const ch = panelEl.children[i];
+          if (ch && ch.getAttribute("data-mgy-ai-ui") !== "1") {
+            ch.style.display = "";
+          }
         }
+        const trBody = panelEl.querySelector(':scope > [data-mgy-thought-body="1"]');
         if (trBody) {
           trBody.style.display = "none";
         }
@@ -539,13 +575,13 @@
     newConvoKickTimers.push(setTimeout(() => maybeKickTitleSync(true), 14000));
   }
 
-  async function callTranslateAPI(sourceModule, kind, items, force) {
+  async function callTranslateAPI(sourceModule, kind, items, force, cascadeIdOverride) {
     const lang = effectiveTargetLang();
     if (!items || !items.length) return {};
     const payload = {
       client: "desktop",
       sourceModule: sourceModule,
-      cascadeId: getActiveCascadeId(),
+      cascadeId: (cascadeIdOverride && String(cascadeIdOverride).trim()) || getActiveCascadeId(),
       targetLang: lang,
       force: !!force,
       items: items.map((it) => ({ id: it.id, kind: kind, text: it.text }))
@@ -556,7 +592,11 @@
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload)
     });
-    if (!res.ok) throw new Error("HTTP " + res.status);
+    if (!res.ok) {
+      const err = new Error("HTTP " + res.status);
+      err.status = res.status;
+      throw err;
+    }
     const data = await res.json();
     return (data && data.translations) ? data.translations : {};
   }

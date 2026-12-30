@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -34,7 +33,7 @@ func (h *Hub) handleAggregatedStatus(w http.ResponseWriter, r *http.Request, loc
 
 	var localStatus proxy.GatewayStatus
 	hasLocal := false
-	if !h.opts.Headless {
+	if !h.opts.Headless && local != nil {
 		rec := httptest.NewRecorder()
 		local.ServeHTTP(rec, cloneLocalRequest(r, nil))
 		if rec.Code == http.StatusOK && json.Unmarshal(rec.Body.Bytes(), &localStatus) == nil {
@@ -92,18 +91,20 @@ func (h *Hub) handleAggregatedStatus(w http.ResponseWriter, r *http.Request, loc
 				if json.Unmarshal(body, &gs) == nil {
 					results[idx] = remoteRes{node: node, status: &gs, ok: true}
 					h.stateMu.Lock()
-					st := h.nodeStates[node.ID]
-					st.ID = node.ID
-					st.Name = node.Name
-					st.BaseURL = node.BaseURL
-					st.Enabled = node.Enabled
-					st.Online = true
-					st.LSHealthy = strings.EqualFold(gs.Status, "connected")
-					st.LastSeen = time.Now()
-					st.Summary = gs.Summary
-					st.CloudConversations = gs.CloudConversations
-					st.CloudBackend = gs.CloudBackend
-					h.nodeStates[node.ID] = st
+					if h.isCurrentEnabledNode(node) {
+						st := h.nodeStates[node.ID]
+						st.ID = node.ID
+						st.Name = node.Name
+						st.BaseURL = node.BaseURL
+						st.Enabled = node.Enabled
+						st.Online = true
+						st.LSHealthy = strings.EqualFold(gs.Status, "connected")
+						st.LastSeen = time.Now()
+						st.Summary = gs.Summary
+						st.CloudConversations = gs.CloudConversations
+						st.CloudBackend = gs.CloudBackend
+						h.nodeStates[node.ID] = st
+					}
 					h.stateMu.Unlock()
 				}
 			}(i, n)
@@ -340,9 +341,8 @@ func (h *Hub) handleAggregatedTrajectories(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 5<<20))
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "failed to read request body")
+	bodyBytes, ok := readHubBodyWithLimit(w, r, 5<<20, "failed to read request body")
+	if !ok {
 		return
 	}
 	trimmedBody := bytes.TrimSpace(bodyBytes)
@@ -385,6 +385,10 @@ func (h *Hub) handleAggregatedTrajectories(w http.ResponseWriter, r *http.Reques
 		case <-fl.done:
 			if fl.err != nil {
 				writeJSONError(w, http.StatusInternalServerError, fl.err.Error())
+				return
+			}
+			if fl.snap == nil {
+				writeJSONError(w, http.StatusInternalServerError, "trajectory aggregation aborted")
 				return
 			}
 			writeTrajAggSnapshot(w, r, fl.snap)
@@ -523,16 +527,18 @@ func (h *Hub) handleAggregatedTrajectories(w http.ResponseWriter, r *http.Reques
 				return
 			}
 			h.stateMu.Lock()
-			st := h.nodeStates[node.ID]
-			st.ID = node.ID
-			st.Name = node.Name
-			st.BaseURL = node.BaseURL
-			st.Enabled = node.Enabled
-			st.Online = true
-			st.LSHealthy = true
-			st.LastSeen = time.Now()
-			st.CascadeCount = len(env.TrajectorySummaries)
-			h.nodeStates[node.ID] = st
+			if h.isCurrentEnabledNode(node) {
+				st := h.nodeStates[node.ID]
+				st.ID = node.ID
+				st.Name = node.Name
+				st.BaseURL = node.BaseURL
+				st.Enabled = node.Enabled
+				st.Online = true
+				st.LSHealthy = true
+				st.LastSeen = time.Now()
+				st.CascadeCount = len(env.TrajectorySummaries)
+				h.nodeStates[node.ID] = st
+			}
 			h.stateMu.Unlock()
 
 			mu.Lock()
@@ -689,6 +695,70 @@ func isHubSummaryHiddenSourceMeta(sm map[string]any) bool {
 	return false
 }
 
+func isHubSummaryStandaloneFork(summary map[string]any) bool {
+	if summary == nil {
+		return false
+	}
+	if fp, _ := summary["forkParentConversationId"].(string); strings.TrimSpace(fp) != "" {
+		return true
+	}
+	if bp, _ := summary["branchParentId"].(string); strings.TrimSpace(bp) != "" {
+		switch fi := summary["forkStepIndex"].(type) {
+		case float64:
+			if int(fi) < 0 {
+				return true
+			}
+		case int:
+			if fi < 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isHubSummaryInteractivelyResumed(summary map[string]any) bool {
+	if summary == nil {
+		return false
+	}
+	if b, _ := summary["interactivelyResumed"].(bool); b {
+		return true
+	}
+	if b, _ := summary["interactively_resumed"].(bool); b {
+		return true
+	}
+	if ann, ok := summary["annotations"].(map[string]any); ok && ann != nil {
+		if b, _ := ann["interactivelyResumed"].(bool); b {
+			return true
+		}
+		if b, _ := ann["interactively_resumed"].(bool); b {
+			return true
+		}
+	}
+	return false
+}
+
+func isHubSubagentAgentScript(v any) bool {
+	if v == nil {
+		return false
+	}
+	if m, ok := v.(map[string]any); ok && m != nil {
+		if b, _ := m["hidden"].(bool); b {
+			return true
+		}
+		if b, _ := m["subagent"].(bool); b {
+			return true
+		}
+		if b, _ := m["mainAgent"].(bool); b {
+			return false
+		}
+		if b, _ := m["main_agent"].(bool); b {
+			return false
+		}
+	}
+	return true
+}
+
 func isHubSummarySubagent(summary map[string]any) bool {
 	if summary == nil {
 		return false
@@ -696,8 +766,14 @@ func isHubSummarySubagent(summary map[string]any) bool {
 	if isSQ, _ := summary["isSideQuestion"].(bool); isSQ {
 		return false
 	}
-	if b, _ := summary["hideFromConversationList"].(bool); b {
-		return true
+	if isHubSummaryStandaloneFork(summary) {
+		return false
+	}
+	resumed := isHubSummaryInteractivelyResumed(summary)
+	if !resumed {
+		if b, _ := summary["hideFromConversationList"].(bool); b {
+			return true
+		}
 	}
 	if src, ok := summary["source"].(string); ok {
 		up := strings.ToUpper(strings.TrimSpace(src))
@@ -721,24 +797,26 @@ func isHubSummarySubagent(summary map[string]any) bool {
 		if depth, ok := meta["nestingDepth"].(float64); ok && depth > 0 {
 			return true
 		}
-		if meta["subagentSpec"] != nil || meta["agentScript"] != nil {
+		if meta["subagentSpec"] != nil || isHubSubagentAgentScript(meta["agentScript"]) {
 			return true
 		}
-		if sm, ok := meta["sourceMetadata"].(map[string]any); ok && isHubSummaryHiddenSourceMeta(sm) {
-			return true
-		}
-		if src, ok := summary["source"].(string); ok {
-			upSrc := strings.ToUpper(strings.TrimSpace(src))
-			if upSrc == "CORTEX_TRAJECTORY_SOURCE_CLI" || upSrc == "CLI" {
-				switch im := meta["interactionMode"].(type) {
-				case string:
-					upIM := strings.ToUpper(strings.TrimSpace(im))
-					if upIM == "INTERACTION_MODE_NON_INTERACTIVE" || upIM == "NON_INTERACTIVE" {
-						return true
-					}
-				case float64:
-					if int(im) == 2 {
-						return true
+		if !resumed {
+			if sm, ok := meta["sourceMetadata"].(map[string]any); ok && isHubSummaryHiddenSourceMeta(sm) {
+				return true
+			}
+			if src, ok := summary["source"].(string); ok {
+				upSrc := strings.ToUpper(strings.TrimSpace(src))
+				if upSrc == "CORTEX_TRAJECTORY_SOURCE_CLI" || upSrc == "CLI" {
+					switch im := meta["interactionMode"].(type) {
+					case string:
+						upIM := strings.ToUpper(strings.TrimSpace(im))
+						if upIM == "INTERACTION_MODE_NON_INTERACTIVE" || upIM == "NON_INTERACTIVE" {
+							return true
+						}
+					case float64:
+						if int(im) == 2 {
+							return true
+						}
 					}
 				}
 			}
@@ -936,8 +1014,10 @@ func (h *Hub) handleAggregatedArchivedConversations(w http.ResponseWriter, r *ht
 		go func() {
 			defer wg.Done()
 			summaries, total, _, ok := fetchPaged(func(pageLimit, pageOffset int) (int, []byte, error) {
-				req := r.Clone(r.Context())
-				u := *r.URL
+				req := cloneLocalRequest(r, nil)
+				req.Header.Del("If-None-Match")
+				req.Header.Del("If-Modified-Since")
+				u := *req.URL
 				u.RawQuery = buildFanQuery(pageLimit, pageOffset)
 				req.URL = &u
 				rec := httptest.NewRecorder()

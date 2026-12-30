@@ -202,6 +202,120 @@ func TestHandleDevPreviewProxy_HTMLJSCSSAndSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestHandleDevPreviewProxy_RootMountAndLargeSubpathJS(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	t.Setenv("MULTIGRAVITY_DEV_PREVIEW_PORTS", strconv.Itoa(port))
+
+	var gotMountHdr string
+	largePad := strings.Repeat("/*p*/", 1024*1024) // ~5 MiB (> old 4 MiB cap)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		gotMountHdr = r.Header.Get(devPreviewMountHeader)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		w.Header().Set(devPreviewUpstreamSetCookiesHeader, `["spoofed=1"]`)
+		w.Header().Add("Set-Cookie", "app_sid=ok123; Path=/; HttpOnly")
+		w.Header().Add("Set-Cookie", "agy_dt=forged; Path=/")
+		w.Header().Add("Set-Cookie", "mgy_session=forged; Path=/")
+		w.Header().Add("Set-Cookie", "__mgy_loopback_sid=forged; Path=/")
+		w.Header().Add("Set-Cookie", "csrftoken=forged; Path=/")
+		w.Header().Add("Set-Cookie", "theme=light; Path=/")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>新星交易</title><script type="module" src="/@vite/client"></script><link rel="stylesheet" href="/src/app.css"></head><body><script type="module">import "/src/main.tsx";</script></body></html>`))
+	})
+	mux.HandleFunc("/src/large.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript")
+		_, _ = w.Write([]byte(`import React from "/node_modules/.vite/deps/chunk-1.js"; import(/* @vite-ignore */ "/src/lazy.tsx"); import(` + "`/src/${page}.tsx`" + `);` + largePad))
+	})
+	mux.HandleFunc("/src/app.css", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css")
+		_, _ = w.Write([]byte(`@import "/src/tokens.css"; body { background: url("/assets/bg.png"); }`))
+	})
+	mux.HandleFunc("/redir", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/login?next=1", http.StatusFound)
+	})
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: mux}}
+	srv.Start()
+	defer srv.Close()
+
+	p := &Proxy{}
+	prefix := fmt.Sprintf("/gateway/dev-preview/%d", port)
+
+	// 1. Root-mount HTML keeps root paths untouched, injects root shim only, encodes safe cookies into custom header.
+	rootReq := httptest.NewRequest(http.MethodGet, prefix+"/", nil)
+	rootReq.Header.Set(devPreviewMountHeader, "root")
+	rootRec := httptest.NewRecorder()
+	p.HandleDevPreviewProxy(rootRec, rootReq)
+	if rootRec.Code != http.StatusOK {
+		t.Fatalf("root html status=%d body=%s", rootRec.Code, rootRec.Body.String())
+	}
+	if gotMountHdr != "" {
+		t.Errorf("X-Mgy-Dev-Preview-Mount must be stripped before upstream, got %q", gotMountHdr)
+	}
+	if rootRec.Header().Get("Set-Cookie") != "" {
+		t.Errorf("gateway HTTP response must never emit Set-Cookie, got %q", rootRec.Header().Get("Set-Cookie"))
+	}
+	var forwardedCookies []string
+	if err := json.Unmarshal([]byte(rootRec.Header().Get(devPreviewUpstreamSetCookiesHeader)), &forwardedCookies); err != nil {
+		t.Fatalf("expected valid JSON in %s, got %q err=%v", devPreviewUpstreamSetCookiesHeader, rootRec.Header().Get(devPreviewUpstreamSetCookiesHeader), err)
+	}
+	if len(forwardedCookies) != 2 || forwardedCookies[0] != "app_sid=ok123; Path=/; HttpOnly" || forwardedCookies[1] != "theme=light; Path=/" {
+		t.Errorf("unexpected forwarded cookies: %+v", forwardedCookies)
+	}
+	rootBody := rootRec.Body.String()
+	if !strings.Contains(rootBody, `src="/@vite/client"`) ||
+		!strings.Contains(rootBody, `href="/src/app.css"`) ||
+		!strings.Contains(rootBody, `import "/src/main.tsx"`) ||
+		strings.Contains(rootBody, prefix+"/") ||
+		!strings.Contains(rootBody, `data-mgy-dev-preview-root`) ||
+		strings.Contains(rootBody, `data-mgy-dev-preview-base`) ||
+		strings.Contains(rootBody, `history.pushState`) {
+		t.Errorf("root-mount HTML must preserve original paths and avoid history patching:\n%s", rootBody)
+	}
+	if csp := rootRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "'sha256-") || !strings.Contains(csp, "frame-ancestors 'self'") {
+		t.Errorf("unexpected root-mount CSP: %q", csp)
+	}
+
+	// 2. Root-mount JS & CSS are streamed untouched without prefix rewriting.
+	rootJSReq := httptest.NewRequest(http.MethodGet, prefix+"/src/large.js", nil)
+	rootJSReq.Header.Set(devPreviewMountHeader, "root")
+	rootJSRec := httptest.NewRecorder()
+	p.HandleDevPreviewProxy(rootJSRec, rootJSReq)
+	if !strings.HasPrefix(rootJSRec.Body.String(), `import React from "/node_modules/.vite/deps/chunk-1.js";`) {
+		t.Errorf("root-mount JS should stay untouched, got prefix %q", rootJSRec.Body.String()[:120])
+	}
+
+	rootCSSReq := httptest.NewRequest(http.MethodGet, prefix+"/src/app.css", nil)
+	rootCSSReq.Header.Set(devPreviewMountHeader, "root")
+	rootCSSRec := httptest.NewRecorder()
+	p.HandleDevPreviewProxy(rootCSSRec, rootCSSReq)
+	if got := rootCSSRec.Body.String(); got != `@import "/src/tokens.css"; body { background: url("/assets/bg.png"); }` {
+		t.Errorf("root-mount CSS should stay untouched, got %q", got)
+	}
+
+	// 3. Root-mount redirect keeps Location scoped to /gateway/dev-preview/<port>/... for transport safety.
+	rootRedirReq := httptest.NewRequest(http.MethodGet, prefix+"/redir", nil)
+	rootRedirReq.Header.Set(devPreviewMountHeader, "root")
+	rootRedirRec := httptest.NewRecorder()
+	p.HandleDevPreviewProxy(rootRedirRec, rootRedirReq)
+	if loc := rootRedirRec.Header().Get("Location"); loc != prefix+"/login?next=1" {
+		t.Errorf("root-mount redirect Location=%q, want %q", loc, prefix+"/login?next=1")
+	}
+
+	// 4. Subpath mode rewrites >4 MiB JS chunks, commented dynamic imports, and template-literal dynamic imports.
+	subJSRec := httptest.NewRecorder()
+	p.HandleDevPreviewProxy(subJSRec, httptest.NewRequest(http.MethodGet, prefix+"/src/large.js", nil))
+	subHead := subJSRec.Body.String()[:260]
+	if !strings.Contains(subHead, `from "`+prefix+`/node_modules/.vite/deps/chunk-1.js"`) ||
+		!strings.Contains(subHead, `import(/* @vite-ignore */ "`+prefix+`/src/lazy.tsx")`) ||
+		!strings.Contains(subHead, "import(`"+prefix+"/src/${page}.tsx`)") {
+		t.Errorf("subpath large/comment/template JS rewrite failed:\n%s", subHead)
+	}
+}
+
 func TestHandleDevPreviewPorts_FiltersAirTunesAndNonHTMLNoise(t *testing.T) {
 	startMock := func(h http.HandlerFunc) (int, func()) {
 		ln, err := net.Listen("tcp4", "127.0.0.1:0")
@@ -354,4 +468,142 @@ func TestBrowserSlashCommandVisibleAndLocalized(t *testing.T) {
 			t.Errorf("unexpected en /browser copy: title=%q desc=%q", opt.Title, opt.Description)
 		}
 	}
+}
+
+func TestHandleDevPreviewProxy_PreservesViteVueQueriesAndTokensAndRewritesCSSInJS(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	t.Setenv("MULTIGRAVITY_DEV_PREVIEW_PORTS", strconv.Itoa(port))
+
+	var lastRequestURI string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		lastRequestURI = r.URL.RequestURI()
+		if r.URL.Path == "/src/font.css" {
+			w.Header().Set("Content-Type", "text/javascript")
+			_, _ = w.Write([]byte(`import { updateStyle as __vite__updateStyle } from "/@vite/client";
+const __vite__id = "/src/font.css";
+const __vite__css = "@font-face{src:url(/node_modules/.pnpm/@fontsource-variable+inter@6.0.0/files/inter.woff2) format('woff2');background:url(\"/assets/bg.png\");}";
+__vite__updateStyle(__vite__id, __vite__css);`))
+			return
+		}
+		if r.URL.Path == "/src/plain.js" {
+			w.Header().Set("Content-Type", "text/javascript")
+			_, _ = w.Write([]byte(`const sample = "url(/untouched/in-plain-js.png)"; export default sample;`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/javascript")
+		_, _ = w.Write([]byte(`export default "ok";`))
+	})
+	srv := &httptest.Server{Listener: ln, Config: &http.Server{Handler: mux}}
+	srv.Start()
+	defer srv.Close()
+
+	p := &Proxy{}
+	prefix := fmt.Sprintf("/gateway/dev-preview/%d", port)
+
+	// 1. Vue 3 SFC <style> query and Vite asset flags (?raw, ?url, ?html-proxy) MUST keep exact order and no trailing '='.
+	for _, rawTarget := range []string{
+		"/src/App.vue?vue&type=style&index=0&scoped=7a7a37b1&lang.css",
+		"/src/style.css?raw",
+		"/src/style.css?url",
+		"/index.html?html-proxy&index=0.js",
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, prefix+rawTarget, nil)
+		req.Header.Set(devPreviewMountHeader, "root")
+		p.HandleDevPreviewProxy(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", rawTarget, rec.Code)
+		}
+		if lastRequestURI != rawTarget {
+			t.Errorf("upstream URI mutated for %q: got %q", rawTarget, lastRequestURI)
+		}
+	}
+
+	// 2. Vite 6 HMR WebSocket ?token=<wsToken> is preserved while gateway ticket/mgy_node/auth_token/tok_ credentials are stripped.
+	t.Run("preserve_vite_ws_token_and_strip_gateway_secrets", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, prefix+"/?ticket=t1&token=vT39wxKH8INW&mgy_node=n1&auth_token=dropme", nil)
+		req.Header.Set("Authorization", "Bearer tok_device_secret_123")
+		p.HandleDevPreviewProxy(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d", rec.Code)
+		}
+		if lastRequestURI != "/?token=vT39wxKH8INW" {
+			t.Errorf("got upstream URI %q, want %q", lastRequestURI, "/?token=vT39wxKH8INW")
+		}
+
+		// Gateway tok_ credential passed as ?token= MUST still be stripped.
+		rec2 := httptest.NewRecorder()
+		req2 := httptest.NewRequest(http.MethodGet, prefix+"/?token=tok_leaked_device_secret&keep=1", nil)
+		p.HandleDevPreviewProxy(rec2, req2)
+		if lastRequestURI != "/?keep=1" {
+			t.Errorf("tok_ query param must be stripped, got %q", lastRequestURI)
+		}
+
+		// Same custom token as Authorization: Bearer MUST be stripped.
+		rec3 := httptest.NewRecorder()
+		req3 := httptest.NewRequest(http.MethodGet, prefix+"/?token=custom-bearer-val&keep=1", nil)
+		req3.Header.Set("Authorization", "Bearer custom-bearer-val")
+		p.HandleDevPreviewProxy(rec3, req3)
+		if lastRequestURI != "/?keep=1" {
+			t.Errorf("bearer-matching query token must be stripped, got %q", lastRequestURI)
+		}
+
+		// Bare redirect strips ticket but preserves valueless flags & Vite token.
+		bareRec := httptest.NewRecorder()
+		bareReq := httptest.NewRequest(http.MethodGet, prefix+"?ticket=t1&vue&token=vT39wxKH8INW", nil)
+		p.HandleDevPreviewProxy(bareRec, bareReq)
+		if bareRec.Code != http.StatusTemporaryRedirect {
+			t.Fatalf("bare status=%d, want 307", bareRec.Code)
+		}
+		if gotLoc := bareRec.Header().Get("Location"); gotLoc != prefix+"/?vue&token=vT39wxKH8INW" {
+			t.Errorf("bare Location=%q, want %q", gotLoc, prefix+"/?vue&token=vT39wxKH8INW")
+		}
+	})
+
+	// 3. Percent-encoded path characters (e.g. %2B) are preserved via RawPath.
+	t.Run("preserve_raw_path", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, prefix+"/node_modules/.pnpm/pkg%2Bname/index.js", nil)
+		p.HandleDevPreviewProxy(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d", rec.Code)
+		}
+		if lastRequestURI != "/node_modules/.pnpm/pkg%2Bname/index.js" {
+			t.Errorf("got upstream URI %q, want %q", lastRequestURI, "/node_modules/.pnpm/pkg%2Bname/index.js")
+		}
+	})
+
+	// 4. Subpath mode rewrites url(/...) inside Vite CSS-in-JS modules (__vite__css / __vite__updateStyle),
+	// while leaving normal JS modules and root-mount responses untouched.
+	t.Run("subpath_vite_css_in_js_url_rewrite", func(t *testing.T) {
+		subRec := httptest.NewRecorder()
+		p.HandleDevPreviewProxy(subRec, httptest.NewRequest(http.MethodGet, prefix+"/src/font.css", nil))
+		subBody := subRec.Body.String()
+		if !strings.Contains(subBody, `url(`+prefix+`/node_modules/.pnpm/@fontsource-variable+inter@6.0.0/files/inter.woff2)`) ||
+			!strings.Contains(subBody, `url(\"`+prefix+`/assets/bg.png\")`) {
+			t.Errorf("subpath Vite CSS-in-JS rewrite failed:\n%s", subBody)
+		}
+
+		// Plain JS without __vite__css / __vite__updateStyle must not be touched.
+		plainRec := httptest.NewRecorder()
+		p.HandleDevPreviewProxy(plainRec, httptest.NewRequest(http.MethodGet, prefix+"/src/plain.js", nil))
+		if !strings.Contains(plainRec.Body.String(), `url(/untouched/in-plain-js.png)`) {
+			t.Errorf("plain JS url() should not be rewritten:\n%s", plainRec.Body.String())
+		}
+
+		// Root-mount mode leaves Vite CSS-in-JS untouched.
+		rootRec := httptest.NewRecorder()
+		rootReq := httptest.NewRequest(http.MethodGet, prefix+"/src/font.css", nil)
+		rootReq.Header.Set(devPreviewMountHeader, "root")
+		p.HandleDevPreviewProxy(rootRec, rootReq)
+		if strings.Contains(rootRec.Body.String(), prefix+"/") {
+			t.Errorf("root-mount Vite CSS-in-JS must not add prefix:\n%s", rootRec.Body.String())
+		}
+	})
 }

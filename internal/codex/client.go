@@ -39,6 +39,25 @@ type Client struct {
 	tokenUsage     map[string]*ThreadTokenUsageSnapshot // threadID -> latest live token usage
 	stopCh         chan struct{}
 	stopOnce       sync.Once
+	federated      bool
+	pinnedEndpoint *EndpointInfo
+	backendMu      sync.RWMutex
+	backends       map[string]*Client
+	backendOrder   []string
+	threadRefs     map[string]threadRef
+	rawThreadRefs  map[string]string
+	projectRefs    map[string]projectRef
+}
+
+type threadRef struct {
+	backend *Client
+	rawID   string
+	source  string
+}
+
+type projectRef struct {
+	backend *Client
+	rawID   string
 }
 
 // NewClient creates a new Codex app-server JSON-RPC client.
@@ -54,8 +73,30 @@ func NewClient() *Client {
 	}
 }
 
+// NewFederatedClient discovers and aggregates every active Codex app-server.
+func NewFederatedClient() *Client {
+	c := NewClient()
+	c.federated = true
+	c.backends = make(map[string]*Client)
+	c.threadRefs = make(map[string]threadRef)
+	c.rawThreadRefs = make(map[string]string)
+	c.projectRefs = make(map[string]projectRef)
+	return c
+}
+
+func newPinnedClient(endpoint *EndpointInfo) *Client {
+	c := NewClient()
+	c.federated = false
+	c.pinnedEndpoint = endpoint
+	return c
+}
+
 // Start begins background discovery and connection maintenance.
 func (c *Client) Start() {
+	if c.federated {
+		go c.maintainFederatedLoop()
+		return
+	}
 	go c.maintainLoop()
 }
 
@@ -63,6 +104,20 @@ func (c *Client) Start() {
 func (c *Client) Stop() {
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
+		if c.federated {
+			c.backendMu.Lock()
+			children := make([]*Client, 0, len(c.backends))
+			for _, child := range c.backends {
+				children = append(children, child)
+			}
+			clear(c.backends)
+			c.backendOrder = nil
+			c.backendMu.Unlock()
+			for _, child := range children {
+				child.Stop()
+			}
+			return
+		}
 		c.mu.Lock()
 		if c.conn != nil {
 			_ = c.conn.Close()
@@ -76,6 +131,18 @@ func (c *Client) Stop() {
 
 // ForceReconnect drops the active WebSocket connection so maintainLoop immediately re-discovers Codex app-server.
 func (c *Client) ForceReconnect() {
+	if c.federated {
+		c.backendMu.RLock()
+		children := make([]*Client, 0, len(c.backends))
+		for _, child := range c.backends {
+			children = append(children, child)
+		}
+		c.backendMu.RUnlock()
+		for _, child := range children {
+			child.ForceReconnect()
+		}
+		return
+	}
 	c.mu.Lock()
 	if c.conn != nil {
 		_ = c.conn.Close()
@@ -87,6 +154,13 @@ func (c *Client) ForceReconnect() {
 
 // TokenUsageFor returns the latest live token usage snapshot received via thread/tokenUsage/updated, if any.
 func (c *Client) TokenUsageFor(threadID string) *ThreadTokenUsageSnapshot {
+	if c.federated {
+		backend, rawID := c.resolveThread(threadID)
+		if backend != nil {
+			return backend.TokenUsageFor(rawID)
+		}
+		return nil
+	}
 	c.tokenUsageMu.RLock()
 	defer c.tokenUsageMu.RUnlock()
 	snap := c.tokenUsage[threadID]
@@ -99,6 +173,14 @@ func (c *Client) TokenUsageFor(threadID string) *ThreadTokenUsageSnapshot {
 
 // Status returns current connection status and discovered endpoint.
 func (c *Client) Status() (bool, *EndpointInfo) {
+	if c.federated {
+		for _, child := range c.orderedBackends() {
+			if connected, endpoint := child.Status(); connected {
+				return true, endpoint
+			}
+		}
+		return false, nil
+	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.endpoint == nil {
@@ -132,8 +214,329 @@ func (c *Client) broadcast(ev NotificationEvent) {
 	}
 }
 
+func (c *Client) orderedBackends() []*Client {
+	c.backendMu.RLock()
+	defer c.backendMu.RUnlock()
+	out := make([]*Client, 0, len(c.backendOrder))
+	for _, key := range c.backendOrder {
+		if child := c.backends[key]; child != nil {
+			out = append(out, child)
+		}
+	}
+	return out
+}
+
+func backendKey(ep *EndpointInfo) string {
+	if ep.SocketPath != "" {
+		return "unix|" + strings.ToLower(ep.SocketPath)
+	}
+	return "ws|" + strings.ToLower(strings.TrimRight(ep.URL, "/"))
+}
+
+func (c *Client) maintainFederatedLoop() {
+	refresh := func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		endpoints, err := DiscoverEndpoints(ctx)
+		if err != nil {
+			return
+		}
+		order := make([]string, 0, len(endpoints))
+		for _, ep := range endpoints {
+			key := backendKey(ep)
+			order = append(order, key)
+			c.backendMu.Lock()
+			child := c.backends[key]
+			if child == nil {
+				child = newPinnedClient(ep)
+				c.backends[key] = child
+				go c.forwardEvents(key, ep.Source, child)
+				child.Start()
+			}
+			c.backendOrder = append([]string(nil), order...)
+			c.backendMu.Unlock()
+		}
+		c.backendMu.Lock()
+		c.backendOrder = order
+		c.backendMu.Unlock()
+	}
+	refresh()
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case <-ticker.C:
+			refresh()
+		}
+	}
+}
+
+func (c *Client) forwardEvents(key, source string, child *Client) {
+	ch, unsub := child.Subscribe()
+	defer unsub()
+	for {
+		select {
+		case <-c.stopCh:
+			return
+		case ev := <-ch:
+			if ev.ThreadID != "" {
+				rawID := ev.ThreadID
+				ev.ThreadID = c.qualifyThread(key, child, rawID, source)
+				var params map[string]any
+				if json.Unmarshal(ev.Params, &params) == nil {
+					for _, field := range []string{"threadId", "conversationId"} {
+						if params[field] == rawID {
+							params[field] = ev.ThreadID
+						}
+					}
+					ev.Params, _ = json.Marshal(params)
+				}
+			}
+			ev.Source = source
+			c.broadcast(ev)
+		}
+	}
+}
+
+func (c *Client) qualifyThread(key string, backend *Client, rawID, source string) string {
+	qualified := key + "::" + rawID
+	c.backendMu.Lock()
+	c.threadRefs[qualified] = threadRef{backend: backend, rawID: rawID, source: source}
+	c.rawThreadRefs[key+"::"+rawID] = qualified
+	c.backendMu.Unlock()
+	return qualified
+}
+
+func (c *Client) resolveThread(id string) (*Client, string) {
+	c.backendMu.RLock()
+	if ref, ok := c.threadRefs[id]; ok {
+		c.backendMu.RUnlock()
+		return ref.backend, ref.rawID
+	}
+	children := make([]*Client, 0, len(c.backendOrder))
+	for _, key := range c.backendOrder {
+		if child := c.backends[key]; child != nil {
+			children = append(children, child)
+		}
+	}
+	c.backendMu.RUnlock()
+	if strings.Contains(id, "::") {
+		return nil, ""
+	}
+	for _, child := range children {
+		return child, id
+	}
+	return nil, ""
+}
+
+func (c *Client) federatedCall(ctx context.Context, method string, params any, out any) error {
+	children := c.orderedBackends()
+	if len(children) == 0 {
+		return errors.New("no Codex app-server is connected")
+	}
+	if method == "thread/list" || method == "thread/search" || method == "project/list" {
+		return c.federatedListCall(ctx, method, params, out, children)
+	}
+	if raw, ok := params.(map[string]any); ok {
+		if projectID, ok := raw["projectId"].(string); ok && projectID != "" {
+			c.backendMu.RLock()
+			ref, found := c.projectRefs[projectID]
+			c.backendMu.RUnlock()
+			if found {
+				copyParams := make(map[string]any, len(raw))
+				for k, v := range raw {
+					copyParams[k] = v
+				}
+				copyParams["projectId"] = ref.rawID
+				if err := ref.backend.Call(ctx, method, copyParams, out); err != nil {
+					return err
+				}
+				if method == "thread/start" {
+					c.qualifyStartedThread(out, ref.backend)
+				}
+				return nil
+			}
+		}
+		for _, key := range []string{"threadId", "threadID", "conversationId"} {
+			if id, ok := raw[key].(string); ok && id != "" {
+				child, rawID := c.resolveThread(id)
+				if child == nil {
+					return fmt.Errorf("unknown Codex session %q", id)
+				}
+				copyParams := make(map[string]any, len(raw))
+				for k, v := range raw {
+					copyParams[k] = v
+				}
+				copyParams[key] = rawID
+				return child.Call(ctx, method, copyParams, out)
+			}
+		}
+	}
+	var firstErr error
+	for _, child := range children {
+		if connected, _ := child.Status(); connected {
+			if err := child.Call(ctx, method, params, out); err == nil {
+				if method == "thread/start" {
+					c.qualifyStartedThread(out, child)
+				}
+				return nil
+			} else if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr != nil {
+		return firstErr
+	}
+	return errors.New("no connected Codex app-server")
+}
+
+func (c *Client) qualifyStartedThread(out any, child *Client) {
+	if out == nil {
+		return
+	}
+	var result map[string]json.RawMessage
+	raw, err := json.Marshal(out)
+	if err != nil || json.Unmarshal(raw, &result) != nil {
+		return
+	}
+	var thread map[string]json.RawMessage
+	if json.Unmarshal(result["thread"], &thread) != nil {
+		return
+	}
+	var id string
+	_ = json.Unmarshal(thread["id"], &id)
+	if id == "" {
+		return
+	}
+	qualified, _ := json.Marshal(c.qualifyThread(backendKeyForChild(child), child, id, childSource(child)))
+	thread["id"] = qualified
+	source, _ := json.Marshal(childSource(child))
+	thread["mgySource"] = source
+	result["thread"], _ = json.Marshal(thread)
+	encoded, _ := json.Marshal(result)
+	_ = json.Unmarshal(encoded, out)
+}
+
+func (c *Client) federatedListCall(ctx context.Context, method string, params, out any, children []*Client) error {
+	var merged []json.RawMessage
+	var firstErr error
+	for _, child := range children {
+		if connected, _ := child.Status(); !connected {
+			continue
+		}
+		pagedParams := map[string]any{}
+		if raw, ok := params.(map[string]any); ok {
+			for k, v := range raw {
+				pagedParams[k] = v
+			}
+		}
+		seenCursors := map[string]bool{}
+		for {
+			var result map[string]json.RawMessage
+			if err := child.Call(ctx, method, pagedParams, &result); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				break
+			}
+			var rows []json.RawMessage
+			if raw := result["data"]; len(raw) > 0 {
+				_ = json.Unmarshal(raw, &rows)
+			}
+			for _, row := range rows {
+				var item map[string]json.RawMessage
+				if json.Unmarshal(row, &item) != nil {
+					continue
+				}
+				if method == "thread/search" {
+					var thread map[string]json.RawMessage
+					if json.Unmarshal(item["thread"], &thread) == nil {
+						var id string
+						_ = json.Unmarshal(thread["id"], &id)
+						if id != "" {
+							encoded, _ := json.Marshal(c.qualifyThread(backendKeyForChild(child), child, id, childSource(child)))
+							thread["id"] = encoded
+							source, _ := json.Marshal(childSource(child))
+							thread["mgySource"] = source
+							item["thread"], _ = json.Marshal(thread)
+						}
+					}
+				} else if method == "thread/list" {
+					var thread map[string]json.RawMessage
+					if json.Unmarshal(row, &thread) == nil {
+						var id string
+						_ = json.Unmarshal(thread["id"], &id)
+						if id != "" {
+							encoded, _ := json.Marshal(c.qualifyThread(backendKeyForChild(child), child, id, childSource(child)))
+							thread["id"] = encoded
+							source, _ := json.Marshal(childSource(child))
+							thread["mgySource"] = source
+							row, _ = json.Marshal(thread)
+						}
+					}
+				} else {
+					var id string
+					_ = json.Unmarshal(item["id"], &id)
+					if id != "" {
+						qualified := backendKeyForChild(child) + "::" + id
+						c.backendMu.Lock()
+						c.projectRefs[qualified] = projectRef{backend: child, rawID: id}
+						c.backendMu.Unlock()
+						encoded, _ := json.Marshal(qualified)
+						item["id"] = encoded
+						row, _ = json.Marshal(item)
+					}
+				}
+				merged = append(merged, row)
+			}
+			var next string
+			_ = json.Unmarshal(result["nextCursor"], &next)
+			if next == "" || seenCursors[next] {
+				break
+			}
+			seenCursors[next] = true
+			pagedParams["cursor"] = next
+		}
+	}
+	if len(merged) == 0 && firstErr != nil {
+		return firstErr
+	}
+	result, _ := json.Marshal(map[string]any{"data": merged})
+	if out != nil {
+		return json.Unmarshal(result, out)
+	}
+	return nil
+}
+
+func backendKeyForChild(child *Client) string {
+	if _, ep := child.Status(); ep != nil {
+		return backendKey(ep)
+	}
+	return "codex"
+}
+func childSource(child *Client) string {
+	if _, ep := child.Status(); ep != nil {
+		return ep.Source
+	}
+	return "codex"
+}
+
 // PendingApprovalFor returns the current pending approval request for a thread, if any.
 func (c *Client) PendingApprovalFor(threadID string) *PendingApproval {
+	if c.federated {
+		backend, rawID := c.resolveThread(threadID)
+		if backend == nil {
+			return nil
+		}
+		approval := backend.PendingApprovalFor(rawID)
+		if approval != nil {
+			approval.ThreadID = threadID
+		}
+		return approval
+	}
 	c.approvalsMu.RLock()
 	defer c.approvalsMu.RUnlock()
 	queue := c.approvals[threadID]
@@ -152,6 +555,13 @@ type liveItem struct {
 }
 
 func (c *Client) LiveBuffers(threadID string) (id, text, thinking string) {
+	if c.federated {
+		backend, rawID := c.resolveThread(threadID)
+		if backend != nil {
+			return backend.LiveBuffers(rawID)
+		}
+		return "", "", ""
+	}
 	c.deltasMu.RLock()
 	defer c.deltasMu.RUnlock()
 	if b := c.live[threadID]; b != nil {
@@ -170,6 +580,10 @@ func (c *Client) clearLiveBuffers(threadID string) {
 }
 
 func (c *Client) maintainLoop() {
+	if c.federated {
+		c.maintainFederatedLoop()
+		return
+	}
 	for {
 		select {
 		case <-c.stopCh:
@@ -218,7 +632,11 @@ func (c *Client) connectOnce() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	ep, err := DiscoverEndpoint(ctx)
+	ep := c.pinnedEndpoint
+	var err error
+	if ep == nil {
+		ep, err = DiscoverEndpoint(ctx)
+	}
 	if err != nil {
 		c.mu.Lock()
 		c.endpoint = nil
@@ -328,6 +746,9 @@ func (c *Client) WaitReady(ctx context.Context) error {
 
 // Call invokes a JSON-RPC 2.0 method on Codex app-server and decodes the result.
 func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
+	if c.federated {
+		return c.federatedCall(ctx, method, params, out)
+	}
 	if err := c.WaitReady(ctx); err != nil {
 		return err
 	}
@@ -372,6 +793,13 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 
 // RespondApproval sends a JSON-RPC 2.0 response back to a Codex ServerRequest (approval / user input).
 func (c *Client) RespondApproval(threadID, requestID string, result any) error {
+	if c.federated {
+		backend, rawID := c.resolveThread(threadID)
+		if backend == nil {
+			return errors.New("Codex connection for this session is unavailable")
+		}
+		return backend.RespondApproval(rawID, requestID, result)
+	}
 	c.approvalsMu.Lock()
 	defer c.approvalsMu.Unlock()
 	queue := c.approvals[threadID]

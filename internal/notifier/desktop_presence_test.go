@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -422,12 +423,22 @@ func TestDesktopActiveMuteLiveActivityStart(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// 3c. Desktop becomes active again, but EndSession MUST still pass so cards never stall on Lock Screen.
+	// 3c. Desktop becomes active again, but EndSession MUST still pass so cards transition to
+	//     COMPLETED immediately and then auto-dismiss (never stalled by DesktopActiveMute).
 	snap = DesktopPresenceSnapshot{Supported: true, ScreenLocked: false, IdleDuration: 1 * time.Second}
 	curTime = curTime.Add(10 * time.Second)
 	disp.EndSession(context.Background(), "casc-mute-1", "Build Feature", "COMPLETED", 4)
 	mu.Lock()
-	if len(requests) != 3 || requests[2].Event != "end" {
+	if len(requests) != 3 || requests[2].Event != "update" || requests[2].ContentState.Status != "COMPLETED" {
+		mu.Unlock()
+		t.Fatalf("expected Live Activity retained COMPLETED update to pass while desktop active, got %+v", requests)
+	}
+	mu.Unlock()
+	if !disp.DismissRetainedSession(context.Background(), "casc-mute-1", curTime) {
+		t.Fatalf("expected retained session to dismiss immediately on read-sync while desktop active")
+	}
+	mu.Lock()
+	if len(requests) != 4 || requests[3].Event != "end" {
 		mu.Unlock()
 		t.Fatalf("expected Live Activity end to pass while desktop active, got %+v", requests)
 	}
@@ -447,7 +458,7 @@ func TestDesktopActiveMuteLiveActivityStart(t *testing.T) {
 	curTime = curTime.Add(10 * time.Second)
 	disp.SyncFromDetails(context.Background(), approvalDetails)
 	mu.Lock()
-	if len(requests) != 4 || requests[3].Event != "start" {
+	if len(requests) != 5 || requests[4].Event != "start" {
 		mu.Unlock()
 		t.Fatalf("expected approval Push-to-Start allowed when DesktopActiveMuteApprovals=false, got %+v", requests)
 	}
@@ -473,7 +484,7 @@ func TestDesktopActiveMuteLiveActivityStart(t *testing.T) {
 	curTime = curTime.Add(10 * time.Second)
 	disp.SyncFromDetails(context.Background(), approvalDetails2)
 	mu.Lock()
-	if len(requests) != 4 {
+	if len(requests) != 5 {
 		mu.Unlock()
 		t.Fatalf("expected approval Push-to-Start suppressed when DesktopActiveMuteApprovals=true, got %+v", requests)
 	}
@@ -780,5 +791,99 @@ func TestDesktopForegroundApprovalDeferAndEscalation(t *testing.T) {
 	apiPrefs := n.AlertPreferencesWithCapabilities()
 	if apiPrefs.DesktopForegroundSupported == nil || !*apiPrefs.DesktopForegroundSupported {
 		t.Fatalf("expected DesktopForegroundSupported=true, got %v", apiPrefs.DesktopForegroundSupported)
+	}
+}
+
+func TestDispatchApprovalPush_DoesNotClobberInFlightFireOnSideChannelReturn(t *testing.T) {
+	var (
+		snapMu sync.Mutex
+		snap   = DesktopPresenceSnapshot{
+			Supported:               true,
+			IdleDuration:            5 * time.Second,
+			ForegroundSupported:     true,
+			ForegroundApp:           "Antigravity",
+			ForegroundIsAntigravity: true,
+		}
+	)
+	sender := &presenceRecordingSender{}
+	n := NewNotifierWithSender(config.NotificationConfig{Enabled: true}, sender)
+	defer n.CloseDeferredApprovals()
+	n.SetDesktopPresenceDetector(NewDesktopPresenceDetectorWithProbe(func() DesktopPresenceSnapshot {
+		snapMu.Lock()
+		defer snapMu.Unlock()
+		return snap
+	}))
+
+	on := true
+	delay := 30
+	_, _ = n.UpdateAlertPreferences(AlertPreferencesPatch{
+		DesktopActiveMute:           &on,
+		DesktopActiveMuteApprovals:  &on,
+		DesktopApprovalDelaySeconds: &delay,
+	})
+
+	hubEntered := make(chan struct{})
+	hubRelease := make(chan struct{})
+	var hubCalls atomic.Int32
+	n.EnableHubRelay(senderFunc(func(ctx context.Context, payload PushPayload) error {
+		if hubCalls.Add(1) == 1 {
+			close(hubEntered)
+			<-hubRelease
+		}
+		return nil
+	}), nil, nil)
+
+	verifyEntered := make(chan struct{})
+	verifyRelease := make(chan struct{})
+	n.SetApprovalPendingVerifier(func(cascadeID, approvalKey string) (bool, *proxy.TrajectoryDetails) {
+		close(verifyEntered)
+		<-verifyRelease
+		return true, nil
+	})
+
+	pi := &proxy.PendingInteraction{StepIndex: 11, Type: "run_command", Target: "echo race"}
+	dedupKey := pendingInteractionDedupKey("casc-own", pi)
+
+	g1Done := make(chan struct{})
+	go func() {
+		defer close(g1Done)
+		_ = n.NotifyAction("casc-own", "Ownership Race", pi)
+	}()
+	<-hubEntered
+
+	// User switches away from Antigravity while G1 is still blocked in Hub side-channel I/O.
+	snapMu.Lock()
+	snap.ForegroundIsAntigravity = false
+	snap.ForegroundApp = "Chrome"
+	snapMu.Unlock()
+
+	g2Done := make(chan struct{})
+	go func() {
+		defer close(g2Done)
+		n.CheckDeferredApprovals()
+	}()
+	<-verifyEntered
+
+	// G1 returns from dispatchSideChannelsOnly while G2 is still inside verifyApprovalStillPending.
+	close(hubRelease)
+	<-g1Done
+
+	if !n.isApprovalDeferredOrInFlight(dedupKey) {
+		close(verifyRelease)
+		<-g2Done
+		t.Fatalf("expected %q to remain marked in-flight while fireDeferredApproval is verifying", dedupKey)
+	}
+
+	// Concurrent NotifyAction arriving while G2 is verifying must NOT duplicate side-channel or mobile push.
+	_ = n.NotifyAction("casc-own", "Ownership Race", pi)
+
+	close(verifyRelease)
+	<-g2Done
+
+	if got := hubCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 Hub relay call, got %d", got)
+	}
+	if got := sender.count(); got != 1 {
+		t.Fatalf("expected exactly 1 escalated mobile push, got %d", got)
 	}
 }

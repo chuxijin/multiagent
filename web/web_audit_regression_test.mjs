@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { readBundledAsset } from "./test_asset_loader.mjs";
-import { webcrypto } from "node:crypto";
+import { createCipheriv, randomBytes, webcrypto } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
@@ -2662,6 +2662,143 @@ test("E2EE decrypt rate-limit respects Retry-After cooldown across RPC + WS and 
   assert.equal(wsFresh.readyState, MockNativeWS.CLOSED);
 });
 
+test("AUDIT-E2EE-TRANSIENT-429-RETRY: e2ee.js auto-retries transient relay/RPC 429s without retrying decrypt lockouts, quota caps, or mutating e2ee_rpc_busy", async () => {
+  const e2eeSrc = readWeb("js", "e2ee.js");
+  const keyBytes = randomBytes(32);
+  const keyB64 = keyBytes.toString("base64");
+  const devId = "dev-429-retry";
+
+  function encryptInnerResponse(status, headers, bodyText) {
+    const inner = JSON.stringify({
+      s: status,
+      h: headers || { "Content-Type": "text/javascript" },
+      b: Buffer.from(bodyText || "", "utf8").toString("base64"),
+    });
+    const nonce = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", keyBytes, nonce);
+    cipher.setAAD(Buffer.from(`mgy-e2ee-v1:${devId}:s2c`, "utf8"));
+    const ct = Buffer.concat([cipher.update(inner, "utf8"), cipher.final(), cipher.getAuthTag()]);
+    return Buffer.concat([nonce, ct]);
+  }
+
+  const storage = new Map([
+    ["agy_e2ee_device_id", devId],
+    ["agy_e2ee_key_b64", keyB64],
+    ["agy_e2ee_bearer", "tok_test_429"],
+  ]);
+  const sessionStore = new Map();
+
+  let scenario = [];
+  let rpcCalls = 0;
+
+  const sandbox = {
+    console,
+    URL,
+    URLSearchParams,
+    Headers,
+    Request,
+    Response,
+    Blob,
+    ReadableStream,
+    TextEncoder,
+    TextDecoder,
+    Uint8Array,
+    ArrayBuffer,
+    DataView,
+    EventTarget,
+    Event,
+    MessageEvent,
+    Map,
+    Set,
+    Math,
+    Date,
+    Promise,
+    Error,
+    // Fast-forward timers so retry backoff completes instantaneously in unit test.
+    setTimeout: (fn) => {
+      const t = setImmediate(fn);
+      return t;
+    },
+    clearTimeout: (t) => clearImmediate(t),
+    atob: (s) => Buffer.from(s, "base64").toString("binary"),
+    btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+    crypto: webcrypto,
+    location: new URL("https://r-deadbeef.tw2.multigravity.app/"),
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    sessionStorage: {
+      getItem: (k) => (sessionStore.has(k) ? sessionStore.get(k) : null),
+      setItem: (k, v) => sessionStore.set(k, String(v)),
+      removeItem: (k) => sessionStore.delete(k),
+    },
+    navigator: { language: "en-US" },
+    document: { cookie: "" },
+    WebSocket: class {},
+    fetch: async (input) => {
+      if (input === "/api/v1/e2ee/rpc") {
+        rpcCalls++;
+        const next = scenario.shift();
+        if (next.ok) {
+          return new Response(encryptInnerResponse(200, { "Content-Type": "text/javascript" }, next.body || "export const ok = 1;"), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ error: next.error }), {
+          status: 429,
+          headers: {
+            "Content-Type": "application/json",
+            ...(next.hdr ? { "X-Mgy-Error": next.hdr } : {}),
+            "Retry-After": "1",
+          },
+        });
+      }
+      return new Response("ok", { status: 200 });
+    },
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(e2eeSrc, sandbox, { filename: "web/js/e2ee.js#transient-429" });
+
+  // 1. Vite ESM GET hitting tunnel_rate_limited then tunnel_ip_busy succeeds transparently on attempt 3
+  rpcCalls = 0;
+  scenario = [
+    { error: "tunnel_rate_limited" },
+    { error: "tunnel_ip_busy" },
+    { ok: true, body: "export const company = 42;" },
+  ];
+  const rVite = await sandbox.fetch("/gateway/dev-preview/5173/src/api/company.ts");
+  assert.equal(rVite.status, 200);
+  assert.equal(await rVite.text(), "export const company = 42;");
+  assert.equal(rpcCalls, 3);
+
+  // 2. Idempotent GET hitting e2ee_rpc_busy retries and succeeds; mutating POST hitting e2ee_rpc_busy does NOT retry
+  rpcCalls = 0;
+  scenario = [
+    { error: "e2ee_rpc_busy", hdr: "e2ee_rpc_busy" },
+    { ok: true, body: "chunk-ok" },
+  ];
+  const rChunk = await sandbox.fetch("/gateway/dev-preview/5173/node_modules/.vite/deps/chunk.js");
+  assert.equal(rChunk.status, 200);
+  assert.equal(rpcCalls, 2);
+
+  rpcCalls = 0;
+  scenario = [{ error: "e2ee_rpc_busy", hdr: "e2ee_rpc_busy" }];
+  const rMutPost = await sandbox.fetch("/gateway/dev-preview/5173/api/orders", { method: "POST", body: "{}" });
+  assert.equal(rMutPost.status, 429);
+  assert.equal(rpcCalls, 1, "mutating POST must not auto-retry gateway e2ee_rpc_busy");
+
+  // 3. Hard 24h tunnel_quota_exceeded must NEVER retry
+  rpcCalls = 0;
+  scenario = [{ error: "tunnel_quota_exceeded" }];
+  const rQuota = await sandbox.fetch("/gateway/dev-preview/5173/src/main.ts");
+  assert.equal(rQuota.status, 429);
+  assert.equal(rpcCalls, 1, "tunnel_quota_exceeded must never auto-retry");
+});
+
 test("AUDIT-WEB-L10N-RTL-2026: Dev Preview height, CI RTL/sys-dark/lang-switch, Auto-Compact, Quote split, Share theme, BrowserViewer OAuth & SW cache invariants", () => {
   const indexHtml = readWeb("index.html");
   const shareHtml = readWeb("share.html");
@@ -2738,4 +2875,130 @@ test("AUDIT-WEB-L10N-RTL-2026: Dev Preview height, CI RTL/sys-dark/lang-switch, 
   const wfVer = (coreSrc.match(/\/js\/workflows\.js\?v=(\d+)/) || [])[1];
   assert.ok(p4Ver && swSrc.includes(`/js/phase4.js?v=${p4Ver}`), "sw.js must match core.js phase4.js version");
   assert.ok(wfVer && swSrc.includes(`/js/workflows.js?v=${wfVer}`), "sw.js must match core.js workflows.js version");
+});
+
+test("SIDE-QUESTION-TRANSLATE-223: openBtwStatusDrawer renders translated title and wires thinking block to AIAssist step-detail translation", async () => {
+  const v233Src = readWeb("js", "v233.js");
+  const initSrc = readWeb("js", "init.js");
+  const indexHtml = readWeb("index.html");
+  const swSrc = readWeb("sw.js");
+
+  // 1. Static contract & SW cache parity for v233.js and init.js
+  assert.ok(initSrc.includes("toggleStepDetailBlock(detailsEl)"), "init.js must expose AIAssist.toggleStepDetailBlock");
+  assert.ok(initSrc.includes('hydrateOpenStepDetailsWeb(document.getElementById("btw-status-body"), true)'), "init.js must refresh open /btw drawer on prefs/lang updates");
+  for (const assetPath of ["/js/v233.js", "/js/init.js"]) {
+    const htmlVer = (indexHtml.match(new RegExp(`${assetPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\?v=(\\d+)`)) || [])[1];
+    assert.ok(htmlVer && swSrc.includes(`${assetPath}?v=${htmlVer}`), `sw.js must match index.html version for ${assetPath}?v=${htmlVer}`);
+  }
+
+  // 2. Runtime behavior of openBtwStatusDrawer: translated title + thinking toggle/pill delegation
+  const hydrateCalls = [];
+  const toggleCalls = [];
+  const listeners = new Map();
+  const thinkBody = { dataset: {} };
+  const thinkDetails = {
+    open: false,
+    querySelector: (sel) => (sel === ":scope > .desktop-thinking-body" ? thinkBody : null),
+    addEventListener: (ev, fn) => { listeners.set(ev, fn); },
+  };
+  const hdrTitle = {
+    textContent: "",
+    attrs: new Map(),
+    setAttribute(k, v) { this.attrs.set(k, String(v)); },
+    removeAttribute(k) { this.attrs.delete(k); },
+  };
+  const bodyEl = {
+    innerHTML: "",
+    querySelector: (sel) => (sel === "details.desktop-thinking-row" ? thinkDetails : null),
+  };
+  const overlay = {
+    id: "btw-status-overlay",
+    className: "ios-sheet-overlay hidden",
+    classList: {
+      hidden: true,
+      remove(c) { if (c === "hidden") this.hidden = false; },
+      add(c) { if (c === "hidden") this.hidden = true; },
+      contains(c) { return c === "hidden" ? this.hidden : false; },
+    },
+    setAttribute() {},
+    addEventListener() {},
+    querySelector: (sel) => {
+      if (sel === ".sheet-title") return hdrTitle;
+      if (sel === "#btw-status-body") return bodyEl;
+      return null;
+    },
+  };
+
+  const ctx = {
+    window: {
+      addEventListener: () => {},
+      matchMedia: () => ({ matches: false, addEventListener: () => {} }),
+      AIAssist: {
+        hydrateOpenStepDetails: (root, force) => hydrateCalls.push({ root, force }),
+        toggleStepDetailBlock: (el) => toggleCalls.push(el),
+      },
+    },
+    document: {
+      readyState: "complete",
+      body: { appendChild: () => {} },
+      documentElement: { setAttribute() {}, removeAttribute() {} },
+      addEventListener: () => {},
+      getElementById: (id) => (id === "btw-status-overlay" ? overlay : null),
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: () => overlay,
+    },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        title: "解释 OAuth2 PKCE 流程",
+        forkTurnNumber: 2,
+        isRunning: false,
+        thinking: "Checking PKCE code verifier and challenge flow.",
+        answer: "PKCE binds the authorization code to a client secret verifier.",
+      }),
+    }),
+    renderMarkdown: (md) => `<p>${md}</p>`,
+    URL,
+    Map,
+    Set,
+    RegExp,
+    Number,
+    String,
+    Array,
+    Object,
+    encodeURIComponent,
+    decodeURIComponent,
+    console,
+  };
+  const instrumented = v233Src.replace("window.V233 = {", "window.__testOpenBtwStatusDrawer = openBtwStatusDrawer; window.V233 = {");
+  vm.runInNewContext(instrumented, ctx, { filename: "web/js/v233.js#side-question-223" });
+
+  await ctx.window.__testOpenBtwStatusDrawer("side-cid-223");
+  assert.equal(hdrTitle.textContent, "解释 OAuth2 PKCE 流程");
+  assert.equal(hdrTitle.attrs.get("data-i18n-skip"), "1");
+  assert.equal(thinkBody.dataset.rawText, "Checking PKCE code verifier and challenge flow.");
+  assert.ok(bodyEl.innerHTML.includes('class="desktop-thinking-row"'));
+  assert.ok(bodyEl.innerHTML.includes('class="desktop-thinking-body compact-markdown-body" data-i18n-skip="1"'));
+
+  // Expanding <details> invokes AIAssist.hydrateOpenStepDetails(bodyEl, false)
+  thinkDetails.open = true;
+  listeners.get("toggle")?.();
+  assert.equal(hydrateCalls.length, 1);
+  assert.equal(hydrateCalls[0].root, bodyEl);
+  assert.equal(hydrateCalls[0].force, false);
+
+  // Clicking .step-tr-pill delegates to AIAssist.toggleStepDetailBlock(thinkDetails)
+  let prevented = false;
+  let stopped = false;
+  listeners.get("click")?.({
+    target: { closest: (sel) => (sel === ".step-tr-pill" ? {} : null) },
+    preventDefault: () => { prevented = true; },
+    stopPropagation: () => { stopped = true; },
+  });
+  assert.equal(prevented, true);
+  assert.equal(stopped, true);
+  assert.deepEqual(toggleCalls, [thinkDetails]);
 });

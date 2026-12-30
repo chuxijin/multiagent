@@ -750,7 +750,7 @@ test("all 19 Web i18n JSON packs have zero duplicate keys, 100% parity, synced .
   assert.equal(I18n.t("Token 历史看板"), "Historia tokenów");
   assert.equal(I18n.t("发送测试推送"), "Wyślij test push");
   assert.equal(I18n.t("搜索会话或工作区..."), "Szukaj czatów i projektów…");
-  assert.equal(I18n.t("智能自动 (沙箱)"), "Auto (piaskownica)");
+  assert.equal(I18n.t("智能自动 (沙箱)"), "Inteligentny auto (sandbox)");
   assert.equal(I18n.t("跟随网关默认"), "Domyślny (Gateway)");
   assert.equal(I18n.t("跟随翻译通道"), "Jak silnik tłumaczeń");
   assert.equal(I18n.t("来自 MacBook 的草稿更新"), "Aktualizacja szkicu z: MacBook");
@@ -784,7 +784,7 @@ test("all 19 Web i18n JSON packs have zero duplicate keys, 100% parity, synced .
   assert.equal(I18n.t("Token 历史看板"), "Історія токенів");
   assert.equal(I18n.t("发送测试推送"), "Тестовий push");
   assert.equal(I18n.t("搜索会话或工作区..."), "Пошук чатів або просторів...");
-  assert.equal(I18n.t("智能自动 (沙箱)"), "Авто (пісочниця)");
+  assert.equal(I18n.t("智能自动 (沙箱)"), "Розумне авто (пісочниця)");
   assert.equal(I18n.t("跟随网关默认"), "Типово (Gateway)");
   assert.equal(I18n.t("跟随翻译通道"), "Як перекладач");
   assert.equal(I18n.t("来自 MacBook 的草稿更新"), "Оновлення чернетки з MacBook");
@@ -1236,10 +1236,12 @@ test("post-v1.3.7 20-language localization, Guest Share RTL/i18n, Token Poster c
   assert.ok(shareGuestSrc.includes('tr("审批协作")'), "share_guest.js must localize 审批协作");
   assert.ok(shareGuestSrc.includes('tr("已撤销")'), "share_guest.js must localize 已撤销");
 
-  // 3. guest_share_host.js fixes Turbo/Auto concatenation, navbar offset, languagechange listener
+  // 3. guest_share_host.js fixes Turbo/Auto concatenation, navbar offset, languagechange listener, inline perm menu trigger
   assert.ok(guestHostSrc.includes('"⚡ " + tr("Turbo 协作")'), "guest_share_host.js must not concatenate Turbo without space");
   assert.ok(guestHostSrc.includes('var(--navbar-height'), "guest_share_host.js share bar must offset below navbar");
   assert.ok(guestHostSrc.includes('mgy:languagechange'), "guest_share_host.js must re-render share bar on language switch");
+  assert.ok(guestHostSrc.includes('mgy-share-seg-caret'), "guest_share_host.js must show caret affordance on active collaborate pill");
+  assert.ok(guestHostSrc.includes('"below-left"'), "guest_share_host.js must anchor inline permission menu below-left");
 
   // 4. share_card.js handles Hebrew plural, Arabic tanwin before alef, and RTL ctx.direction
   assert.ok(shareCardSrc.includes("hebrewPlural"), "share_card.js must handle Hebrew dual/plural active days");
@@ -1251,6 +1253,11 @@ test("post-v1.3.7 20-language localization, Guest Share RTL/i18n, Token Poster c
     "从此分享",
     "从此处分享对话",
     "仅对外展示第 %d 轮及后续内容",
+    "30 分钟",
+    "1 小时",
+    "2 小时 · 默认",
+    "6 小时",
+    "本会话工具与终端操作将强制推到你的 App 确认；分享期间可点击顶部「审批协作」调整权限，或切「仅围观」「撤销」。",
     "审批协作",
     "Turbo 协作",
     "Auto 协作",
@@ -1286,4 +1293,108 @@ test("post-v1.3.7 20-language localization, Guest Share RTL/i18n, Token Poster c
   assert.equal(readPackJson("ko").dict["语音音色"], "음성");
   assert.ok(rtlCss.includes('html[dir="rtl"] select.ai-engine-input'), "style.css must restore RTL direction for localized select.ai-engine-input");
   assert.ok(rtlCss.includes("inset-inline-end: 0;"), "voice-name-popover must use logical inset-inline-end");
+});
+
+test("post-v1.3.9 20-locale visual/RTL/i18n audit regressions: missing keys, plurals, warmup crash/contrast, Bidi isolation, and responsive layouts", () => {
+  const newKeys = [
+    "冷却中",
+    "缩小字号",
+    "放大字号",
+    "扫描失败：",
+    "创建终端失败",
+    "关闭终端失败",
+    "1 次",
+    "2 次",
+    "3 次",
+  ];
+  for (const lang of PACK_LANGS) {
+    const pack = readPackJson(lang);
+    for (const k of newKeys) {
+      const v = pack.dict[k];
+      assert.equal(typeof v, "string", `${lang}.json must define ${k}`);
+      assert.notEqual(v.trim(), "", `${lang}.json[${k}] must not be empty`);
+      if (lang !== "zh-Hant" && lang !== "ja") {
+        assert.equal(/[\u4e00-\u9fff]/.test(v), false, `${lang}.json[${k}] must not leak CJK: ${v}`);
+      }
+    }
+  }
+
+  // Pluralized daily cap chips & linguistic consistency fixes
+  assert.deepEqual([readPackJson("ru").dict["1 次"], readPackJson("ru").dict["2 次"], readPackJson("ru").dict["3 次"]], ["1 раз", "2 раза", "3 раза"]);
+  assert.deepEqual([readPackJson("uk").dict["1 次"], readPackJson("uk").dict["2 次"], readPackJson("uk").dict["3 次"]], ["1 раз", "2 рази", "3 рази"]);
+  assert.deepEqual([readPackJson("ar").dict["1 次"], readPackJson("ar").dict["2 次"], readPackJson("ar").dict["3 次"]], ["مرة", "مرتان", "3 مرات"]);
+  assert.deepEqual([readPackJson("en").dict["1 次"], readPackJson("en").dict["2 次"], readPackJson("en").dict["3 次"]], ["1×", "2×", "3×"]);
+  assert.equal(readPackJson("zh-Hant").dict["撤销"], "撤銷");
+  assert.equal(readPackJson("pt-BR").dict["已归档"], "Arquivadas");
+  assert.equal(readPackJson("uk").dict["周额度偏低"], "Мало на тиждень");
+  assert.ok(!readPackJson("de").dict["实时预览 · 当前设备气泡行宽"].includes("Blasenbreite"), "de.json must use Chatblasen-Breite, not Blasenbreite");
+  assert.ok(!readPackJson("ru").dict["实时预览 · 当前设备气泡行宽"].includes("пузыре"), "ru.json must avoid literal пузыре calque");
+  assert.equal(readPackJson("ar").dict["分支标签"], "شارة الفرع");
+
+  // RTL Bidi LRI/PDI isolation for ≤5% and trailing-paren English model names in ar & he
+  for (const rtlLang of ["ar", "he"]) {
+    const d = readPackJson(rtlLang).dict;
+    assert.ok(d["安全护栏：周额度 ≤5% 或任务运行中自动跳过"].includes("\u2066≤5%\u2069"), `${rtlLang}.json must isolate ≤5% with LRI/PDI`);
+    assert.ok(d["轻量模型：Gemini 4 Hydrogen (Low) · 精准命中 5h 池"].includes("\u2066Gemini 4 Hydrogen (Low)\u2069"), `${rtlLang}.json must isolate Gemini 4 Hydrogen (Low) with LRI/PDI`);
+    assert.ok(d["占用 < 70% 时隐藏顶栏胶囊，≥ 70% 自动恢复预警"].includes("\u2066≥ 70%\u2069"), `${rtlLang}.json must isolate ≥ 70% with LRI/PDI`);
+  }
+
+  // Quota warmup P0 crash fix (`data.current_account`, never undefined `currentAcc`), daily cap wiring, and dark-mode contrast fix
+  const cockpitSrc = readBundledAsset(path.join(__dirname, "js", "cockpit.js"));
+  assert.equal(/\bcurrentAcc\b/.test(cockpitSrc), false, "cockpit.js must not reference undefined currentAcc");
+  assert.ok(cockpitSrc.includes("data.current_account?.subscription_tier"), "renderQuotaSheet must read data.current_account?.subscription_tier");
+  assert.ok(cockpitSrc.includes("tr(`${n} 次`)"), "quota warmup daily cap chips must localize `${n} 次`");
+
+  const cssSrc = readBundledAsset(path.join(__dirname, "style.css"));
+  assert.equal(cssSrc.includes("--ios-system-background"), false, "style.css must not use nonexistent --ios-system-background token");
+  assert.ok(cssSrc.includes(".alert-auto-compact-head"), "style.css must style responsive Auto-Compact alert row header");
+
+  const indexHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
+  assert.ok(indexHtml.includes('id="btn-font-scale-dec"') && indexHtml.includes('data-i18n-aria="缩小字号"'), "index.html must localize decrease font size aria-label");
+  assert.ok(indexHtml.includes('id="btn-font-scale-inc"') && indexHtml.includes('data-i18n-aria="放大字号"'), "index.html must localize increase font size aria-label");
+});
+
+test("issue #270 20-locale permission labels: Follow Global cue, Turbo anchor, cross-platform parity, and CLI sandbox awareness", () => {
+  const bareGlobalRe = /^(Global|Globale|Globalny|Глобально)\s*\(%s\)$/i;
+  for (const lang of PACK_LANGS) {
+    const d = readPackJson(lang).dict;
+    const follow = d["跟随全局默认 (%s)"];
+    assert.equal(typeof follow, "string", `${lang}: missing 跟随全局默认 (%s)`);
+    assert.ok(follow.includes("%s"), `${lang}: 跟随全局默认 (%s) must preserve %s placeholder`);
+    assert.equal(bareGlobalRe.test(follow.trim()), false, `${lang}: must include Follow/Inherit cue, not bare ${follow}`);
+
+    const turbo = d["Turbo 全自动 (无沙箱)"];
+    assert.equal(typeof turbo, "string", `${lang}: missing Turbo 全自动 (无沙箱)`);
+    assert.ok(turbo.includes("Turbo"), `${lang}: Turbo label must include Turbo anchor: ${turbo}`);
+    assert.equal(d["全自动 (无沙箱)"], turbo, `${lang}: legacy 全自动 (无沙箱) alias must match Turbo 全自动 (无沙箱)`);
+
+    for (const k of ["请求审批", "请求审批 (沙箱)", "智能自动", "智能自动 (沙箱)"]) {
+      assert.equal(typeof d[k], "string", `${lang}: missing ${k}`);
+      assert.notEqual(d[k].trim(), "", `${lang}: empty ${k}`);
+    }
+  }
+
+  assert.equal(readPackJson("de").dict["跟随全局默认 (%s)"], "Global folgen (%s)");
+  assert.equal(readPackJson("de").dict["智能自动 (沙箱)"], "Smart Auto (Sandbox)");
+  assert.equal(readPackJson("de").dict["Turbo 全自动 (无沙箱)"], "Turbo (ohne Sandbox)");
+  assert.equal(readPackJson("en").dict["Turbo 全自动 (无沙箱)"], "Turbo (No Sandbox)");
+  assert.equal(readPackJson("ru").dict["Turbo 全自动 (无沙箱)"], "Turbo (без песочницы)");
+  assert.equal(readPackJson("it").dict["Turbo 全自动 (无沙箱)"], "Turbo (Senza sandbox)");
+
+  // Cross-platform parity: verify Android assets/i18n/<lang>.json and iOS Localizable.xcstrings match Web exactly
+  const iosCatalog = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "ios", "Multigravity", "Localizable.xcstrings"), "utf8")).strings;
+  for (const lang of PACK_LANGS) {
+    const webDict = readPackJson(lang).dict;
+    const andDict = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "android", "app", "src", "main", "assets", "i18n", `${lang}.json`), "utf8"));
+    for (const k of ["跟随全局默认 (%s)", "请求审批", "请求审批 (沙箱)", "智能自动", "智能自动 (沙箱)", "Turbo 全自动 (无沙箱)"]) {
+      assert.equal(andDict[k], webDict[k], `Android ${lang}[${k}] drifted from Web`);
+      const iosKey = k.replace("%s", "%@");
+      const iosVal = iosCatalog[iosKey]?.localizations?.[lang]?.stringUnit?.value;
+      assert.equal(iosVal, webDict[k].replace("%s", "%@"), `iOS ${lang}[${iosKey}] drifted from Web`);
+    }
+  }
+
+  // CLI unsandboxed awareness in phase3 permissions module
+  const p3Src = fs.readFileSync(path.join(__dirname, "js", "phase3", "01-permissions-tools-board.js"), "utf8");
+  assert.ok(p3Src.includes("showSandboxInPermissionLabels"), "phase3 permissions must respect CLI enableTerminalSandbox=false");
 });

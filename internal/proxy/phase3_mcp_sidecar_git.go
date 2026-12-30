@@ -963,6 +963,24 @@ func (p *Proxy) HandleMcpApp(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+func hasUnsafeSidecarRedirectRest(restPath, rawPath string) bool {
+	if strings.ContainsAny(restPath, "\\\x00\r\n") {
+		return true
+	}
+	for _, seg := range strings.Split(restPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	if rawPath != "" {
+		lowerRaw := strings.ToLower(rawPath)
+		if strings.Contains(lowerRaw, "%2e") || strings.Contains(lowerRaw, "%5c") || strings.Contains(lowerRaw, "%00") {
+			return true
+		}
+	}
+	return false
+}
+
 // HandleSidecarUI reverse-proxies /gateway/sidecar-ui/<sidecarID>/* to the local sidecar web UI port.
 // Supports standalone sidecars ("my-sidecar"), namespaced plugin sidecars ("<plugin>/<folder>"),
 // and port-based canonical redirects ("_port/<port>/*") used by the Desktop Workbench iframe shim.
@@ -984,6 +1002,10 @@ func (p *Proxy) HandleSidecarUI(w http.ResponseWriter, r *http.Request) {
 		if idx := strings.IndexByte(portRest, '/'); idx >= 0 {
 			portStr = portRest[:idx]
 			restPath = portRest[idx+1:]
+		}
+		if hasUnsafeSidecarRedirectRest(restPath, r.URL.RawPath) {
+			http.Error(w, "Invalid sidecar path", http.StatusBadRequest)
+			return
 		}
 		targetPort, err := strconv.Atoi(portStr)
 		if err != nil || targetPort < 1 || targetPort > 65535 {
@@ -1079,36 +1101,13 @@ func (p *Proxy) HandleSidecarUI(w http.ResponseWriter, r *http.Request) {
 		req.URL.RawPath = ""
 		req.URL.RawQuery = clientQuery.Encode()
 
-		// Strip gateway auth, proxy auth, CSRF, and internal gateway headers before forwarding to sidecar.
-		req.Header.Del("Authorization")
-		req.Header.Del("Proxy-Authorization")
-		req.Header.Del("X-Mgy-Hub-Token")
-		req.Header.Del("X-Mgy-Hub-Forwarded")
-		req.Header.Del("X-Mgy-E2EE-Device")
-		req.Header.Del("X-Codeium-Csrf-Token")
-		for k := range req.Header {
-			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "x-mgy-") || strings.HasPrefix(lk, "x-antigravity-") {
-				req.Header.Del(k)
-			}
-		}
+		// Strip gateway auth, forwarding/smuggling headers, and gateway cookies before forwarding to sidecar.
+		stripLoopbackProxySensitiveHeaders(req)
 		// Forward Antigravity's authoritative upstream sidecar token in X-Sidecar-Token so sidecars
 		// expecting preload.js's secureFetch header keep working without exposing the token in
 		// browser URLs or letting a client spoof/clobber it with a stale header.
 		if upstreamTok := upstreamQuery.Get("token"); upstreamTok != "" {
 			req.Header.Set("X-Sidecar-Token", upstreamTok)
-		}
-		// Strip gateway auth & upstream CSRF cookies before forwarding to local sidecar process.
-		if cookies := req.Cookies(); len(cookies) > 0 {
-			req.Header.Del("Cookie")
-			for _, c := range cookies {
-				lowerName := strings.ToLower(strings.TrimSpace(c.Name))
-				if lowerName == "csrftoken" || lowerName == "csrf_token" ||
-					strings.HasPrefix(lowerName, "agy_") || strings.HasPrefix(lowerName, "mgy_") {
-					continue
-				}
-				req.AddCookie(c)
-			}
 		}
 		// Rewrite browser Origin/Referer to the local sidecar origin (gateway AuthMiddleware has
 		// already enforced same-origin CSRF checks) so loopback-strict sidecars accept remote requests.
@@ -1756,16 +1755,16 @@ func (p *Proxy) HandleAutomationCreateDelete(w http.ResponseWriter, r *http.Requ
 			ReuseConversation *bool  `json:"reuseConversation"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 256*1024)).Decode(&req); err != nil {
-			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.gateway_self_update.invalid_request_body"))
+			writeCodedRPCError(w, http.StatusBadRequest, "invalid_request", i18n.CatFor(uiLang, "proxy.gateway_self_update.invalid_request_body"))
 			return
 		}
 		cronExpr := strings.TrimSpace(firstNonEmpty(req.Cron, req.Schedule))
 		if cronExpr == "" || strings.TrimSpace(req.Prompt) == "" {
-			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.cron_expression_and_prompt_are_requi"))
+			writeCodedRPCError(w, http.StatusBadRequest, "invalid_request", i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.cron_expression_and_prompt_are_requi"))
 			return
 		}
 		if err := validateAutomationCronExpr(cronExpr); err != nil {
-			writeRPCError(w, http.StatusBadRequest, err.Error())
+			writeCodedRPCError(w, http.StatusBadRequest, "cron_malformed", err.Error())
 			return
 		}
 		sid := sanitizeFileSlug(firstNonEmpty(req.ID, req.Name))
@@ -1774,6 +1773,9 @@ func (p *Proxy) HandleAutomationCreateDelete(w http.ResponseWriter, r *http.Requ
 		}
 		if !strings.Contains(sid, "schedule") {
 			sid = "schedule-" + sid
+		}
+		if !isSafeSidecarID(sid) {
+			sid = fmt.Sprintf("schedule-%d", time.Now().Unix()%100000)
 		}
 		enabled := true
 		if req.Enabled != nil {
@@ -1821,7 +1823,16 @@ func (p *Proxy) HandleAutomationCreateDelete(w http.ResponseWriter, r *http.Requ
 
 		if !createdUpstream {
 			targetDir := filepath.Join(sidecarsDir, sid)
-			if err := os.MkdirAll(targetDir, 0o755); err != nil {
+			sidecarPath := filepath.Join(targetDir, "sidecar.json")
+			if err := ensureNoSymlinkBelowAnchor(sidecarsDir, targetDir); err != nil {
+				writeCodedRPCError(w, http.StatusForbidden, "invalid_sidecar_path", i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.invalid_sidecarid"))
+				return
+			}
+			if err := ensureNotSymlinkTarget(sidecarPath); err != nil {
+				writeCodedRPCError(w, http.StatusForbidden, "invalid_sidecar_path", i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.invalid_sidecarid"))
+				return
+			}
+			if err := os.MkdirAll(targetDir, 0o700); err != nil {
 				writeRPCError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -1833,7 +1844,7 @@ func (p *Proxy) HandleAutomationCreateDelete(w http.ResponseWriter, r *http.Requ
 				"description":    strings.TrimSpace(req.Description),
 			}
 			raw, _ := json.MarshalIndent(sidecarCfg, "", "  ")
-			if err := writeFileAtomic(filepath.Join(targetDir, "sidecar.json"), append(raw, '\n'), 0o644); err != nil {
+			if err := writeFileAtomic(sidecarPath, append(raw, '\n'), 0o600); err != nil {
 				writeRPCError(w, http.StatusInternalServerError, err.Error())
 				return
 			}
@@ -1853,16 +1864,16 @@ func (p *Proxy) HandleAutomationCreateDelete(w http.ResponseWriter, r *http.Requ
 			Name      string `json:"name"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&req); err != nil {
-			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.gateway_self_update.invalid_request_body"))
+			writeCodedRPCError(w, http.StatusBadRequest, "invalid_request", i18n.CatFor(uiLang, "proxy.gateway_self_update.invalid_request_body"))
 			return
 		}
 		reqID := strings.TrimSpace(firstNonEmpty(req.SidecarID, req.Name))
 		if reqID == "" {
-			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.missing_sidecarid"))
+			writeCodedRPCError(w, http.StatusBadRequest, "sidecar_id_required", i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.missing_sidecarid"))
 			return
 		}
 		if !isSafeSidecarID(reqID) {
-			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.invalid_sidecarid"))
+			writeCodedRPCError(w, http.StatusBadRequest, "invalid_sidecar_id", i18n.CatFor(uiLang, "proxy.phase3_mcp_sidecar_git.invalid_sidecarid"))
 			return
 		}
 
@@ -1879,7 +1890,10 @@ func (p *Proxy) HandleAutomationCreateDelete(w http.ResponseWriter, r *http.Requ
 			}
 		}
 		if !deletedUpstream {
-			_ = os.RemoveAll(filepath.Join(sidecarsDir, reqID))
+			targetDir := filepath.Join(sidecarsDir, reqID)
+			if err := ensureNoSymlinkBelowAnchor(sidecarsDir, targetDir); err == nil {
+				_ = os.RemoveAll(targetDir)
+			}
 			_ = removeLocalSidecarFromConfig(reqID)
 		}
 		writeJSONStatus(w, http.StatusOK, map[string]interface{}{"ok": true, "sidecarId": reqID})
@@ -1983,7 +1997,7 @@ func (p *Proxy) HandleGitExtra(w http.ResponseWriter, r *http.Request) {
 			args = []string{"-C", repoRoot, "switch", "--", branch}
 		}
 		cmd := procutil.HideWindow(exec.CommandContext(ctx, "git", args...))
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "LC_ALL=C")
 		outBuf := &limitedBuffer{max: gitMaxOutput}
 		cmd.Stdout = outBuf
 		cmd.Stderr = outBuf
@@ -2033,7 +2047,7 @@ func (p *Proxy) HandleGitExtra(w http.ResponseWriter, r *http.Request) {
 
 func gitListBranches(ctx context.Context, repoRoot string) ([]string, string, error) {
 	cmd := procutil.HideWindow(exec.CommandContext(ctx, "git", "-C", repoRoot, "branch", "--format=%(HEAD)|%(refname:short)"))
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "LC_ALL=C")
 	outBuf := &limitedBuffer{max: 1 << 20}
 	cmd.Stdout = outBuf
 	if err := cmd.Run(); err != nil {
@@ -2164,7 +2178,7 @@ func gitPathsExistInHead(ctx context.Context, realRoot string, relPaths []string
 	}
 	args := append([]string{"-C", realRoot, "ls-tree", "-z", "-r", "--name-only", "HEAD", "--"}, relPaths...)
 	cmd := procutil.HideWindow(exec.CommandContext(ctx, "git", args...))
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "LC_ALL=C")
 	outBuf := &limitedBuffer{max: 4 << 20}
 	cmd.Stdout = outBuf
 	if err := cmd.Run(); err != nil {
@@ -2188,7 +2202,7 @@ func gitDiscardPaths(ctx context.Context, repoRoot string, paths []string) error
 
 	// Parse porcelain -z status (preserving exact filenames and R/C origPath pairs).
 	stCmd := procutil.HideWindow(exec.CommandContext(ctx, "git", "-C", realRoot, "status", "--porcelain=v1", "-uall", "-z"))
-	stCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+	stCmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "LC_ALL=C")
 	stBuf := &limitedBuffer{max: 4 << 20}
 	stCmd.Stdout = stBuf
 	stErr := stCmd.Run()
@@ -2325,7 +2339,7 @@ func gitDiscardPaths(ctx context.Context, repoRoot string, paths []string) error
 			rmArgs = append(rmArgs, item.rel)
 		}
 		cmd := procutil.HideWindow(exec.CommandContext(ctx, "git", rmArgs...))
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "LC_ALL=C")
 		outBuf := &limitedBuffer{max: gitMaxOutput}
 		cmd.Stdout = outBuf
 		cmd.Stderr = outBuf
@@ -2343,7 +2357,7 @@ func gitDiscardPaths(ctx context.Context, repoRoot string, paths []string) error
 	if len(restoreFromHead) > 0 {
 		args := append([]string{"-C", realRoot, "checkout", "HEAD", "--"}, restoreFromHead...)
 		cmd := procutil.HideWindow(exec.CommandContext(ctx, "git", args...))
-		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C")
+		cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_OPTIONAL_LOCKS=0", "GIT_LITERAL_PATHSPECS=1", "LC_ALL=C")
 		outBuf := &limitedBuffer{max: gitMaxOutput}
 		cmd.Stdout = outBuf
 		cmd.Stderr = outBuf

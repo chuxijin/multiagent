@@ -124,7 +124,7 @@ enum NavigationPopWorkaround {
     }
 
     @MainActor
-    private static func hasActivePortraitVerticalBarSafeAreaInset(in window: UIWindow? = nil) -> Bool {
+    internal static func hasActivePortraitVerticalBarSafeAreaInset(in window: UIWindow? = nil) -> Bool {
         guard #available(iOS 27.1, *) else { return false }
         guard let targetWindow = window ?? activeKeyWindow() else { return false }
         // In portrait, regular iPhones/iPads have zero horizontal safe-area insets;
@@ -1199,6 +1199,18 @@ struct SwipeBackEnabler: UIViewRepresentable {
                     }
                 }
             }
+            let gestureKind: String
+            if gestureRecognizer === duoSafePanGesture {
+                gestureKind = "duoSafe"
+            } else if isContentPop(gestureRecognizer) {
+                gestureKind = "contentPop"
+            } else {
+                gestureKind = "edgePop"
+            }
+            DiagnosticLogStore.shared.record(
+                tag: "Nav",
+                message: "interactivePop began kind=\(gestureKind) depth=\(nav.viewControllers.count)"
+            )
             return true
         }
         

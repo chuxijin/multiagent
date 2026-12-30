@@ -136,19 +136,31 @@ import kotlinx.serialization.json.put
 
 
 @Composable
-internal fun HomeListSubpageContent(prefs: PreferencesManager) {
+internal fun HomeListSubpageContent(
+    prefs: PreferencesManager,
+    onOpenQuickNewChatTarget: () -> Unit = {}
+) {
     val colors = AntigravityTheme.colors
     val haptic = rememberHaptic()
-    val groupConversationsByWorkspace by prefs.groupConversationsByWorkspaceFlow.collectAsState()
+    val conversationGroupBy by prefs.conversationGroupByFlow.collectAsState()
+    val sortProjectFoldersByRecentActivity by prefs.sortProjectFoldersByRecentActivityFlow.collectAsState()
     val showHomeStatusFilterBar by prefs.showHomeStatusFilterBarFlow.collectAsState()
     val showConversationBranchBadge by prefs.showConversationBranchBadgeFlow.collectAsState()
+    val cardIconWorkspaceFilterEnabled by prefs.cardIconWorkspaceFilterEnabledFlow.collectAsState()
     val weeklyPaceCursor by prefs.weeklyPaceCursorFlow.collectAsState()
     val showActiveHostAsHomeTitle by prefs.showActiveHostAsHomeTitleFlow.collectAsState()
-    val isDemoMode by prefs.isDemoModeFlow.collectAsState()
-    val gwStore = remember { com.antigravity.mobile.data.service.GatewayProfileStore.sharedOrNull() }
-    val emptyProfiles = remember { kotlinx.coroutines.flow.MutableStateFlow<List<com.antigravity.mobile.data.model.GatewayProfile>>(emptyList()) }
-    val gwProfiles by (gwStore?.profilesFlow ?: emptyProfiles).collectAsState()
-    val isMultiHost = prefs.isPaired() && !isDemoMode && gwProfiles.size > 1
+    val showFloatingQuickNewChatButton by prefs.showFloatingQuickNewChatButtonFlow.collectAsState()
+    val quickNewChatTargetVersion by prefs.quickNewChatTargetVersionFlow.collectAsState()
+    val cachedProjects = remember(quickNewChatTargetVersion) {
+        prefs.cachedProjectsJson?.let { raw ->
+            runCatching {
+                com.antigravity.mobile.data.service.JsonConfig.instance.decodeFromString<List<com.antigravity.mobile.data.model.ProjectItem>>(raw)
+            }.getOrNull()
+        }.orEmpty()
+    }
+    val quickNewTargetSummary = remember(quickNewChatTargetVersion, cachedProjects) {
+        prefs.quickNewChatTargetSummary(cachedProjects)
+    }
 
     Column(
         modifier = Modifier
@@ -166,23 +178,21 @@ internal fun HomeListSubpageContent(prefs: PreferencesManager) {
                     .background(colors.surface)
                     .border(0.5.dp, colors.border, RoundedCornerShape(12.dp))
             ) {
-                if (isMultiHost) {
-                    CompactSubpageToggleRow(
-                        title = "首页大标题显示当前主机名".loc,
-                        subtitle = "开启后，首页顶部大标题将直接显示当前活跃主机名称；仅保留 1 台主机时自动恢复为 Multigravity。".loc,
-                        checked = showActiveHostAsHomeTitle,
-                        enabled = true,
-                        onCheckedChange = {
-                            haptic.light()
-                            prefs.showActiveHostAsHomeTitle = it
-                        }
-                    )
-                    HorizontalDivider(
-                        color = colors.separator.copy(alpha = 0.35f),
-                        thickness = 0.5.dp,
-                        modifier = Modifier.padding(start = 16.dp)
-                    )
-                }
+                CompactSubpageToggleRow(
+                    title = "首页大标题显示当前主机名".loc,
+                    subtitle = "开启后，首页顶部大标题将直接显示当前主机名称；关闭则显示 Multigravity。".loc,
+                    checked = showActiveHostAsHomeTitle,
+                    enabled = true,
+                    onCheckedChange = {
+                        haptic.light()
+                        prefs.showActiveHostAsHomeTitle = it
+                    }
+                )
+                HorizontalDivider(
+                    color = colors.separator.copy(alpha = 0.35f),
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(start = 16.dp)
+                )
                 CompactSubpageToggleRow(
                     title = "配额条匀速刻度针".loc,
                     subtitle = "在首页与配额条上显示时间均速基准刻度针".loc,
@@ -198,7 +208,7 @@ internal fun HomeListSubpageContent(prefs: PreferencesManager) {
 
         SettingsSection(
             title = "列表展示".loc,
-            footer = "在首页长按配额条，也可快速开关「列表分组」「状态筛选」与「分支标签」。".loc
+            footer = "在首页点击搜索框左侧按钮，也可快速开关「列表分组」「状态筛选」「分支标签」「项目聚合」或查看「已归档」。".loc
         ) {
             Column(
                 modifier = Modifier
@@ -207,16 +217,113 @@ internal fun HomeListSubpageContent(prefs: PreferencesManager) {
                     .background(colors.surface)
                     .border(0.5.dp, colors.border, RoundedCornerShape(12.dp))
             ) {
-                CompactSubpageToggleRow(
-                    title = "列表分组".loc,
-                    subtitle = "按工作区折叠分组，启用顶部工具胶囊、左侧工作区抽屉与长按拖动排序".loc,
-                    checked = groupConversationsByWorkspace,
-                    enabled = true,
-                    onCheckedChange = {
-                        haptic.light()
-                        prefs.groupConversationsByWorkspace = it
+                var groupByMenuExpanded by remember { mutableStateOf(false) }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable {
+                            haptic.light()
+                            groupByMenuExpanded = true
+                        }
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "列表分组".loc,
+                            color = colors.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "按项目、Repo、环境或状态折叠分组，支持顶部工具胶囊与左侧快速抽屉".loc,
+                            color = colors.textSecondary,
+                            fontSize = 12.5.sp,
+                            lineHeight = 16.5.sp
+                        )
                     }
-                )
+                    Box {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(colors.textPrimary.copy(alpha = if (colors.isDark) 0.08f else 0.05f))
+                                .padding(horizontal = 9.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = conversationGroupBy.displayName,
+                                color = if (conversationGroupBy == com.antigravity.mobile.data.service.ConversationGroupBy.NONE) {
+                                    colors.textSecondary
+                                } else {
+                                    colors.accentIndigo
+                                },
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowDown,
+                                contentDescription = null,
+                                tint = colors.textSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = groupByMenuExpanded,
+                            onDismissRequest = { groupByMenuExpanded = false },
+                            containerColor = colors.surface
+                        ) {
+                            com.antigravity.mobile.data.service.ConversationGroupBy.entries.forEach { mode ->
+                                val selected = conversationGroupBy == mode
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = mode.displayName,
+                                            color = if (selected) colors.accentIndigo else colors.textPrimary,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            fontSize = 14.sp
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (selected) Icons.Default.Check else groupByIcon(mode),
+                                            contentDescription = null,
+                                            tint = if (selected) colors.accentIndigo else colors.textSecondary,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        haptic.light()
+                                        groupByMenuExpanded = false
+                                        prefs.conversationGroupBy = mode
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+                if (conversationGroupBy == com.antigravity.mobile.data.service.ConversationGroupBy.PROJECT) {
+                    HorizontalDivider(
+                        color = colors.separator.copy(alpha = 0.35f),
+                        thickness = 0.5.dp,
+                        modifier = Modifier.padding(start = 16.dp)
+                    )
+                    CompactSubpageToggleRow(
+                        title = "项目按最近活动排序".loc,
+                        subtitle = "按项目分组且选择「最近活动」排序时，允许解除项目顺序锁定并按最近活动动态排序".loc,
+                        checked = sortProjectFoldersByRecentActivity,
+                        enabled = true,
+                        onCheckedChange = {
+                            haptic.light()
+                            prefs.sortProjectFoldersByRecentActivity = it
+                        }
+                    )
+                }
                 HorizontalDivider(
                     color = colors.separator.copy(alpha = 0.35f),
                     thickness = 0.5.dp,
@@ -247,6 +354,347 @@ internal fun HomeListSubpageContent(prefs: PreferencesManager) {
                         prefs.showConversationBranchBadge = it
                     }
                 )
+                HorizontalDivider(
+                    color = colors.separator.copy(alpha = 0.35f),
+                    thickness = 0.5.dp,
+                    modifier = Modifier.padding(start = 16.dp)
+                )
+                CompactSubpageToggleRow(
+                    title = "项目聚合".loc,
+                    subtitle = "开启后轻点卡片左下角项目图标可一键聚合筛选该项目的所有会话；关闭可避免打开对话时误触".loc,
+                    checked = cardIconWorkspaceFilterEnabled,
+                    enabled = true,
+                    onCheckedChange = {
+                        haptic.light()
+                        prefs.cardIconWorkspaceFilterEnabled = it
+                    }
+                )
+            }
+        }
+
+        SettingsSection(
+            title = "快捷新建会话".loc,
+            footer = "开启后将在首页右侧偏下拇指区显示悬浮「+」按钮：轻点直达默认目标，原地按住滑选其他工作区，直接拖动可自由调整高度与左右吸边并自动记住。".loc
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.border, RoundedCornerShape(12.dp))
+            ) {
+                CompactSubpageToggleRow(
+                    title = "悬浮快捷新建按钮".loc,
+                    subtitle = "单手直达新建，支持自由拖动调整位置并吸边记住".loc,
+                    checked = showFloatingQuickNewChatButton,
+                    enabled = true,
+                    onCheckedChange = {
+                        haptic.light()
+                        prefs.showFloatingQuickNewChatButton = it
+                    }
+                )
+                if (showFloatingQuickNewChatButton) {
+                    HorizontalDivider(
+                        color = colors.separator.copy(alpha = 0.35f),
+                        thickness = 0.5.dp,
+                        modifier = Modifier.padding(start = 16.dp)
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                haptic.light()
+                                onOpenQuickNewChatTarget()
+                            }
+                            .padding(horizontal = 16.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "默认新建目标".loc,
+                            color = colors.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Text(
+                            text = quickNewTargetSummary,
+                            color = colors.textSecondary,
+                            fontSize = 13.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = 180.dp)
+                        )
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.NavigateNext,
+                            contentDescription = null,
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(16.dp))
+    }
+}
+
+@Composable
+internal fun QuickNewChatTargetSubpageContent(prefs: PreferencesManager) {
+    val colors = AntigravityTheme.colors
+    val haptic = rememberHaptic()
+    val scope = rememberCoroutineScope()
+    val targetMode by prefs.quickNewChatTargetModeFlow.collectAsState()
+    val targetVersion by prefs.quickNewChatTargetVersionFlow.collectAsState()
+    var projects by remember {
+        val cached = prefs.cachedProjectsJson?.let { raw ->
+            runCatching {
+                com.antigravity.mobile.data.service.JsonConfig.instance.decodeFromString<List<com.antigravity.mobile.data.model.ProjectItem>>(raw)
+            }.getOrNull()
+        }.orEmpty()
+        mutableStateOf(cached)
+    }
+    var isLoading by remember { mutableStateOf(false) }
+
+    fun refreshProjects() {
+        if (isLoading) return
+        scope.launch {
+            isLoading = true
+            try {
+                val res = ApiClient.defaultInstance?.fetchProjects()
+                val fetched = res?.getOrNull()
+                if (!fetched.isNullOrEmpty()) {
+                    projects = fetched
+                    runCatching {
+                        prefs.cachedProjectsJson = com.antigravity.mobile.data.service.JsonConfig.instance.encodeToString(
+                            kotlinx.serialization.builtins.ListSerializer(com.antigravity.mobile.data.model.ProjectItem.serializer()),
+                            fetched
+                        )
+                    }
+                }
+            } finally {
+                isLoading = false
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        refreshProjects()
+    }
+
+    val workspaceProjects = remember(projects) {
+        projects.filter { !it.isPureChat && !it.isCloud && !it.archived }
+    }
+    val resolvedWorkspaceId = remember(targetMode, targetVersion, workspaceProjects) {
+        prefs.selectedQuickNewChatWorkspace(workspaceProjects)?.id
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .navigationBarsPadding(),
+        verticalArrangement = Arrangement.spacedBy(20.dp)
+    ) {
+        SettingsSection(
+            title = "快捷新建方式".loc,
+            footer = "未手动指定工作区时，默认跟随你最近一次新建会话所用的工作区；首次使用自动回退至首个可用工作区。".loc
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.border, RoundedCornerShape(12.dp))
+            ) {
+                val modes = listOf(
+                    Triple(
+                        com.antigravity.mobile.data.service.QuickNewChatTargetMode.LAST_USED,
+                        "记住上次使用的工作区".loc to "自动跟随你最近一次新建会话所用的工作区".loc,
+                        Icons.Default.History to colors.accentBlue
+                    ),
+                    Triple(
+                        com.antigravity.mobile.data.service.QuickNewChatTargetMode.PURE_CHAT,
+                        "纯对话".loc to "跳过工作区，直接发起无项目关联的自由对话".loc,
+                        Icons.Default.Forum to colors.accentIndigo
+                    ),
+                    Triple(
+                        com.antigravity.mobile.data.service.QuickNewChatTargetMode.PICKER,
+                        "每次弹出工作区列表".loc to "轻点时直接打开完整工作区选择页".loc,
+                        Icons.Default.GridView to colors.textSecondary
+                    )
+                )
+                modes.forEachIndexed { idx, (mode, copy, visual) ->
+                    val isSelected = targetMode == mode
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                haptic.light()
+                                prefs.quickNewChatTargetMode = mode
+                            }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = visual.first,
+                            contentDescription = null,
+                            tint = if (isSelected) visual.second else colors.textSecondary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = copy.first,
+                                color = colors.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                text = copy.second,
+                                color = colors.textSecondary,
+                                fontSize = 12.5.sp,
+                                lineHeight = 16.5.sp
+                            )
+                        }
+                        if (isSelected) {
+                            Icon(
+                                imageVector = Icons.Default.Check,
+                                contentDescription = null,
+                                tint = colors.accentIndigo,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                    if (idx < modes.lastIndex) {
+                        HorizontalDivider(
+                            color = colors.separator.copy(alpha = 0.35f),
+                            thickness = 0.5.dp,
+                            modifier = Modifier.padding(start = 46.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        SettingsSection(
+            title = "指定默认工作区".loc,
+            footer = "轻点任意工作区即锁定为默认目标；之后在首页轻点悬浮「+」会直接进入该工作区新开会话。".loc
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(colors.surface)
+                    .border(0.5.dp, colors.border, RoundedCornerShape(12.dp))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (isLoading) "正在拉取工作区列表...".loc else "%d 个工作区".loc(workspaceProjects.size),
+                        color = colors.textSecondary,
+                        fontSize = 12.5.sp
+                    )
+                    TextButton(
+                        onClick = {
+                            haptic.light()
+                            refreshProjects()
+                        },
+                        enabled = !isLoading,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "刷新".loc,
+                            color = colors.accentIndigo,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                HorizontalDivider(
+                    color = colors.separator.copy(alpha = 0.35f),
+                    thickness = 0.5.dp
+                )
+                if (workspaceProjects.isEmpty()) {
+                    Text(
+                        text = if (isLoading) "正在拉取工作区列表...".loc else "暂未获取到工作区，可先返回首页刷新后再试".loc,
+                        color = colors.textSecondary,
+                        fontSize = 13.5.sp,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
+                    )
+                } else {
+                    workspaceProjects.forEachIndexed { idx, project ->
+                        val isSelected = targetMode == com.antigravity.mobile.data.service.QuickNewChatTargetMode.WORKSPACE &&
+                            resolvedWorkspaceId == project.id
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    haptic.light()
+                                    prefs.selectQuickNewChatDefaultWorkspace(project)
+                                }
+                                .padding(horizontal = 16.dp, vertical = 11.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Folder,
+                                contentDescription = null,
+                                tint = if (isSelected) colors.accentIndigo else colors.textSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Column(
+                                modifier = Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Text(
+                                    text = project.displayName,
+                                    color = colors.textPrimary,
+                                    fontSize = 14.5.sp,
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (project.path.isNotBlank()) {
+                                    Text(
+                                        text = project.path,
+                                        color = colors.textSecondary,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = null,
+                                    tint = colors.accentIndigo,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        if (idx < workspaceProjects.lastIndex) {
+                            HorizontalDivider(
+                                color = colors.separator.copy(alpha = 0.35f),
+                                thickness = 0.5.dp,
+                                modifier = Modifier.padding(start = 46.dp)
+                            )
+                        }
+                    }
+                }
             }
         }
 
@@ -735,7 +1183,7 @@ internal fun InputInteractionSubpageContent(prefs: PreferencesManager) {
                     )
                     CompactSubpageToggleRow(
                         title = "独立语音输入按钮".loc,
-                        subtitle = "在输入框左侧显示微信式语音切换键，切换后按住长条零延迟说话；键盘态自动隐藏框内重叠语音入口。".loc,
+                        subtitle = "在输入框左侧显示语音切换键，切换后按住长条零延迟说话，并记住上次的语音/键盘状态；键盘态自动隐藏框内重叠语音入口。".loc,
                         checked = enableWeChatHoldToTalk,
                         enabled = true,
                         onCheckedChange = {
@@ -1586,6 +2034,7 @@ internal fun FilesAndStorageSubpageContent(prefs: PreferencesManager) {
 internal fun AgentPermissionsSubpageContent(
     prefs: PreferencesManager,
     globalPermMode: String,
+    showSandboxLabels: Boolean = true,
     syncError: String?,
     onApplyGlobalMode: (String) -> Unit
 ) {
@@ -1649,22 +2098,30 @@ internal fun AgentPermissionsSubpageContent(
     val options = listOf(
         PermOpt(
             id = "strict",
-            title = "请求审批 (沙箱)".loc,
-            subtitle = t20Perm("命令与关键写入前请求审批（沙箱保护）", "指令與關鍵寫入前請求審批（沙盒保護）", "Request review before running commands or key edits (sandboxed)", "コマンド実行や主要な編集の前に承認を求める（サンドボックス保護）", "Komut çalıştırmadan veya önemli düzenlemelerden önce onay iste (sanal alan)", "Yêu cầu duyệt trước khi chạy lệnh hoặc chỉnh sửa quan trọng (Sandbox)", "명령 실행 또는 주요 편집 전 승인 요청 (샌드박스)", "Solicitar revisão antes de executar comandos ou edições principais (sandbox)", "Запрашивать проверку перед командами и важными правками (песочница)", "Solicitar revisión antes de ejecutar comandos o cambios clave (sandbox)", "Vor Befehlen oder wichtigen Änderungen Prüfung anfordern (Sandbox)", "Demander une validation avant les commandes ou modifications clés (bac à sable)", "Minta persetujuan sebelum menjalankan perintah atau edit penting (sandbox)", "ขออนุมัติก่อนรันคำสั่งหรือแก้ไขสำคัญ (แซนด์บ็อกซ์)", "Richiedi revisione prima di eseguire comandi o modifiche chiave (sandbox)", "Wymagaj zatwierdzenia przed poleceniami lub kluczowymi zmianami (sandbox)", "طلب مراجعة قبل تشغيل الأوامر أو التعديلات المهمة (Sandbox)", "Запитувати схвалення перед командами й важливими правками (пісочниця)", "בקשת אישור לפני הרצת פקודות או עריכות מפתח (Sandbox)", "Minta semakan sebelum menjalankan perintah atau suntingan penting (kotak pasir)"),
+            title = com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("strict", showSandbox = showSandboxLabels),
+            subtitle = if (showSandboxLabels) {
+                t20Perm("命令与关键写入前请求审批（沙箱保护）", "指令與關鍵寫入前請求審批（沙盒保護）", "Request review before running commands or key edits (sandboxed)", "コマンド実行や主要な編集の前に承認を求める（サンドボックス保護）", "Komut çalıştırmadan veya önemli düzenlemelerden önce onay iste (sanal alan)", "Yêu cầu duyệt trước khi chạy lệnh hoặc chỉnh sửa quan trọng (Sandbox)", "명령 실행 또는 주요 편집 전 승인 요청 (샌드박스)", "Solicitar revisão antes de executar comandos ou edições principais (sandbox)", "Запрашивать проверку перед командами и важными правками (песочница)", "Solicitar revisión antes de ejecutar comandos o cambios clave (sandbox)", "Vor Befehlen oder wichtigen Änderungen Prüfung anfordern (Sandbox)", "Demander une validation avant les commandes ou modifications clés (bac à sable)", "Minta persetujuan sebelum menjalankan perintah atau edit penting (sandbox)", "ขออนุมัติก่อนรันคำสั่งหรือแก้ไขสำคัญ (แซนด์บ็อกซ์)", "Richiedi revisione prima di eseguire comandi o modifiche chiave (sandbox)", "Wymagaj akceptacji przed poleceniami lub kluczowymi zmianami (sandbox)", "طلب مراجعة قبل تشغيل الأوامر أو التعديلات المهمة (معزول)", "Запит перевірки перед командами й важливими правками (пісочниця)", "בקשת אישור לפני הרצת פקודות או עריכות מפתח (ארגז חול)", "Minta semakan sebelum menjalankan perintah atau suntingan penting (kotak pasir)")
+            } else {
+                "命令与文件修改前均需确认".loc
+            },
             icon = Icons.Default.Shield,
             tint = colors.accentBlue
         ),
         PermOpt(
             id = "auto",
-            title = "智能自动 (沙箱)".loc,
-            subtitle = t20Perm("在终端沙箱保护下自动推进", "在終端機沙盒保護下自動推進", "Proceed automatically inside terminal sandbox", "ターミナルサンドボックス内で自動進行", "Terminal sanal alanı içinde otomatik ilerle", "Tự động tiến hành trong Sandbox terminal", "터미널 샌드박스 내에서 자동 진행", "Prosseguir automaticamente dentro do sandbox do terminal", "Автоматическое выполнение внутри песочницы терминала", "Avanzar automáticamente dentro del sandbox del terminal", "Automatisch in der Terminal-Sandbox fortfahren", "Avancer automatiquement dans le bac à sable terminal", "Lanjut otomatis di dalam sandbox terminal", "ทำงานอัตโนมัติภายในแซนด์บ็อกซ์ของเทอร์มินัล", "Procedi automaticamente nella sandbox del terminale", "Kontynuuj automatycznie w sandboxie terminala", "المتابعة تلقائيًا داخل Sandbox الطرفية", "Автоматичне виконання всередині пісочниці термінала", "המשך אוטומטי בתוך ה-Sandbox של הטרמינל", "Teruskan secara automatik dalam kotak pasir terminal"),
+            title = com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("auto", showSandbox = showSandboxLabels),
+            subtitle = if (showSandboxLabels) {
+                t20Perm("在终端沙箱保护下自动推进", "在終端機沙盒保護下自動推進", "Proceed automatically inside terminal sandbox", "ターミナルサンドボックス内で自動進行", "Terminal sanal alanı içinde otomatik ilerle", "Tự động tiến hành trong Sandbox terminal", "터미널 샌드박스 내에서 자동 진행", "Prosseguir automaticamente dentro do sandbox do terminal", "Автоматическое выполнение внутри песочницы терминала", "Avanzar automáticamente dentro del sandbox del terminal", "Automatisch in der Terminal-Sandbox fortfahren", "Avancer automatiquement dans le bac à sable terminal", "Lanjut otomatis di dalam sandbox terminal", "ทำงานอัตโนมัติภายในแซนด์บ็อกซ์ของเทอร์มินัล", "Procedi automaticamente nella sandbox del terminale", "Kontynuuj automatycznie w sandboxie terminala", "المتابعة تلقائيًا داخل البيئة المعزولة للطرفية", "Автоматичне виконання всередині пісочниці термінала", "המשך אוטומטי בתוך ארגז החול של הטרמינל", "Teruskan secara automatik dalam kotak pasir terminal")
+            } else {
+                "自动判断并放行常规命令".loc
+            },
             icon = Icons.Default.AutoAwesome,
             tint = colors.accentIndigo
         ),
         PermOpt(
             id = "turbo",
-            title = "全自动 (无沙箱)".loc,
-            subtitle = t20Perm("关闭终端沙箱并自动放行命令与跨区写入", "關閉終端機沙盒並自動放行指令與跨區寫入", "Disable sandbox; auto-run commands & external writes", "サンドボックスを無効化し、コマンドと範囲外書込を自動許可", "Sanal alanı kapat; komutlara ve dış yazmalara izin ver", "Tắt Sandbox; tự chạy lệnh và ghi ngoài Workspace", "샌드박스 해제; 명령 및 외부 쓰기 자동 허용", "Desativar sandbox; executar comandos e escritas externas automaticamente", "Без песочницы; автозапуск команд и внешняя запись", "Sin sandbox; ejecuta comandos y escrituras externas automáticamente", "Sandbox aus; Befehle & externe Schreibzugriffe automatisch", "Désactiver le bac à sable ; commandes et écritures externes auto", "Nonaktifkan sandbox; jalankan perintah & tulis eksternal otomatis", "ปิดแซนด์บ็อกซ์ รันคำสั่งและเขียนนอกเวิร์กสเปซอัตโนมัติ", "Disattiva sandbox; esegui automaticamente comandi e scritture esterne", "Wyłącz sandbox; automatycznie uruchamiaj polecenia i zapisy zewnętrzne", "تعطيل Sandbox؛ تشغيل الأوامر والكتابة الخارجية تلقائيًا", "Без пісочниці; автозапуск команд і зовнішній запис", "השבתת Sandbox; הרצה אוטומטית של פקודות וכתיבה חיצונית", "Nyahaktifkan kotak pasir; jalankan perintah & tulisan luaran secara automatik"),
+            title = com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("turbo", showSandbox = showSandboxLabels),
+            subtitle = t20Perm("关闭终端沙箱并自动放行命令与跨区写入", "關閉終端機沙盒並自動放行指令與跨區寫入", "Disable sandbox; auto-run commands & external writes", "サンドボックスを無効化し、コマンドと範囲外書込を自動許可", "Sanal alanı kapat; komutlara ve dış yazmalara izin ver", "Tắt Sandbox; tự chạy lệnh và ghi ngoài Workspace", "샌드박스 해제; 명령 및 외부 쓰기 자동 허용", "Desativar sandbox; executar comandos e escritas externas automaticamente", "Без песочницы; автозапуск команд и внешняя запись", "Sin sandbox; ejecuta comandos y escrituras externas automáticamente", "Sandbox aus; Befehle & externe Schreibzugriffe automatisch", "Désactiver le bac à sable ; commandes et écritures externes auto", "Nonaktifkan sandbox; jalankan perintah & tulis eksternal otomatis", "ปิดแซนด์บ็อกซ์ รันคำสั่งและเขียนนอกเวิร์กสเปซอัตโนมัติ", "Disattiva sandbox; esegui automaticamente comandi e scritture esterne", "Wyłącz sandbox; automatycznie uruchamiaj polecenia i zapisy zewnętrzne", "تعطيل العزل؛ تشغيل الأوامر والكتابة الخارجية تلقائيًا", "Без пісочниці; автозапуск команд і зовнішній запис", "השבתת ארגז החול; הרצה אוטומטית של פקודות וכתיבה חיצונית", "Nyahaktifkan kotak pasir; jalankan perintah & tulisan luaran secara automatik"),
             icon = Icons.Default.Bolt,
             tint = colors.accentOrange
         )

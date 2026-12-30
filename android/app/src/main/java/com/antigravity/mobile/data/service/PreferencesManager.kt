@@ -21,6 +21,59 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
+enum class ConversationGroupBy(val key: String) {
+    PROJECT("project"),
+    REPO("repo"),
+    ENVIRONMENT("environment"),
+    STATUS("status"),
+    NONE("none");
+
+    val displayName: String
+        get() = when (this) {
+            PROJECT -> "项目".loc
+            REPO -> "Repo"
+            ENVIRONMENT -> "环境".loc
+            STATUS -> "状态".loc
+            NONE -> "无".loc
+        }
+
+    companion object {
+        fun fromKey(raw: String?): ConversationGroupBy = when (raw?.trim()?.lowercase()) {
+            PROJECT.key -> PROJECT
+            REPO.key -> REPO
+            ENVIRONMENT.key -> ENVIRONMENT
+            STATUS.key -> STATUS
+            NONE.key -> NONE
+            else -> NONE
+        }
+    }
+}
+
+enum class QuickNewChatTargetMode(val key: String) {
+    WORKSPACE("workspace"),
+    LAST_USED("last_used"),
+    PURE_CHAT("pure_chat"),
+    PICKER("picker");
+
+    val displayName: String
+        get() = when (this) {
+            WORKSPACE -> "指定默认工作区".loc
+            LAST_USED -> "记住上次使用的工作区".loc
+            PURE_CHAT -> "纯对话".loc
+            PICKER -> "每次弹出工作区列表".loc
+        }
+
+    companion object {
+        fun fromKey(raw: String?): QuickNewChatTargetMode = when (raw) {
+            WORKSPACE.key -> WORKSPACE
+            LAST_USED.key -> LAST_USED
+            PURE_CHAT.key -> PURE_CHAT
+            PICKER.key -> PICKER
+            else -> LAST_USED
+        }
+    }
+}
+
 enum class TaskAssistMode(val key: String) {
     /** 方案 A：运行态收纳至顶栏右侧「概览」动态紧凑徽标，正文零遮挡，点击展开概览浮层 */
     TOP_BAR("top_bar"),
@@ -314,6 +367,7 @@ class PreferencesManager internal constructor(
         tabletDesktopWorkbenchEnabled = false
         _gatewayPlatformFlow.value = "macos"
         _gatewayBaseUrlFlow.value = DemoGateway.BASE_URL
+        _quickNewChatTargetVersionFlow.value = _quickNewChatTargetVersionFlow.value + 1
         com.antigravity.mobile.widget.WidgetUpdater.onGatewayOrPairingChanged(appContext, fetchImmediately = true)
     }
 
@@ -323,13 +377,187 @@ class PreferencesManager internal constructor(
         DemoGateway.reset()
         _gatewayPlatformFlow.value = gatewayPlatform
         _gatewayBaseUrlFlow.value = gatewayBaseUrl
+        _quickNewChatTargetVersionFlow.value = _quickNewChatTargetVersionFlow.value + 1
         com.antigravity.mobile.widget.WidgetUpdater.onGatewayOrPairingChanged(appContext, fetchImmediately = false)
+    }
+
+    /** 建议提示词胶囊是否支持轻点直接发送上屏（默认关闭；开启后轻点直接发送，关闭时轻点填框、长按 1.2 秒发送） */
+    var suggestedReplyTapToSend: Boolean
+        get() = prefs.getBoolean(KEY_SUGGESTED_REPLY_TAP_TO_SEND, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SUGGESTED_REPLY_TAP_TO_SEND, value).apply()
+            _suggestedReplyTapToSendFlow.value = value
+        }
+
+    internal val _suggestedReplyTapToSendFlow = MutableStateFlow(prefs.getBoolean(KEY_SUGGESTED_REPLY_TAP_TO_SEND, false))
+    val suggestedReplyTapToSendFlow: StateFlow<Boolean> = _suggestedReplyTapToSendFlow.asStateFlow()
+
+    /** 首页悬浮快捷新建按钮（默认关闭；开启后在首页拇指区悬浮「+」按钮，支持拖拽吸边与原地长按滑选工作区） */
+    var showFloatingQuickNewChatButton: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_FLOATING_QUICK_NEW_CHAT_BUTTON, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SHOW_FLOATING_QUICK_NEW_CHAT_BUTTON, value).apply()
+            _showFloatingQuickNewChatButtonFlow.value = value
+        }
+
+    internal val _showFloatingQuickNewChatButtonFlow = MutableStateFlow(prefs.getBoolean(KEY_SHOW_FLOATING_QUICK_NEW_CHAT_BUTTON, false))
+    val showFloatingQuickNewChatButtonFlow: StateFlow<Boolean> = _showFloatingQuickNewChatButtonFlow.asStateFlow()
+
+    /** 首页悬浮快捷新建按钮垂直位置比例（0.12..0.88，默认 0.64） */
+    var floatingQuickNewChatVerticalRatio: Float
+        get() = prefs.getFloat(KEY_FLOATING_QUICK_NEW_CHAT_VERTICAL_RATIO, 0.64f).coerceIn(0.12f, 0.88f)
+        set(value) {
+            val clamped = value.coerceIn(0.12f, 0.88f)
+            prefs.edit().putFloat(KEY_FLOATING_QUICK_NEW_CHAT_VERTICAL_RATIO, clamped).apply()
+            _floatingQuickNewChatVerticalRatioFlow.value = clamped
+        }
+
+    internal val _floatingQuickNewChatVerticalRatioFlow = MutableStateFlow(
+        prefs.getFloat(KEY_FLOATING_QUICK_NEW_CHAT_VERTICAL_RATIO, 0.64f).coerceIn(0.12f, 0.88f)
+    )
+    val floatingQuickNewChatVerticalRatioFlow: StateFlow<Float> = _floatingQuickNewChatVerticalRatioFlow.asStateFlow()
+
+    /** 首页悬浮快捷新建按钮吸附边缘：false = 右侧（默认），true = 左侧 */
+    var floatingQuickNewChatOnLeadingEdge: Boolean
+        get() = prefs.getBoolean(KEY_FLOATING_QUICK_NEW_CHAT_ON_LEADING_EDGE, false)
+        set(value) {
+            prefs.edit().putBoolean(KEY_FLOATING_QUICK_NEW_CHAT_ON_LEADING_EDGE, value).apply()
+            _floatingQuickNewChatOnLeadingEdgeFlow.value = value
+        }
+
+    internal val _floatingQuickNewChatOnLeadingEdgeFlow = MutableStateFlow(
+        prefs.getBoolean(KEY_FLOATING_QUICK_NEW_CHAT_ON_LEADING_EDGE, false)
+    )
+    val floatingQuickNewChatOnLeadingEdgeFlow: StateFlow<Boolean> = _floatingQuickNewChatOnLeadingEdgeFlow.asStateFlow()
+
+    var quickNewChatTargetMode: QuickNewChatTargetMode
+        get() = QuickNewChatTargetMode.fromKey(prefs.getString(KEY_QUICK_NEW_CHAT_TARGET_MODE, QuickNewChatTargetMode.LAST_USED.key))
+        set(value) {
+            prefs.edit().putString(KEY_QUICK_NEW_CHAT_TARGET_MODE, value.key).apply()
+            _quickNewChatTargetModeFlow.value = value
+            _quickNewChatTargetVersionFlow.value = _quickNewChatTargetVersionFlow.value + 1
+        }
+
+    internal val _quickNewChatTargetModeFlow = MutableStateFlow(
+        QuickNewChatTargetMode.fromKey(prefs.getString(KEY_QUICK_NEW_CHAT_TARGET_MODE, QuickNewChatTargetMode.LAST_USED.key))
+    )
+    val quickNewChatTargetModeFlow: StateFlow<QuickNewChatTargetMode> = _quickNewChatTargetModeFlow.asStateFlow()
+
+    internal val _quickNewChatTargetVersionFlow = MutableStateFlow(0)
+    val quickNewChatTargetVersionFlow: StateFlow<Int> = _quickNewChatTargetVersionFlow.asStateFlow()
+
+    private fun quickNewChatScopePrefix(): String =
+        if (isDemoMode) "demo_" else scopedKey("")
+
+    var quickNewChatWorkspaceUri: String
+        get() = prefs.getString("${quickNewChatScopePrefix()}$KEY_QUICK_NEW_CHAT_WORKSPACE_URI", "").orEmpty()
+        set(value) {
+            prefs.edit().putString("${quickNewChatScopePrefix()}$KEY_QUICK_NEW_CHAT_WORKSPACE_URI", value).apply()
+            _quickNewChatTargetVersionFlow.value = _quickNewChatTargetVersionFlow.value + 1
+        }
+
+    var quickNewChatWorkspaceName: String
+        get() = prefs.getString("${quickNewChatScopePrefix()}$KEY_QUICK_NEW_CHAT_WORKSPACE_NAME", "").orEmpty()
+        set(value) {
+            prefs.edit().putString("${quickNewChatScopePrefix()}$KEY_QUICK_NEW_CHAT_WORKSPACE_NAME", value).apply()
+            _quickNewChatTargetVersionFlow.value = _quickNewChatTargetVersionFlow.value + 1
+        }
+
+    var lastUsedQuickNewWorkspaceUri: String
+        get() = prefs.getString("${quickNewChatScopePrefix()}$KEY_LAST_USED_QUICK_NEW_WORKSPACE_URI", "").orEmpty()
+        set(value) {
+            prefs.edit().putString("${quickNewChatScopePrefix()}$KEY_LAST_USED_QUICK_NEW_WORKSPACE_URI", value).apply()
+            _quickNewChatTargetVersionFlow.value = _quickNewChatTargetVersionFlow.value + 1
+        }
+
+    var lastUsedQuickNewWorkspaceName: String
+        get() = prefs.getString("${quickNewChatScopePrefix()}$KEY_LAST_USED_QUICK_NEW_WORKSPACE_NAME", "").orEmpty()
+        set(value) {
+            prefs.edit().putString("${quickNewChatScopePrefix()}$KEY_LAST_USED_QUICK_NEW_WORKSPACE_NAME", value).apply()
+            _quickNewChatTargetVersionFlow.value = _quickNewChatTargetVersionFlow.value + 1
+        }
+
+    fun selectQuickNewChatDefaultWorkspace(project: ProjectItem) {
+        if (project.isPureChat || project.isCloud || project.archived) return
+        val key = project.uri.ifBlank { project.rawId.orEmpty() }
+        quickNewChatWorkspaceUri = key
+        quickNewChatWorkspaceName = project.name
+        quickNewChatTargetMode = QuickNewChatTargetMode.WORKSPACE
+    }
+
+    fun recordLastUsedQuickNewWorkspace(project: ProjectItem) {
+        if (project.isPureChat || project.isCloud || project.archived) return
+        val key = project.uri.ifBlank { project.rawId.orEmpty() }
+        if (key.isNotBlank()) lastUsedQuickNewWorkspaceUri = key
+        if (project.name.isNotBlank()) lastUsedQuickNewWorkspaceName = project.name
+    }
+
+    private fun matchQuickNewChatWorkspace(
+        uriOrId: String,
+        name: String,
+        projects: List<ProjectItem>
+    ): ProjectItem? {
+        val cleanKey = uriOrId.trim()
+        val cleanName = name.trim()
+        val workspaceOnly = projects.filter { !it.isPureChat && !it.isCloud && !it.archived }
+        if (cleanKey.isNotEmpty()) {
+            workspaceOnly.firstOrNull {
+                it.uri == cleanKey || it.rawId == cleanKey || it.id == cleanKey
+            }?.let { return it }
+        }
+        if (cleanName.isNotEmpty()) {
+            val matches = workspaceOnly.filter {
+                it.name.equals(cleanName, ignoreCase = true) || it.displayName.equals(cleanName, ignoreCase = true)
+            }
+            if (matches.size == 1) return matches.first()
+        }
+        return null
+    }
+
+    fun selectedQuickNewChatWorkspace(projects: List<ProjectItem>): ProjectItem? {
+        if (quickNewChatTargetMode != QuickNewChatTargetMode.WORKSPACE) return null
+        return matchQuickNewChatWorkspace(quickNewChatWorkspaceUri, quickNewChatWorkspaceName, projects)
+    }
+
+    fun resolveQuickNewChatProject(projects: List<ProjectItem>): ProjectItem? {
+        val workspaceOnly = projects.filter { !it.isPureChat && !it.isCloud && !it.archived }
+        return when (quickNewChatTargetMode) {
+            QuickNewChatTargetMode.PICKER -> null
+            QuickNewChatTargetMode.PURE_CHAT -> ProjectItem.PURE_CHAT
+            QuickNewChatTargetMode.LAST_USED ->
+                matchQuickNewChatWorkspace(lastUsedQuickNewWorkspaceUri, lastUsedQuickNewWorkspaceName, workspaceOnly)
+                    ?: workspaceOnly.firstOrNull()
+            QuickNewChatTargetMode.WORKSPACE ->
+                matchQuickNewChatWorkspace(quickNewChatWorkspaceUri, quickNewChatWorkspaceName, workspaceOnly)
+                    ?: matchQuickNewChatWorkspace(lastUsedQuickNewWorkspaceUri, lastUsedQuickNewWorkspaceName, workspaceOnly)
+                    ?: workspaceOnly.firstOrNull()
+        }
+    }
+
+    fun quickNewChatTargetSummary(projects: List<ProjectItem>): String {
+        val workspaceOnly = projects.filter { !it.isPureChat && !it.isCloud && !it.archived }
+        return when (quickNewChatTargetMode) {
+            QuickNewChatTargetMode.WORKSPACE -> {
+                val matched = matchQuickNewChatWorkspace(quickNewChatWorkspaceUri, quickNewChatWorkspaceName, workspaceOnly)
+                matched?.displayName ?: "未指定工作区".loc
+            }
+            QuickNewChatTargetMode.LAST_USED -> {
+                val resolved = resolveQuickNewChatProject(workspaceOnly)
+                if (resolved != null && !resolved.isPureChat) {
+                    "${"上次".loc} · ${resolved.displayName}"
+                } else {
+                    "记住上次工作区".loc
+                }
+            }
+            QuickNewChatTargetMode.PURE_CHAT -> "纯对话".loc
+            QuickNewChatTargetMode.PICKER -> "每次弹出工作区列表".loc
+        }
     }
 
     internal val _enableVoiceModeFlow = MutableStateFlow(prefs.getBoolean(KEY_ENABLE_VOICE_MODE, false))
     val enableVoiceModeFlow: StateFlow<Boolean> = _enableVoiceModeFlow.asStateFlow()
 
-    internal val _enableWeChatHoldToTalkFlow = MutableStateFlow(prefs.getBoolean(KEY_ENABLE_WECHAT_HOLD_TO_TALK, false))
+    internal val _enableWeChatHoldToTalkFlow = MutableStateFlow(prefs.getBoolean(KEY_ENABLE_WECHAT_HOLD_TO_TALK, true))
     val enableWeChatHoldToTalkFlow: StateFlow<Boolean> = _enableWeChatHoldToTalkFlow.asStateFlow()
 
     internal val _dictationHoldToTalkAutoSendFlow = MutableStateFlow(prefs.getBoolean(KEY_DICTATION_HOLD_TO_TALK_AUTO_SEND, false))
@@ -459,12 +687,59 @@ class PreferencesManager internal constructor(
 
     // MARK: - Home & Chat Interface Preferences (设备本地独立可控)
 
-    /** 首页：工作区折叠分组与抽屉（设备本地，默认关闭） */
-    var groupConversationsByWorkspace: Boolean
-        get() = prefs.getBoolean(KEY_GROUP_CONVERSATIONS_BY_WORKSPACE, false)
+    /** 上一次启用的非「无」分组依据，关闭后再开启时原样恢复（默认「项目」） */
+    var lastActiveConversationGroupBy: ConversationGroupBy
+        get() {
+            val parsed = ConversationGroupBy.fromKey(prefs.getString(KEY_LAST_ACTIVE_CONVERSATION_GROUP_BY, ConversationGroupBy.PROJECT.key))
+            return if (parsed == ConversationGroupBy.NONE) ConversationGroupBy.PROJECT else parsed
+        }
         set(value) {
-            prefs.edit().putBoolean(KEY_GROUP_CONVERSATIONS_BY_WORKSPACE, value).apply()
-            _groupConversationsByWorkspaceFlow.value = value
+            val resolved = if (value == ConversationGroupBy.NONE) ConversationGroupBy.PROJECT else value
+            prefs.edit().putString(KEY_LAST_ACTIVE_CONVERSATION_GROUP_BY, resolved.key).apply()
+        }
+
+    /** 首页 5 维列表分组依据（项目 / Repo / 环境 / 状态 / 无，设备本地） */
+    var conversationGroupBy: ConversationGroupBy
+        get() {
+            val stored = prefs.getString(KEY_CONVERSATION_GROUP_BY, null)
+            if (stored != null) return ConversationGroupBy.fromKey(stored)
+            return if (prefs.getBoolean(KEY_GROUP_CONVERSATIONS_BY_WORKSPACE, false)) {
+                ConversationGroupBy.PROJECT
+            } else {
+                ConversationGroupBy.NONE
+            }
+        }
+        set(value) {
+            val editor = prefs.edit().putString(KEY_CONVERSATION_GROUP_BY, value.key)
+            val grouped = value != ConversationGroupBy.NONE
+            editor.putBoolean(KEY_GROUP_CONVERSATIONS_BY_WORKSPACE, grouped)
+            if (grouped) {
+                editor.putString(KEY_LAST_ACTIVE_CONVERSATION_GROUP_BY, value.key)
+            }
+            editor.apply()
+            _conversationGroupByFlow.value = value
+            _groupConversationsByWorkspaceFlow.value = grouped
+        }
+
+    internal val _conversationGroupByFlow = MutableStateFlow(conversationGroupBy)
+    val conversationGroupByFlow: StateFlow<ConversationGroupBy> = _conversationGroupByFlow.asStateFlow()
+
+    /** 按项目分组且「最近活动」排序时，允许解除项目顺序锁定并按最近活动动态排序（默认开启，手动拖动项目后自动关闭以锁定顺序） */
+    var sortProjectFoldersByRecentActivity: Boolean
+        get() = prefs.getBoolean(KEY_SORT_PROJECT_FOLDERS_BY_RECENT_ACTIVITY, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_SORT_PROJECT_FOLDERS_BY_RECENT_ACTIVITY, value).apply()
+            _sortProjectFoldersByRecentActivityFlow.value = value
+        }
+
+    internal val _sortProjectFoldersByRecentActivityFlow = MutableStateFlow(sortProjectFoldersByRecentActivity)
+    val sortProjectFoldersByRecentActivityFlow: StateFlow<Boolean> = _sortProjectFoldersByRecentActivityFlow.asStateFlow()
+
+    /** 首页：工作区折叠分组与抽屉（设备本地兼容布尔开关；开启恢复上次分组依据，关闭切为「无」） */
+    var groupConversationsByWorkspace: Boolean
+        get() = conversationGroupBy != ConversationGroupBy.NONE
+        set(value) {
+            conversationGroupBy = if (value) lastActiveConversationGroupBy else ConversationGroupBy.NONE
         }
 
     internal val _groupConversationsByWorkspaceFlow = MutableStateFlow(groupConversationsByWorkspace)
@@ -552,7 +827,18 @@ class PreferencesManager internal constructor(
     internal val _showConversationBranchBadgeFlow = MutableStateFlow(showConversationBranchBadge)
     val showConversationBranchBadgeFlow: StateFlow<Boolean> = _showConversationBranchBadgeFlow.asStateFlow()
 
-    /** 多主机首页大标题显示当前活跃主机名（设备本地，默认关闭；仅在已配对 ≥ 2 台主机且非演示模式时生效） */
+    /** 首页：会话卡片左下角项目图标点击聚合筛选（设备本地，默认开启；关闭后图标仅作展示，避免打开会话时误触） */
+    var cardIconWorkspaceFilterEnabled: Boolean
+        get() = prefs.getBoolean(KEY_CARD_ICON_WORKSPACE_FILTER_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_CARD_ICON_WORKSPACE_FILTER_ENABLED, value).apply()
+            _cardIconWorkspaceFilterEnabledFlow.value = value
+        }
+
+    internal val _cardIconWorkspaceFilterEnabledFlow = MutableStateFlow(cardIconWorkspaceFilterEnabled)
+    val cardIconWorkspaceFilterEnabledFlow: StateFlow<Boolean> = _cardIconWorkspaceFilterEnabledFlow.asStateFlow()
+
+    /** 首页大标题显示当前主机名（设备本地，默认关闭；开启后首页大标题直接显示当前已连接主机名称） */
     var showActiveHostAsHomeTitle: Boolean
         get() = prefs.getBoolean(KEY_SHOW_ACTIVE_HOST_AS_HOME_TITLE, false)
         set(value) {
@@ -661,14 +947,19 @@ class PreferencesManager internal constructor(
     internal val _cockpitEmailMaskedFlow = MutableStateFlow(cockpitEmailMasked)
     val cockpitEmailMaskedFlow: StateFlow<Boolean> = _cockpitEmailMaskedFlow.asStateFlow()
 
-    /** 首页会话列表排序方式："recent"（最近活跃，默认）或 "created"（创建时间，不因运行态跳动）。 */
+    /** 首页会话列表排序方式："recent"（最近更新，默认）、"last_prompt"（最近提问）或 "created"（手动排序）。 */
     var conversationSortOrder: String
         get() = when (prefs.getString(KEY_CONVERSATION_SORT_ORDER, SORT_ORDER_RECENT)) {
             SORT_ORDER_CREATED -> SORT_ORDER_CREATED
+            SORT_ORDER_LAST_PROMPT -> SORT_ORDER_LAST_PROMPT
             else -> SORT_ORDER_RECENT
         }
         set(value) {
-            val normalized = if (value == SORT_ORDER_CREATED) SORT_ORDER_CREATED else SORT_ORDER_RECENT
+            val normalized = when (value) {
+                SORT_ORDER_CREATED -> SORT_ORDER_CREATED
+                SORT_ORDER_LAST_PROMPT -> SORT_ORDER_LAST_PROMPT
+                else -> SORT_ORDER_RECENT
+            }
             prefs.edit().putString(KEY_CONVERSATION_SORT_ORDER, normalized).apply()
             _conversationSortOrderFlow.value = normalized
         }
@@ -890,10 +1181,11 @@ class PreferencesManager internal constructor(
 
 
     var fontSizeScale: String
-        get() = prefs.getString(KEY_FONT_SIZE_SCALE, "standard") ?: "standard"
+        get() = normalizeFontSizeScale(prefs.getString(KEY_FONT_SIZE_SCALE, "standard"))
         set(value) {
-            prefs.edit().putString(KEY_FONT_SIZE_SCALE, value).apply()
-            _fontSizeScaleFlow.value = value
+            val normalized = normalizeFontSizeScale(value)
+            prefs.edit().putString(KEY_FONT_SIZE_SCALE, normalized).apply()
+            _fontSizeScaleFlow.value = normalized
         }
 
     internal val _fontSizeScaleFlow = MutableStateFlow(fontSizeScale)
@@ -1116,7 +1408,7 @@ class PreferencesManager internal constructor(
         }
 
     var enableWeChatHoldToTalk: Boolean
-        get() = prefs.getBoolean(KEY_ENABLE_WECHAT_HOLD_TO_TALK, false)
+        get() = prefs.getBoolean(KEY_ENABLE_WECHAT_HOLD_TO_TALK, true)
         set(value) {
             prefs.edit().putBoolean(KEY_ENABLE_WECHAT_HOLD_TO_TALK, value).apply()
             _enableWeChatHoldToTalkFlow.value = value
@@ -1599,19 +1891,52 @@ class PreferencesManager internal constructor(
             return "$scheme$authority"
         }
 
-        fun bodyScaleFactor(scale: String): Float = when (scale) {
-            "compact" -> 0.90f
-            "comfortable" -> 1.15f
-            "large" -> 1.30f
-            else -> 1.0f
+        data class FontScaleStep(
+            val key: String,
+            val percent: Int,
+            val bodyScale: Float,
+            val codeScale: Float
+        )
+
+        val FONT_SIZE_SCALE_STEPS: List<FontScaleStep> = listOf(
+            FontScaleStep("compact", 90, 0.90f, 0.88f),
+            FontScaleStep("scale95", 95, 0.95f, 0.94f),
+            FontScaleStep("standard", 100, 1.00f, 1.00f),
+            FontScaleStep("scale105", 105, 1.05f, 1.04f),
+            FontScaleStep("scale110", 110, 1.10f, 1.08f),
+            FontScaleStep("comfortable", 115, 1.15f, 1.12f),
+            FontScaleStep("scale120", 120, 1.20f, 1.16f),
+            FontScaleStep("scale125", 125, 1.25f, 1.20f),
+            FontScaleStep("large", 130, 1.30f, 1.24f)
+        )
+
+        const val FONT_SIZE_BASELINE_INDEX: Int = 2
+
+        fun normalizeFontSizeScale(scale: String?): String {
+            val trimmed = scale?.trim().orEmpty()
+            if (trimmed.isEmpty() || trimmed == "default") return "standard"
+            return if (FONT_SIZE_SCALE_STEPS.any { it.key == trimmed }) trimmed else "standard"
         }
 
-        fun codeScaleFactor(scale: String): Float = when (scale) {
-            "compact" -> 0.88f
-            "comfortable" -> 1.12f
-            "large" -> 1.24f
-            else -> 1.0f
+        fun fontScaleStep(scale: String): FontScaleStep {
+            val normalized = normalizeFontSizeScale(scale)
+            return FONT_SIZE_SCALE_STEPS.firstOrNull { it.key == normalized }
+                ?: FONT_SIZE_SCALE_STEPS[FONT_SIZE_BASELINE_INDEX]
         }
+
+        fun fontScaleIndex(scale: String): Int {
+            val normalized = normalizeFontSizeScale(scale)
+            val idx = FONT_SIZE_SCALE_STEPS.indexOfFirst { it.key == normalized }
+            return if (idx >= 0) idx else FONT_SIZE_BASELINE_INDEX
+        }
+
+        fun fontScaleKeyForIndex(index: Int): String {
+            return FONT_SIZE_SCALE_STEPS[index.coerceIn(0, FONT_SIZE_SCALE_STEPS.lastIndex)].key
+        }
+
+        fun bodyScaleFactor(scale: String): Float = fontScaleStep(scale).bodyScale
+
+        fun codeScaleFactor(scale: String): Float = fontScaleStep(scale).codeScale
 
         @Volatile
         internal var sharedInstance: PreferencesManager? = null
@@ -1736,8 +2061,12 @@ class PreferencesManager internal constructor(
         internal const val KEY_CONFIRM_BEFORE_STOP = "confirm_before_stop"
         internal const val KEY_GROUP_BY_WORKSPACE = "group_by_workspace"
         const val KEY_GROUP_CONVERSATIONS_BY_WORKSPACE = "group_conversations_by_workspace"
+        const val KEY_CONVERSATION_GROUP_BY = "conversation_group_by"
+        const val KEY_LAST_ACTIVE_CONVERSATION_GROUP_BY = "last_active_conversation_group_by"
+        const val KEY_SORT_PROJECT_FOLDERS_BY_RECENT_ACTIVITY = "sort_project_folders_by_recent_activity"
         const val KEY_SHOW_HOME_STATUS_FILTER_BAR = "show_home_status_filter_bar"
         const val KEY_SHOW_CONVERSATION_BRANCH_BADGE = "show_conversation_branch_badge"
+        const val KEY_CARD_ICON_WORKSPACE_FILTER_ENABLED = "card_icon_workspace_filter_enabled"
         const val KEY_SHOW_ACTIVE_HOST_AS_HOME_TITLE = "show_active_host_as_home_title"
         const val KEY_TASK_ASSIST_MODE = "task_assist_mode"
         const val KEY_USE_FLOATING_OVERVIEW_HUB = "use_floating_overview_hub"
@@ -1767,6 +2096,15 @@ class PreferencesManager internal constructor(
         const val SUMMARY_VISIBILITY_LOCK_SCREEN_HIDDEN = "lockScreenHidden"
         const val SUMMARY_VISIBILITY_NEVER = "never"
         internal const val KEY_ENABLE_VOICE_MODE = "enable_voice_mode"
+        internal const val KEY_SUGGESTED_REPLY_TAP_TO_SEND = "suggested_reply_tap_to_send"
+        internal const val KEY_SHOW_FLOATING_QUICK_NEW_CHAT_BUTTON = "show_floating_quick_new_chat_button"
+        internal const val KEY_FLOATING_QUICK_NEW_CHAT_VERTICAL_RATIO = "floating_quick_new_chat_vertical_ratio"
+        internal const val KEY_FLOATING_QUICK_NEW_CHAT_ON_LEADING_EDGE = "floating_quick_new_chat_on_leading_edge"
+        internal const val KEY_QUICK_NEW_CHAT_TARGET_MODE = "quick_new_chat_target_mode"
+        internal const val KEY_QUICK_NEW_CHAT_WORKSPACE_URI = "quick_new_chat_workspace_uri"
+        internal const val KEY_QUICK_NEW_CHAT_WORKSPACE_NAME = "quick_new_chat_workspace_name"
+        internal const val KEY_LAST_USED_QUICK_NEW_WORKSPACE_URI = "last_used_quick_new_workspace_uri"
+        internal const val KEY_LAST_USED_QUICK_NEW_WORKSPACE_NAME = "last_used_quick_new_workspace_name"
         internal const val KEY_ENABLE_WECHAT_HOLD_TO_TALK = "enable_wechat_hold_to_talk"
         internal const val KEY_DICTATION_HOLD_TO_TALK_AUTO_SEND = "dictation_hold_to_talk_auto_send"
         internal const val KEY_WECHAT_VOICE_BAR_ACTIVE = "wechat_voice_bar_active"
@@ -1783,6 +2121,7 @@ class PreferencesManager internal constructor(
         internal const val KEY_MODEL_PICKER_QUOTA_ENABLED = "model_picker_quota_enabled"
         internal const val KEY_MODEL_PICKER_QUOTA_WEEKLY = "model_picker_quota_weekly"
         const val SORT_ORDER_RECENT = "recent"
+        const val SORT_ORDER_LAST_PROMPT = "last_prompt"
         const val SORT_ORDER_CREATED = "created"
 
         internal const val KEY_SELECTED_QUOTA_BUCKET = "selected_quota_bucket"

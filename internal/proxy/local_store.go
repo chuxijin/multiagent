@@ -70,6 +70,13 @@ type summariesCacheEntry struct {
 	stamp string
 }
 
+type hierarchyDBRefreshState struct {
+	stamp          sqliteDBStampKey
+	lastScannedAt  time.Time
+	lastRecheckAt  time.Time
+	hasScannedOnce bool
+}
+
 var (
 	localStoreMu   sync.RWMutex
 	searchCache    = make(map[string]searchCacheEntry)
@@ -86,11 +93,19 @@ var (
 
 	hierarchyMu                     sync.RWMutex
 	hierarchyCache                  = make(map[string]hierarchyMeta)
+	hierarchyReadOnlySnap           map[string]hierarchyMeta
 	hierarchyDBStamp                string
 	hierarchyDBStampVal             sqliteDBStampKey
 	hierarchyDBStampByPath          = make(map[string]sqliteDBStampKey)
+	hierarchyDBRefreshByPath        = make(map[string]hierarchyDBRefreshState)
 	hierarchyFlights                flightGroup[map[string]hierarchyMeta]
 	readConversationSummariesPureGo = cockpit.ReadConversationSummariesPureGo
+
+	// Minimum refresh intervals under continuous conversation_summaries.db-wal churn.
+	// Cold scans and brand-new unknown cascade IDs bypass these cooldowns immediately.
+	hierarchyRunningRecheckCooldown = 3 * time.Second
+	visibilityMetaRefreshCooldown   = 3 * time.Second
+	hierarchyNowFn                  = time.Now
 )
 
 const maxHierarchyCacheEntries = 8192
@@ -99,8 +114,9 @@ func pruneHierarchyCacheLocked() {
 	if len(hierarchyCache) < maxHierarchyCacheEntries {
 		return
 	}
+	hierarchyReadOnlySnap = nil
 	for cid, meta := range hierarchyCache {
-		if IsDeletedCascade(cid) || (meta.parentID == "" && !meta.hiddenAlways && !meta.defaultCLIProject && !meta.hasSubagentOrScript) {
+		if IsDeletedCascade(cid) || (meta.parentID == "" && !meta.hiddenAlways && !meta.defaultCLIProject && !meta.hasSubagentOrScript && !meta.isStandaloneFork && !meta.interactivelyResumed) {
 			delete(hierarchyCache, cid)
 			if len(hierarchyCache) <= maxHierarchyCacheEntries*3/4 {
 				return
@@ -116,11 +132,107 @@ func pruneHierarchyCacheLocked() {
 }
 
 type hierarchyMeta struct {
-	parentID            string
-	depth               int
-	hiddenAlways        bool
-	defaultCLIProject   bool
-	hasSubagentOrScript bool
+	parentID             string
+	depth                int
+	hiddenAlways         bool
+	defaultCLIProject    bool
+	hasSubagentOrScript  bool
+	isStandaloneFork     bool
+	interactivelyResumed bool
+}
+
+func snapshotHierarchyCacheReadOnly() map[string]hierarchyMeta {
+	hierarchyMu.RLock()
+	if hierarchyDBStamp != "" && hierarchyReadOnlySnap != nil && len(hierarchyReadOnlySnap) == len(hierarchyCache) {
+		snap := hierarchyReadOnlySnap
+		hierarchyMu.RUnlock()
+		return snap
+	}
+	hierarchyMu.RUnlock()
+
+	hierarchyMu.Lock()
+	if hierarchyDBStamp != "" && hierarchyReadOnlySnap != nil && len(hierarchyReadOnlySnap) == len(hierarchyCache) {
+		snap := hierarchyReadOnlySnap
+		hierarchyMu.Unlock()
+		return snap
+	}
+	cp := make(map[string]hierarchyMeta, len(hierarchyCache))
+	for k, v := range hierarchyCache {
+		cp[k] = v
+	}
+	if hierarchyDBStamp != "" {
+		hierarchyReadOnlySnap = cp
+	}
+	hierarchyMu.Unlock()
+	return cp
+}
+
+func isHierarchyDBStampStale(dbPath string) bool {
+	if strings.TrimSpace(dbPath) == "" {
+		return false
+	}
+	curStampVal, hasStampVal := readSQLiteDBStampKey(dbPath)
+	if !hasStampVal {
+		return false
+	}
+	hierarchyMu.RLock()
+	defer hierarchyMu.RUnlock()
+	if hierarchyDBStamp == "" {
+		return true
+	}
+	if prevVal, ok := hierarchyDBStampByPath[dbPath]; ok {
+		return curStampVal != prevVal
+	}
+	return curStampVal != hierarchyDBStampVal
+}
+
+// isHierarchyVisibilityRefreshDue reports whether dbPath is both outside the minimum
+// visibility refresh cooldown and has a changed DB+WAL stamp.
+func isHierarchyVisibilityRefreshDue(dbPath string) bool {
+	if strings.TrimSpace(dbPath) == "" {
+		return false
+	}
+	if cooldown := visibilityMetaRefreshCooldown; cooldown > 0 {
+		now := hierarchyNowFn()
+		hierarchyMu.RLock()
+		if hierarchyDBStamp != "" {
+			if st, ok := hierarchyDBRefreshByPath[dbPath]; ok && st.hasScannedOnce && !st.lastScannedAt.IsZero() && now.Sub(st.lastScannedAt) < cooldown {
+				hierarchyMu.RUnlock()
+				return false
+			}
+		}
+		hierarchyMu.RUnlock()
+	}
+	return isHierarchyDBStampStale(dbPath)
+}
+
+func recordHierarchyDBRefreshLocked(dbPath string, stampVal sqliteDBStampKey, hasStamp bool, now time.Time, markRecheck bool) {
+	if hierarchyDBStamp == "" {
+		clear(hierarchyDBStampByPath)
+		clear(hierarchyDBRefreshByPath)
+	}
+	if hasStamp {
+		stampStr := stampVal.format()
+		if hierarchyDBStampByPath == nil || len(hierarchyDBStampByPath) >= 8 {
+			hierarchyDBStampByPath = make(map[string]sqliteDBStampKey)
+		}
+		hierarchyDBStampByPath[dbPath] = stampVal
+		hierarchyDBStamp = stampStr
+		hierarchyDBStampVal = stampVal
+	}
+	if hierarchyDBRefreshByPath == nil || len(hierarchyDBRefreshByPath) >= 8 {
+		hierarchyDBRefreshByPath = make(map[string]hierarchyDBRefreshState)
+	}
+	st := hierarchyDBRefreshByPath[dbPath]
+	if hasStamp {
+		st.stamp = stampVal
+	}
+	st.lastScannedAt = now
+	st.hasScannedOnce = true
+	if markRecheck {
+		st.lastRecheckAt = now
+	}
+	hierarchyDBRefreshByPath[dbPath] = st
 }
 
 type sqliteDBStampKey struct {
@@ -581,12 +693,14 @@ func FetchLocalConversationSummariesForDB(ctx context.Context, dbPath string) (m
 		}
 		localStoreMu.RUnlock()
 
+		preStampVal, preHasStamp := readSQLiteDBStampKey(dbPath)
 		if pureRes, pureErr := fetchSummariesViaPureGo(dbPath); pureErr == nil && pureRes != nil {
 			finalStamp := sqliteDBStamp(dbPath)
+			now := time.Now()
 			localStoreMu.Lock()
-			storeSummariesCacheEntryLocked(dbPath, pureRes, finalStamp, time.Now())
+			storeSummariesCacheEntryLocked(dbPath, pureRes, finalStamp, now)
 			localStoreMu.Unlock()
-			seedHierarchyCacheFromSummaries(pureRes)
+			seedHierarchyCacheFromSummariesForDB(dbPath, pureRes, preStampVal, preHasStamp, now)
 			return pureRes, nil
 		}
 
@@ -645,10 +759,11 @@ cur.execute("PRAGMA table_info(conversation_summaries)")
 cols = {row[1] for row in cur.fetchall()}
 src_expr = "COALESCE(source, '')" if "source" in cols else "''"
 pid_expr = "COALESCE(project_id, '')" if "project_id" in cols else "''"
+lui_expr = "COALESCE(CAST(last_user_input_time AS TEXT), '')" if "last_user_input_time" in cols else "''"
 sql = f'''
 SELECT conversation_id, title, preview, step_count, last_modified_time, 
        workspace_uris, status, parent_conversation_id, nesting_depth,
-       {src_expr}, {pid_expr}
+       {src_expr}, {pid_expr}, {lui_expr}
 FROM conversation_summaries
 ORDER BY last_modified_time DESC
 '''
@@ -656,7 +771,7 @@ cur.execute(sql)
 rows = cur.fetchall()
 summaries = {}
 for r in rows:
-    cid, title, preview, step_count, mod_time, ws_uris, status, parent_id, depth, source, project_id = r
+    cid, title, preview, step_count, mod_time, ws_uris, status, parent_id, depth, source, project_id, last_user_input_time = r
     status_str = "CASCADE_RUN_STATUS_COMPLETED"
     if status == "running" or status == "CASCADE_RUN_STATUS_RUNNING":
         status_str = "CASCADE_RUN_STATUS_RUNNING"
@@ -694,6 +809,8 @@ for r in rows:
     }
     if source:
         entry["source"] = str(source).strip()
+    if last_user_input_time:
+        entry["lastUserInputTime"] = str(last_user_input_time).strip()
     if project_id:
         entry["trajectoryMetadata"] = {"projectId": str(project_id).strip()}
     summaries[cid] = entry
@@ -810,15 +927,22 @@ func normalizeLocalSummaryStatus(status string) string {
 }
 
 func seedHierarchyCacheFromSummaries(summaries map[string]map[string]interface{}) {
+	seedHierarchyCacheFromSummariesForDB("", summaries, sqliteDBStampKey{}, false, time.Time{})
+}
+
+func seedHierarchyCacheFromSummariesForDB(dbPath string, summaries map[string]map[string]interface{}, stampVal sqliteDBStampKey, hasStamp bool, now time.Time) {
 	if len(summaries) == 0 {
 		return
 	}
 	hierarchyMu.Lock()
 	defer hierarchyMu.Unlock()
+	hierarchyReadOnlySnap = nil
 	if len(hierarchyCache)+len(summaries) >= maxHierarchyCacheEntries {
 		pruneHierarchyCacheLocked()
 	}
 	for cid, s := range summaries {
+		isSideQ := isSideQuestionTrajectoryMap(s, cid)
+		isStandalone := (cid != "" && isKnownStandaloneCascade(cid)) || isStandaloneForkSummaryMap(s)
 		pid, _ := s["parentConversationId"].(string)
 		depth := 0
 		switch d := s["nestingDepth"].(type) {
@@ -827,21 +951,33 @@ func seedHierarchyCacheFromSummaries(summaries map[string]map[string]interface{}
 		case float64:
 			depth = int(d)
 		}
+		if isSideQ || isStandalone {
+			pid = ""
+			depth = 0
+		}
 		if len(hierarchyCache) >= maxHierarchyCacheEntries {
 			if _, exists := hierarchyCache[cid]; !exists {
 				pruneHierarchyCacheLocked()
 			}
 		}
 		hierarchyCache[cid] = hierarchyMeta{
-			parentID:            pid,
-			depth:               depth,
-			hiddenAlways:        isHiddenConversationMap(s, cid),
-			defaultCLIProject:   isDefaultCLISessionMap(s, cid),
-			hasSubagentOrScript: isSubagentTrajectoryMap(s, cid),
+			parentID:             pid,
+			depth:                depth,
+			hiddenAlways:         isHiddenConversationMap(s, cid),
+			defaultCLIProject:    isDefaultCLISessionMap(s, cid),
+			hasSubagentOrScript:  !isSideQ && !isStandalone && isSubagentTrajectoryMap(s, cid),
+			isStandaloneFork:     isStandalone,
+			interactivelyResumed: isSummaryInteractivelyResumed(s),
 		}
 		if pid != "" {
 			registerSubagentLink(pid, cid)
 		}
+	}
+	if dbPath != "" && hasStamp {
+		if now.IsZero() {
+			now = hierarchyNowFn()
+		}
+		recordHierarchyDBRefreshLocked(dbPath, stampVal, true, now, false)
 	}
 }
 
@@ -906,6 +1042,7 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 		if len(missingIDs) > 0 {
 			// Cache negative lookup in-memory when no local DB exists (e.g., tests or older Antigravity)
 			hierarchyMu.Lock()
+			hierarchyReadOnlySnap = nil
 			for _, id := range missingIDs {
 				if _, exists := hierarchyCache[id]; !exists {
 					if len(hierarchyCache) >= maxHierarchyCacheEntries {
@@ -919,8 +1056,20 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 		return
 	}
 
-	curStampVal, hasStampVal := readSQLiteDBStampKey(dbPath)
-	if len(missingIDs) == 0 {
+	onlyRunningRecheck := len(missingIDs) == 0
+	if onlyRunningRecheck {
+		if cooldown := hierarchyRunningRecheckCooldown; cooldown > 0 {
+			now := hierarchyNowFn()
+			hierarchyMu.RLock()
+			if hierarchyDBStamp != "" {
+				if st, ok := hierarchyDBRefreshByPath[dbPath]; ok && st.hasScannedOnce && !st.lastRecheckAt.IsZero() && now.Sub(st.lastRecheckAt) < cooldown {
+					hierarchyMu.RUnlock()
+					return
+				}
+			}
+			hierarchyMu.RUnlock()
+		}
+		curStampVal, hasStampVal := readSQLiteDBStampKey(dbPath)
 		hierarchyMu.RLock()
 		unchanged := false
 		if hasStampVal && hierarchyDBStamp != "" {
@@ -936,24 +1085,35 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 		}
 	}
 
-	curStamp := ""
-	if hasStampVal {
-		curStamp = curStampVal.format()
-	}
-
-	flightKey := curStamp
-	if flightKey == "" {
-		flightKey = dbPath
-	}
-	onlyRunningRecheck := len(missingIDs) == 0
+	// Key singleflight by dbPath rather than the mutable DB+WAL stamp so continuous WAL
+	// writes during active sessions never launch overlapping parallel pure-Go SQLite scans.
+	flightKey := dbPath
 	_, err := hierarchyFlights.do(flightKey, func() (map[string]hierarchyMeta, error) {
-		if curStamp != "" {
+		now := hierarchyNowFn()
+		if onlyRunningRecheck {
+			if cooldown := hierarchyRunningRecheckCooldown; cooldown > 0 {
+				hierarchyMu.RLock()
+				if hierarchyDBStamp != "" {
+					if st, ok := hierarchyDBRefreshByPath[dbPath]; ok && st.hasScannedOnce && !st.lastRecheckAt.IsZero() && now.Sub(st.lastRecheckAt) < cooldown {
+						hierarchyMu.RUnlock()
+						return nil, nil
+					}
+				}
+				hierarchyMu.RUnlock()
+			}
+		}
+		liveStampVal, liveHasStamp := readSQLiteDBStampKey(dbPath)
+		liveStamp := ""
+		if liveHasStamp {
+			liveStamp = liveStampVal.format()
+		}
+		if liveStamp != "" {
 			hierarchyMu.RLock()
 			alreadySatisfied := false
 			if hierarchyDBStamp != "" {
 				if prevVal, ok := hierarchyDBStampByPath[dbPath]; ok {
-					alreadySatisfied = curStampVal == prevVal
-				} else if curStamp == hierarchyDBStamp {
+					alreadySatisfied = liveStampVal == prevVal
+				} else if liveStamp == hierarchyDBStamp {
 					alreadySatisfied = true
 				}
 			}
@@ -975,30 +1135,54 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 		if pureRows, pureErr := readConversationSummariesPureGo(dbPath); pureErr == nil {
 			res = make(map[string]hierarchyMeta, len(pureRows))
 			for _, r := range pureRows {
+				isStandalone := (!r.IsSideQuestion && strings.TrimSpace(r.ForkParentConversationID) != "") || isKnownStandaloneCascade(r.ConversationID)
 				hiddenAlways, defaultCLI, hasSub := classifyPureSummaryRowVisibility(r)
-				res[r.ConversationID] = hierarchyMeta{
-					parentID:            r.ParentConversationID,
-					depth:               r.NestingDepth,
-					hiddenAlways:        hiddenAlways,
-					defaultCLIProject:   defaultCLI,
-					hasSubagentOrScript: hasSub,
+				pid := r.ParentConversationID
+				depth := r.NestingDepth
+				if r.IsSideQuestion || isStandalone {
+					pid = ""
+					depth = 0
+					hasSub = false
+					if isStandalone {
+						hiddenAlways = false
+					}
 				}
-				if r.ParentConversationID != "" {
-					registerSubagentLink(r.ParentConversationID, r.ConversationID)
+				res[r.ConversationID] = hierarchyMeta{
+					parentID:             pid,
+					depth:                depth,
+					hiddenAlways:         hiddenAlways,
+					defaultCLIProject:    defaultCLI,
+					hasSubagentOrScript:  hasSub,
+					isStandaloneFork:     isStandalone,
+					interactivelyResumed: r.InteractivelyResumed,
+				}
+				if pid != "" {
+					registerSubagentLink(pid, r.ConversationID)
 				}
 			}
 		} else if rows, cliErr := fetchHierarchyViaSQLiteCLI(context.Background(), dbPath); cliErr == nil {
 			// Detached context so one cancelled waiter never aborts a shared singleflight DB scan.
 			res = make(map[string]hierarchyMeta, len(rows))
 			for _, r := range rows {
-				res[r.ConversationID] = hierarchyMeta{
-					parentID:          r.ParentConversationID,
-					depth:             r.NestingDepth,
-					hiddenAlways:      isSubagentSourceValue(r.Source),
-					defaultCLIProject: strings.TrimSpace(r.ProjectID) == defaultCLIProjectID,
+				isSideQ := defaultBtwTracker.isSideQuestion(r.ConversationID)
+				isStandalone := isKnownStandaloneCascade(r.ConversationID)
+				pid := r.ParentConversationID
+				depth := r.NestingDepth
+				hiddenAlways := isSubagentSourceValue(r.Source)
+				if isSideQ || isStandalone {
+					pid = ""
+					depth = 0
+					hiddenAlways = false
 				}
-				if r.ParentConversationID != "" {
-					registerSubagentLink(r.ParentConversationID, r.ConversationID)
+				res[r.ConversationID] = hierarchyMeta{
+					parentID:          pid,
+					depth:             depth,
+					hiddenAlways:      hiddenAlways,
+					defaultCLIProject: !isSideQ && isCLISourceValue(r.Source) && strings.TrimSpace(r.ProjectID) == defaultCLIProjectID,
+					isStandaloneFork:  isStandalone,
+				}
+				if pid != "" {
+					registerSubagentLink(pid, r.ConversationID)
 				}
 			}
 		} else {
@@ -1009,6 +1193,8 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 			}
 			res = make(map[string]hierarchyMeta, len(localSummaries))
 			for cid, loc := range localSummaries {
+				isSideQ := isSideQuestionTrajectoryMap(loc, cid)
+				isStandalone := (cid != "" && isKnownStandaloneCascade(cid)) || isStandaloneForkSummaryMap(loc)
 				pid, _ := loc["parentConversationId"].(string)
 				depth := 0
 				switch d := loc["nestingDepth"].(type) {
@@ -1017,12 +1203,18 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 				case float64:
 					depth = int(d)
 				}
+				if isSideQ || isStandalone {
+					pid = ""
+					depth = 0
+				}
 				res[cid] = hierarchyMeta{
-					parentID:            pid,
-					depth:               depth,
-					hiddenAlways:        isHiddenConversationMap(loc, cid),
-					defaultCLIProject:   isDefaultCLISessionMap(loc, cid),
-					hasSubagentOrScript: isSubagentTrajectoryMap(loc, cid),
+					parentID:             pid,
+					depth:                depth,
+					hiddenAlways:         isHiddenConversationMap(loc, cid),
+					defaultCLIProject:    isDefaultCLISessionMap(loc, cid),
+					hasSubagentOrScript:  !isSideQ && !isStandalone && isSubagentTrajectoryMap(loc, cid),
+					isStandaloneFork:     isStandalone,
+					interactivelyResumed: isSummaryInteractivelyResumed(loc),
 				}
 				if pid != "" {
 					registerSubagentLink(pid, cid)
@@ -1033,7 +1225,9 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 		// Commit scanned rows and DB+WAL stamp inside the singleflight leader BEFORE
 		// releasing the flight key, so waiters and late-arriving callers immediately see
 		// the updated cache/stamp instead of triggering a duplicate scan in the gap.
+		doneAt := hierarchyNowFn()
 		hierarchyMu.Lock()
+		hierarchyReadOnlySnap = nil
 		if len(hierarchyCache)+len(res) >= maxHierarchyCacheEntries {
 			pruneHierarchyCacheLocked()
 		}
@@ -1045,17 +1239,7 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 			}
 			hierarchyCache[cid] = meta
 		}
-		if curStamp != "" {
-			if hierarchyDBStamp == "" {
-				clear(hierarchyDBStampByPath)
-			}
-			if hierarchyDBStampByPath == nil || len(hierarchyDBStampByPath) >= 8 {
-				hierarchyDBStampByPath = make(map[string]sqliteDBStampKey)
-			}
-			hierarchyDBStampByPath[dbPath] = curStampVal
-			hierarchyDBStamp = curStamp
-			hierarchyDBStampVal = curStampVal
-		}
+		recordHierarchyDBRefreshLocked(dbPath, liveStampVal, liveHasStamp, doneAt, onlyRunningRecheck)
 		hierarchyMu.Unlock()
 		return res, nil
 	})
@@ -1067,6 +1251,7 @@ func EnrichSummariesHierarchyForDB(ctx context.Context, dbPath string, summaries
 	applyFromCache := func(ids []string) {
 		for _, id := range ids {
 			if _, exists := hierarchyCache[id]; !exists {
+				hierarchyReadOnlySnap = nil
 				if len(hierarchyCache) >= maxHierarchyCacheEntries {
 					pruneHierarchyCacheLocked()
 				}
@@ -1114,56 +1299,103 @@ type sqliteHierarchyRow struct {
 	ProjectID            string `json:"project_id"`
 }
 
-// snapshotLocalVisibilityMeta returns cached hierarchy/visibility metadata for dbPath,
-// refreshing via singleflight + pure-Go SQLite scan only when the DB+WAL stamp changes.
+// snapshotLocalVisibilityMeta returns a read-only snapshot of cached hierarchy/visibility
+// metadata for dbPath, refreshing via dbPath-keyed singleflight + pure-Go SQLite scan only
+// when the DB+WAL stamp changes AND the minimum visibility refresh cooldown has elapsed.
+// Callers MUST NOT mutate the returned map.
 func snapshotLocalVisibilityMeta(dbPath string) map[string]hierarchyMeta {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil
 	}
-	curStampVal, hasStampVal := readSQLiteDBStampKey(dbPath)
-	if hasStampVal {
+	now := hierarchyNowFn()
+	if cooldown := visibilityMetaRefreshCooldown; cooldown > 0 {
 		hierarchyMu.RLock()
 		if hierarchyDBStamp != "" {
-			if prevVal, ok := hierarchyDBStampByPath[dbPath]; ok && curStampVal == prevVal {
-				cp := make(map[string]hierarchyMeta, len(hierarchyCache))
-				for k, v := range hierarchyCache {
-					cp[k] = v
-				}
+			if st, ok := hierarchyDBRefreshByPath[dbPath]; ok && st.hasScannedOnce && !st.lastScannedAt.IsZero() && now.Sub(st.lastScannedAt) < cooldown {
+				snap := hierarchyReadOnlySnap
+				sameLen := snap != nil && len(snap) == len(hierarchyCache)
 				hierarchyMu.RUnlock()
-				return cp
+				if sameLen {
+					return snap
+				}
+				return snapshotHierarchyCacheReadOnly()
 			}
 		}
 		hierarchyMu.RUnlock()
 	}
 
-	curStamp := ""
+	curStampVal, hasStampVal := readSQLiteDBStampKey(dbPath)
 	if hasStampVal {
-		curStamp = curStampVal.format()
+		hierarchyMu.RLock()
+		if hierarchyDBStamp != "" {
+			if prevVal, ok := hierarchyDBStampByPath[dbPath]; ok && curStampVal == prevVal {
+				snap := hierarchyReadOnlySnap
+				sameLen := snap != nil && len(snap) == len(hierarchyCache)
+				hierarchyMu.RUnlock()
+				if sameLen {
+					return snap
+				}
+				return snapshotHierarchyCacheReadOnly()
+			}
+		}
+		hierarchyMu.RUnlock()
 	}
-	flightKey := curStamp
-	if flightKey == "" {
-		flightKey = dbPath
-	}
-	_, _ = hierarchyFlights.do(flightKey, func() (map[string]hierarchyMeta, error) {
+
+	// Key singleflight by dbPath rather than the mutable DB+WAL stamp so concurrent callers
+	// during active WAL churn coalesce into at most one pure-Go SQLite scan.
+	_, _ = hierarchyFlights.do(dbPath, func() (map[string]hierarchyMeta, error) {
+		flightNow := hierarchyNowFn()
+		liveStampVal, liveHasStamp := readSQLiteDBStampKey(dbPath)
+		hierarchyMu.RLock()
+		if hierarchyDBStamp != "" {
+			if cooldown := visibilityMetaRefreshCooldown; cooldown > 0 {
+				if st, ok := hierarchyDBRefreshByPath[dbPath]; ok && st.hasScannedOnce && !st.lastScannedAt.IsZero() && flightNow.Sub(st.lastScannedAt) < cooldown {
+					hierarchyMu.RUnlock()
+					return nil, nil
+				}
+			}
+			if liveHasStamp {
+				if prevVal, ok := hierarchyDBStampByPath[dbPath]; ok && liveStampVal == prevVal {
+					hierarchyMu.RUnlock()
+					return nil, nil
+				}
+			}
+		}
+		hierarchyMu.RUnlock()
 		pureRows, err := readConversationSummariesPureGo(dbPath)
 		if err != nil {
 			return nil, err
 		}
 		res := make(map[string]hierarchyMeta, len(pureRows))
 		for _, r := range pureRows {
+			isStandalone := (!r.IsSideQuestion && strings.TrimSpace(r.ForkParentConversationID) != "") || isKnownStandaloneCascade(r.ConversationID)
 			hiddenAlways, defaultCLI, hasSub := classifyPureSummaryRowVisibility(r)
-			res[r.ConversationID] = hierarchyMeta{
-				parentID:            r.ParentConversationID,
-				depth:               r.NestingDepth,
-				hiddenAlways:        hiddenAlways,
-				defaultCLIProject:   defaultCLI,
-				hasSubagentOrScript: hasSub,
+			pid := r.ParentConversationID
+			depth := r.NestingDepth
+			if r.IsSideQuestion || isStandalone {
+				pid = ""
+				depth = 0
+				hasSub = false
+				if isStandalone {
+					hiddenAlways = false
+				}
 			}
-			if r.ParentConversationID != "" {
-				registerSubagentLink(r.ParentConversationID, r.ConversationID)
+			res[r.ConversationID] = hierarchyMeta{
+				parentID:             pid,
+				depth:                depth,
+				hiddenAlways:         hiddenAlways,
+				defaultCLIProject:    defaultCLI,
+				hasSubagentOrScript:  hasSub,
+				isStandaloneFork:     isStandalone,
+				interactivelyResumed: r.InteractivelyResumed,
+			}
+			if pid != "" {
+				registerSubagentLink(pid, r.ConversationID)
 			}
 		}
+		doneAt := hierarchyNowFn()
 		hierarchyMu.Lock()
+		hierarchyReadOnlySnap = nil
 		if len(hierarchyCache)+len(res) >= maxHierarchyCacheEntries {
 			pruneHierarchyCacheLocked()
 		}
@@ -1175,28 +1407,19 @@ func snapshotLocalVisibilityMeta(dbPath string) map[string]hierarchyMeta {
 			}
 			hierarchyCache[cid] = meta
 		}
-		if curStamp != "" {
-			if hierarchyDBStamp == "" {
-				clear(hierarchyDBStampByPath)
-			}
-			if hierarchyDBStampByPath == nil || len(hierarchyDBStampByPath) >= 8 {
-				hierarchyDBStampByPath = make(map[string]sqliteDBStampKey)
-			}
-			hierarchyDBStampByPath[dbPath] = curStampVal
-			hierarchyDBStamp = curStamp
-			hierarchyDBStampVal = curStampVal
+		recordHierarchyDBRefreshLocked(dbPath, liveStampVal, liveHasStamp, doneAt, false)
+		cp := make(map[string]hierarchyMeta, len(hierarchyCache))
+		for k, v := range hierarchyCache {
+			cp[k] = v
+		}
+		if hierarchyDBStamp != "" {
+			hierarchyReadOnlySnap = cp
 		}
 		hierarchyMu.Unlock()
 		return res, nil
 	})
 
-	hierarchyMu.RLock()
-	cp := make(map[string]hierarchyMeta, len(hierarchyCache))
-	for k, v := range hierarchyCache {
-		cp[k] = v
-	}
-	hierarchyMu.RUnlock()
-	return cp
+	return snapshotHierarchyCacheReadOnly()
 }
 
 func fetchHierarchyViaSQLiteCLI(ctx context.Context, dbPath string) ([]sqliteHierarchyRow, error) {
@@ -1264,6 +1487,32 @@ func fetchSummariesViaPureGo(dbPath string) (map[string]map[string]interface{}, 
 		if title == "" {
 			title = "未命名会话"
 		}
+		isStandaloneFork := !r.IsSideQuestion && strings.TrimSpace(r.ForkParentConversationID) != ""
+		parentID := r.ParentConversationID
+		depth := r.NestingDepth
+		if r.IsSideQuestion || isStandaloneFork {
+			parentID = ""
+			depth = 0
+		}
+		ann := map[string]interface{}{
+			"title": title,
+		}
+		if strings.TrimSpace(r.AnnotationsProjectID) != "" {
+			ann["projectId"] = strings.TrimSpace(r.AnnotationsProjectID)
+		}
+		if r.HasAnnotationsArchived && r.AnnotationsArchived {
+			ann["archived"] = true
+		}
+		if r.HasAnnotationsPinned && r.AnnotationsPinned {
+			ann["pinned"] = true
+		}
+		if r.InteractivelyResumed {
+			ann["interactivelyResumed"] = true
+		}
+		trajAnn := make(map[string]interface{}, len(ann))
+		for k, v := range ann {
+			trajAnn[k] = v
+		}
 		entry := map[string]interface{}{
 			"cascadeId":            r.ConversationID,
 			"status":               normalizeLocalSummaryStatus(r.Status),
@@ -1271,18 +1520,23 @@ func fetchSummariesViaPureGo(dbPath string) (map[string]map[string]interface{}, 
 			"stepCount":            r.StepCount,
 			"summary":              r.Preview,
 			"workspaceUris":        parseLocalWorkspaceURIs(r.WorkspaceURIs),
-			"parentConversationId": r.ParentConversationID,
-			"nestingDepth":         r.NestingDepth,
+			"parentConversationId": parentID,
+			"nestingDepth":         depth,
+			"annotations":          ann,
 			"trajectory": map[string]interface{}{
-				"cascadeId": r.ConversationID,
-				"summary":   r.Preview,
-				"annotations": map[string]interface{}{
-					"title": title,
-				},
+				"cascadeId":   r.ConversationID,
+				"summary":     r.Preview,
+				"annotations": trajAnn,
 			},
+		}
+		if isStandaloneFork {
+			entry["forkParentConversationId"] = strings.TrimSpace(r.ForkParentConversationID)
 		}
 		if r.Source != "" {
 			entry["source"] = r.Source
+		}
+		if lui := strings.TrimSpace(r.LastUserInputTime); lui != "" {
+			entry["lastUserInputTime"] = lui
 		}
 		if r.IsSideQuestion {
 			entry["trajectoryType"] = "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION"
@@ -1346,14 +1600,18 @@ func fetchSummariesViaSQLiteCLI(ctx context.Context, dbPath string) (map[string]
 		return bytes.TrimSpace(outBuf.Bytes()), nil
 	}
 
+	const extendedWithPromptSQL = `SELECT conversation_id, COALESCE(title, '') AS title, COALESCE(preview, '') AS preview, COALESCE(step_count, 0) AS step_count, COALESCE(CAST(last_modified_time AS TEXT), '') AS last_modified_time, COALESCE(CAST(last_user_input_time AS TEXT), '') AS last_user_input_time, COALESCE(workspace_uris, '') AS workspace_uris, COALESCE(status, '') AS status, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(nesting_depth, 0) AS nesting_depth, COALESCE(source, '') AS source, COALESCE(project_id, '') AS project_id FROM conversation_summaries ORDER BY last_modified_time DESC`
 	const extendedSQL = `SELECT conversation_id, COALESCE(title, '') AS title, COALESCE(preview, '') AS preview, COALESCE(step_count, 0) AS step_count, COALESCE(CAST(last_modified_time AS TEXT), '') AS last_modified_time, COALESCE(workspace_uris, '') AS workspace_uris, COALESCE(status, '') AS status, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(nesting_depth, 0) AS nesting_depth, COALESCE(source, '') AS source, COALESCE(project_id, '') AS project_id FROM conversation_summaries ORDER BY last_modified_time DESC`
 	const legacySQL = `SELECT conversation_id, COALESCE(title, '') AS title, COALESCE(preview, '') AS preview, COALESCE(step_count, 0) AS step_count, COALESCE(CAST(last_modified_time AS TEXT), '') AS last_modified_time, COALESCE(workspace_uris, '') AS workspace_uris, COALESCE(status, '') AS status, COALESCE(parent_conversation_id, '') AS parent_conversation_id, COALESCE(nesting_depth, 0) AS nesting_depth FROM conversation_summaries ORDER BY last_modified_time DESC`
 
-	trimmed, err := runQuery(extendedSQL)
+	trimmed, err := runQuery(extendedWithPromptSQL)
 	if err != nil {
-		trimmed, err = runQuery(legacySQL)
+		trimmed, err = runQuery(extendedSQL)
 		if err != nil {
-			return nil, err
+			trimmed, err = runQuery(legacySQL)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -1368,6 +1626,7 @@ func fetchSummariesViaSQLiteCLI(ctx context.Context, dbPath string) (map[string]
 		Preview              string `json:"preview"`
 		StepCount            int    `json:"step_count"`
 		LastModifiedTime     string `json:"last_modified_time"`
+		LastUserInputTime    string `json:"last_user_input_time"`
 		WorkspaceURIs        string `json:"workspace_uris"`
 		Status               string `json:"status"`
 		ParentConversationID string `json:"parent_conversation_id"`
@@ -1386,6 +1645,13 @@ func fetchSummariesViaSQLiteCLI(ctx context.Context, dbPath string) (map[string]
 		if title == "" {
 			title = "未命名会话"
 		}
+		isStandaloneFork := isKnownStandaloneCascade(r.ConversationID)
+		parentID := r.ParentConversationID
+		depth := r.NestingDepth
+		if isStandaloneFork || defaultBtwTracker.isSideQuestion(r.ConversationID) {
+			parentID = ""
+			depth = 0
+		}
 		entry := map[string]interface{}{
 			"cascadeId":            r.ConversationID,
 			"status":               normalizeLocalSummaryStatus(r.Status),
@@ -1393,8 +1659,8 @@ func fetchSummariesViaSQLiteCLI(ctx context.Context, dbPath string) (map[string]
 			"stepCount":            r.StepCount,
 			"summary":              r.Preview,
 			"workspaceUris":        parseLocalWorkspaceURIs(r.WorkspaceURIs),
-			"parentConversationId": r.ParentConversationID,
-			"nestingDepth":         r.NestingDepth,
+			"parentConversationId": parentID,
+			"nestingDepth":         depth,
 			"trajectory": map[string]interface{}{
 				"cascadeId": r.ConversationID,
 				"summary":   r.Preview,
@@ -1405,6 +1671,9 @@ func fetchSummariesViaSQLiteCLI(ctx context.Context, dbPath string) (map[string]
 		}
 		if src := strings.TrimSpace(r.Source); src != "" {
 			entry["source"] = src
+		}
+		if lui := strings.TrimSpace(r.LastUserInputTime); lui != "" {
+			entry["lastUserInputTime"] = lui
 		}
 		if pid := strings.TrimSpace(r.ProjectID); pid != "" {
 			entry["trajectoryMetadata"] = map[string]interface{}{

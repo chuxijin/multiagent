@@ -590,7 +590,9 @@ func (p *Proxy) fetchUpstreamTrajectoryFullUncached(ctx context.Context, cascade
 	return &data, nil
 }
 
-const maxTrajectoryStepPages = 64
+// Allow paging up to 256 RPC pages (~50k+ steps at ~200 steps/page) so 14k+ step
+// sessions are not silently truncated at ~12.8k steps, while still guarding against loops.
+const maxTrajectoryStepPages = 256
 
 // decodeUpstreamTrajectoryStepsStreaming decodes a GetCascadeTrajectorySteps JSON payload
 // incrementally, compacting inline media per step without buffering huge responses in memory.
@@ -814,6 +816,10 @@ func (p *Proxy) fetchRemainingTrajectorySteps(
 // matches the cached trajectory entry, avoiding redundant regex/JSON scans across concurrent
 // WebSocket stream subscribers, HTTP message polls, and the background Watcher.
 func (p *Proxy) ParseTrajectoryDetailsCached(rawResp *upstreamTrajectoryResp) TrajectoryDetails {
+	return p.parseTrajectoryDetailsCachedOpts(rawResp, true)
+}
+
+func (p *Proxy) parseTrajectoryDetailsCachedOpts(rawResp *upstreamTrajectoryResp, recordEnrichment bool) TrajectoryDetails {
 	if rawResp == nil {
 		return TrajectoryDetails{}
 	}
@@ -863,7 +869,7 @@ func (p *Proxy) ParseTrajectoryDetailsCached(rawResp *upstreamTrajectoryResp) Tr
 			defaultTrajCache.evictTrajCacheLockedKeep(cid)
 		}
 		defaultTrajCache.trajCacheMu.Unlock()
-		if rawResp.NumTotalSteps > 0 || len(rawResp.Trajectory.Steps) > 0 || details.HasError || details.PendingInteraction != nil {
+		if recordEnrichment && (rawResp.NumTotalSteps > 0 || len(rawResp.Trajectory.Steps) > 0 || details.HasError || details.PendingInteraction != nil) {
 			stepCount := rawResp.NumTotalSteps
 			if stepCount <= 0 {
 				stepCount = len(rawResp.Trajectory.Steps)
@@ -876,7 +882,35 @@ func (p *Proxy) ParseTrajectoryDetailsCached(rawResp *upstreamTrajectoryResp) Tr
 
 // FetchTrajectoryDetails fetches and parses full trajectory details for a cascade.
 func (p *Proxy) FetchTrajectoryDetails(cascadeID string, maxAge time.Duration) (*TrajectoryDetails, error) {
-	return p.fetchTrajectoryDetailsWithHint(cascadeID, maxAge, watcherTailPatchHint{})
+	return p.fetchTrajectoryDetailsWithHintContext(context.Background(), cascadeID, maxAge, watcherTailPatchHint{})
+}
+
+// FetchTrajectoryDetailsContext fetches and parses full trajectory details for a cascade,
+// honoring caller cancellation/deadlines on upstream RPCs.
+func (p *Proxy) FetchTrajectoryDetailsContext(ctx context.Context, cascadeID string, maxAge time.Duration) (*TrajectoryDetails, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return p.fetchTrajectoryDetailsWithHintContext(ctx, cascadeID, maxAge, watcherTailPatchHint{})
+}
+
+// HasActiveSubagentOrSwarm reports whether cascadeID currently has running/waiting subagents
+// or actively working Swarm workers according to the cached watcher summary snapshot.
+func (p *Proxy) HasActiveSubagentOrSwarm(cascadeID string, maxAge time.Duration) bool {
+	if p == nil || strings.TrimSpace(cascadeID) == "" {
+		return false
+	}
+	snap, err := p.FetchWatcherCascadeSnapshot(maxAge, time.Now())
+	if err != nil || snap == nil {
+		return false
+	}
+	if snap.RunningSubagents[cascadeID] || snap.WaitingSubagents[cascadeID] {
+		return true
+	}
+	if sw := snap.SwarmStates[cascadeID]; sw != nil && sw.IsActivelyWorking() {
+		return true
+	}
+	return false
 }
 
 // FetchTrajectoryDetailsForRunningWatcher 在后台 Watcher 轮询稳态 RUNNING 会话时，
@@ -888,23 +922,27 @@ func (p *Proxy) FetchTrajectoryDetailsForRunningWatcher(
 	summaryStatus string,
 	summarySteps int,
 ) (*TrajectoryDetails, error) {
-	return p.fetchTrajectoryDetailsWithHint(cascadeID, maxAge, watcherTailPatchHint{
+	return p.fetchTrajectoryDetailsWithHintContext(context.Background(), cascadeID, maxAge, watcherTailPatchHint{
 		enabled:       true,
 		summaryStatus: summaryStatus,
 		summarySteps:  summarySteps,
 	})
 }
 
-func (p *Proxy) fetchTrajectoryDetailsWithHint(
+func (p *Proxy) fetchTrajectoryDetailsWithHintContext(
+	ctx context.Context,
 	cascadeID string,
 	maxAge time.Duration,
 	hint watcherTailPatchHint,
 ) (*TrajectoryDetails, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	port, token := p.ActiveUpstream()
 	if port == 0 {
 		return nil, fmt.Errorf("antigravity upstream not connected")
 	}
-	rawResp, err := p.fetchUpstreamTrajectoryWithMaxAgeHintContext(context.Background(), cascadeID, port, token, maxAge, hint)
+	rawResp, err := p.fetchUpstreamTrajectoryWithMaxAgeHintContext(ctx, cascadeID, port, token, maxAge, hint)
 	if err != nil {
 		return nil, err
 	}
@@ -916,7 +954,7 @@ func (p *Proxy) fetchTrajectoryDetailsWithHint(
 		} else {
 			subFrame = p.newWarmSubagentFrameView(port, token)
 		}
-		p.attachWaitingSubagentPendingInteraction(context.Background(), cascadeID, &details, subFrame, port, token)
+		p.attachWaitingSubagentPendingInteraction(ctx, cascadeID, &details, subFrame, port, token)
 	}
 	if isUntitledPlaceholderTitle(details.Title) {
 		if t := p.lookupCascadeTitle(cascadeID, port, token); t != "" {
@@ -967,14 +1005,17 @@ func summaryFieldInt(s map[string]interface{}, key string) int {
 	}
 }
 
-const staleSubagentBusyMaxAge = 6 * time.Hour
+const (
+	staleSubagentBusyMaxAge    = 6 * time.Hour
+	staleSubagentRunningMaxAge = 12 * time.Hour
+)
 
 func isSubagentBusyFresh(status string, modTime, now time.Time) bool {
-	if status == "CASCADE_RUN_STATUS_RUNNING" {
-		return true
-	}
 	if modTime.IsZero() || now.IsZero() {
 		return true
+	}
+	if status == "CASCADE_RUN_STATUS_RUNNING" {
+		return now.Sub(modTime) <= staleSubagentRunningMaxAge
 	}
 	return now.Sub(modTime) <= staleSubagentBusyMaxAge
 }
@@ -1063,26 +1104,60 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 	parsedEntries := decodeRawSummariesCached(rawEntries, sigByID)
 
 	summaries := make(map[string]map[string]interface{}, len(parsedEntries))
+	hierarchyByID := make(map[string]hierarchyMeta, len(parsedEntries))
 	needHierarchy := make(map[string]map[string]interface{})
+	var hierarchyOverridden map[string]bool
+
+	hierarchyMu.RLock()
 	for id, cs := range parsedEntries {
 		if isRemoteControlMirrorSummary(cs.data) {
 			continue
 		}
-		summaries[id] = cs.data
-		if cs.parentID == "" {
-			needHierarchy[id] = shallowCopySummaryMap(cs.data)
+		h, inCache := hierarchyCache[id]
+		if inCache && (h.parentID != "" || h.depth > 0 || h.hiddenAlways || h.defaultCLIProject || h.hasSubagentOrScript || h.isStandaloneFork || h.interactivelyResumed) {
+			hierarchyByID[id] = h
 		}
+		if cs.parentID == "" {
+			if inCache {
+				isNonSub := cs.isSideQuestion || isKnownStandaloneCascade(id) || isStandaloneForkSummaryMap(cs.data) || h.isStandaloneFork
+				if !isNonSub && h.parentID != "" {
+					enriched := shallowCopySummaryMap(cs.data)
+					enriched["parentConversationId"] = h.parentID
+					if h.depth > 0 {
+						enriched["nestingDepth"] = h.depth
+					}
+					if hierarchyOverridden == nil {
+						hierarchyOverridden = make(map[string]bool)
+					}
+					hierarchyOverridden[id] = true
+					summaries[id] = enriched
+					continue
+				}
+				if cs.status == "CASCADE_RUN_STATUS_RUNNING" {
+					needHierarchy[id] = shallowCopySummaryMap(cs.data)
+				}
+			} else {
+				needHierarchy[id] = shallowCopySummaryMap(cs.data)
+			}
+		}
+		summaries[id] = cs.data
 	}
+	hierarchyMu.RUnlock()
 
 	candidates := p.antigravityHomeCandidates()
+	candidatesPrefix := candidatesCachePrefix(candidates)
 
-	var hierarchyOverridden map[string]bool
 	if len(needHierarchy) > 0 {
 		hCtx, hCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		EnrichSummariesHierarchyForDB(hCtx, p.getAntigravityDBPathInDirs(candidates), needHierarchy)
 		hCancel()
+		hierarchyMu.RLock()
 		for id, enriched := range needHierarchy {
-			if extractSummaryParentID(enriched) != "" {
+			if h, ok := hierarchyCache[id]; ok && (h.parentID != "" || h.depth > 0 || h.hiddenAlways || h.defaultCLIProject || h.hasSubagentOrScript || h.isStandaloneFork || h.interactivelyResumed) {
+				hierarchyByID[id] = h
+			}
+			isNonSub := isSideQuestionTrajectoryMap(enriched, id) || isKnownStandaloneCascade(id) || isStandaloneForkSummaryMap(enriched) || hierarchyByID[id].isStandaloneFork
+			if !isNonSub && extractSummaryParentID(enriched) != "" {
 				if hierarchyOverridden == nil {
 					hierarchyOverridden = make(map[string]bool)
 				}
@@ -1090,6 +1165,7 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 				summaries[id] = enriched
 			}
 		}
+		hierarchyMu.RUnlock()
 	}
 
 	if zombies := p.filterDeletedZombieSummaries(summaries); len(zombies) > 0 {
@@ -1117,7 +1193,7 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 			if !cs.modTime.IsZero() {
 				rawModTimes[id] = cs.modTime
 			}
-			if cs.isSubagent {
+			if cs.isSubagent && !cs.isSideQuestion && !isKnownStandaloneCascade(id) && !isStandaloneForkSummaryMap(cs.data) {
 				subagentIDs[id] = true
 				if cs.parentID != "" {
 					subagentParents[id] = cs.parentID
@@ -1158,6 +1234,12 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 	}
 	for pid, children := range snapshotSubagentLinks() {
 		for _, cid := range children {
+			if cs := parsedEntries[cid]; cs != nil && (cs.isSideQuestion || isStandaloneForkSummaryMap(cs.data)) {
+				continue
+			}
+			if isKnownStandaloneCascade(cid) || defaultBtwTracker.isSideQuestion(cid) || isStandaloneForkSummaryMap(summaries[cid]) {
+				continue
+			}
 			if subagentParents[cid] == "" {
 				subagentParents[cid] = pid
 			}
@@ -1212,10 +1294,10 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 			ancestor := resolveVisibleAncestor(id)
 			if ancestor != "" {
 				subagentAncestors[id] = ancestor
-				if waitingSteps, _ := s["waitingSteps"].([]interface{}); len(waitingSteps) > 0 {
+				if waitingSteps, _ := s["waitingSteps"].([]interface{}); len(waitingSteps) > 0 && isSubagentBusyFresh(rawStatuses[id], rawModTimes[id], now) {
 					waitingSubagentsByAncestor[ancestor] = append(waitingSubagentsByAncestor[ancestor], id)
 				}
-				if rawStatuses[id] == "CASCADE_RUN_STATUS_RUNNING" || rawStatuses[id] == "CASCADE_RUN_STATUS_BUSY" || (rawBusy[id] && isSubagentBusyFresh(rawStatuses[id], rawModTimes[id], now)) {
+				if (rawStatuses[id] == "CASCADE_RUN_STATUS_RUNNING" || rawStatuses[id] == "CASCADE_RUN_STATUS_BUSY" || rawBusy[id]) && isSubagentBusyFresh(rawStatuses[id], rawModTimes[id], now) {
 					activeSubagentsByAncestor[ancestor] = append(activeSubagentsByAncestor[ancestor], id)
 				} else {
 					idleSubagentsByAncestor[ancestor] = append(idleSubagentsByAncestor[ancestor], id)
@@ -1232,29 +1314,31 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 			continue
 		}
 		cs := parsedEntries[id]
-		hierarchyMu.RLock()
-		hMeta := hierarchyCache[id]
-		hierarchyMu.RUnlock()
-		if (cs != nil && !hierarchyOverridden[id] && cs.isHiddenAlways) ||
+		hMeta := hierarchyByID[id]
+		isStandalone := isKnownStandaloneCascade(id) || isStandaloneForkSummaryMap(s) || hMeta.isStandaloneFork
+		resumed := (cs != nil && !hierarchyOverridden[id] && cs.isInteractivelyResumed) || isSummaryInteractivelyResumed(s) || hMeta.interactivelyResumed
+		if !isStandalone && ((cs != nil && !hierarchyOverridden[id] && cs.isHiddenAlways) ||
 			isHiddenConversationMap(s, id) ||
-			hMeta.hiddenAlways ||
-			hMeta.hasSubagentOrScript {
+			(!resumed && hMeta.hiddenAlways) ||
+			hMeta.hasSubagentOrScript) {
 			delete(summaries, id)
 			continue
 		}
-		if !isCLIUpstream {
+		if !isCLIUpstream && !isStandalone && !resumed {
 			summaryDefCLI := isDefaultCLISessionMap(s, id)
 			summaryAnnPID := summaryAnnotationProjectID(s)
+			summaryMetaPID := summaryMetaProjectID(s)
 			if cs != nil && !hierarchyOverridden[id] {
 				summaryDefCLI = cs.isDefaultCLISession
 				summaryAnnPID = cs.annProjectID
+				summaryMetaPID = cs.metaProjectID
 			}
 			if summaryDefCLI || hMeta.defaultCLIProject {
 				diskPID := ""
 				if summaryAnnPID == "" && !isCloudSummaryMap(s) && !p.IsCloudCascade(id) && !p.IsRemoteControlCascade(id) {
-					diskPID = readAnnotationFieldsInDirs(candidates, id).projectID
+					diskPID = readAnnotationFieldsInDirsWithPrefix(candidates, candidatesPrefix, id).projectID
 				}
-				if isDefaultCLISessionWithOverrides(summaryDefCLI, hMeta.defaultCLIProject, summaryAnnPID, diskPID) {
+				if isDefaultCLISessionWithOverrides(summaryDefCLI, hMeta.defaultCLIProject, summaryAnnPID, diskPID, summaryMetaPID) {
 					delete(summaries, id)
 					continue
 				}
@@ -1284,14 +1368,17 @@ func (p *Proxy) FetchWatcherCascadeSnapshot(maxAge time.Duration, now time.Time)
 	swarmStates := make(map[string]*SwarmActivityState)
 	hasIdleLiveSwarm := false
 	for id, s := range summaries {
-		if isCascadeArchivedInDirs(candidates, id, s) {
+		if isSummaryArchived(s) || (id != "" && func() bool {
+			af := readAnnotationFieldsInDirsWithPrefix(candidates, candidatesPrefix, id)
+			return af.hasArchived && af.archived
+		}()) {
 			archivedIDs[id] = true
 			continue
 		}
 		if s == nil {
 			continue
 		}
-		if sw := inspectSwarmActivityForWatcherInDirs(candidates, id, rawStatuses, rawBusy, rawModTimes, now); sw != nil && sw.HasSwarm {
+		if sw := inspectSwarmActivityForWatcherInDirsWithPrefix(candidates, candidatesPrefix, id, rawStatuses, rawBusy, rawModTimes, now); sw != nil && sw.HasSwarm {
 			swarmStates[id] = sw
 			if sw.IsActivelyWorking() {
 				runningSubagents[id] = true

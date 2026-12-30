@@ -290,6 +290,7 @@ func (c *trackedStreamConn) Close() error {
 }
 
 type tunnelGroup struct {
+	tenant       *relayTenant
 	domain       string
 	shortID      string
 	ownerHash    string
@@ -512,7 +513,7 @@ func allowedRelayCORSOrigin(reqHost, rawOrigin string) string {
 		return ""
 	}
 	oh := strings.ToLower(strings.Trim(u.Hostname(), "[]"))
-	if oh == "" {
+	if oh == "" || strings.HasSuffix(oh, ".") {
 		return ""
 	}
 	if oh == sid+".multigravity.app" || oh == sid+".jiuge.space" {

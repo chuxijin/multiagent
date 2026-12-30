@@ -59,8 +59,14 @@ type liveTextCacheEntry struct {
 	UpdatedAt  string `json:"updatedAt"`
 }
 
+type focusDebounceEntry struct {
+	timer *time.Timer
+	gen   uint64
+	text  string
+}
+
 type liveTextTranslatorState struct {
-	mu                     sync.Mutex
+	mu                     sync.RWMutex
 	flushMu                sync.Mutex
 	loaded                 bool
 	cachePath              string
@@ -68,28 +74,42 @@ type liveTextTranslatorState struct {
 	inFlight               map[string]chan struct{}
 	failBackoff            map[string]time.Time
 	cascadeVersion         map[string]uint64
-	focusDebounceTimers    map[string]*time.Timer
-	focusDebounceGen       map[string]uint64
-	focusPendingText       map[string]string
+	focusDebounceSeq       uint64
+	focusDebounce          map[string]focusDebounceEntry
 	lastSummaryEventNotify time.Time
 	prefsVersion           uint64
 	dirty                  bool
 	flushSeq               uint64
 	flushedSeq             uint64
 	flushTimer             *time.Timer
+	closed                 bool
+	ctx                    context.Context
+	cancel                 context.CancelFunc
+	wg                     sync.WaitGroup
+}
+
+func (lt *liveTextTranslatorState) baseContextLocked() context.Context {
+	if lt.ctx == nil {
+		lt.ctx, lt.cancel = context.WithCancel(context.Background())
+	}
+	return lt.ctx
+}
+
+func (lt *liveTextTranslatorState) isClosed() bool {
+	lt.mu.RLock()
+	closed := lt.closed
+	lt.mu.RUnlock()
+	return closed
 }
 
 func liveTextCacheFilePath() string {
 	return filepath.Join(config.GetDataDir(), "live_text_translations.json")
 }
 
-func (lt *liveTextTranslatorState) ensureLoadedLocked() {
-	want := liveTextCacheFilePath()
-	if lt.loaded && lt.cachePath == want {
-		return
+func (lt *liveTextTranslatorState) initMapsLocked() {
+	if lt.cache == nil {
+		lt.cache = make(map[string]liveTextCacheEntry)
 	}
-	lt.cachePath = want
-	lt.cache = make(map[string]liveTextCacheEntry)
 	if lt.inFlight == nil {
 		lt.inFlight = make(map[string]chan struct{})
 	}
@@ -99,15 +119,52 @@ func (lt *liveTextTranslatorState) ensureLoadedLocked() {
 	if lt.cascadeVersion == nil {
 		lt.cascadeVersion = make(map[string]uint64)
 	}
-	if lt.focusDebounceTimers == nil {
-		lt.focusDebounceTimers = make(map[string]*time.Timer)
+	if lt.focusDebounce == nil {
+		lt.focusDebounce = make(map[string]focusDebounceEntry)
 	}
-	if lt.focusDebounceGen == nil {
-		lt.focusDebounceGen = make(map[string]uint64)
+}
+
+// ensureLoaded performs cold disk read & JSON unmarshal OUTSIDE lt.mu so concurrent readers
+// never stall behind filesystem I/O, using an RLock fast path when already warm.
+func (lt *liveTextTranslatorState) ensureLoaded(want string) {
+	lt.mu.RLock()
+	if lt.loaded && lt.cachePath == want {
+		lt.mu.RUnlock()
+		return
 	}
-	if lt.focusPendingText == nil {
-		lt.focusPendingText = make(map[string]string)
+	lt.mu.RUnlock()
+
+	var parsed map[string]liveTextCacheEntry
+	if data, err := os.ReadFile(want); err == nil {
+		if err := json.Unmarshal(data, &parsed); err != nil {
+			slog.Warn("[LiveTextTranslate] Failed to parse live_text_translations.json, starting fresh", "err", err)
+			parsed = nil
+		}
 	}
+
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	if lt.loaded && lt.cachePath == want {
+		return
+	}
+	lt.cachePath = want
+	if parsed != nil {
+		lt.cache = parsed
+	} else {
+		lt.cache = make(map[string]liveTextCacheEntry)
+	}
+	lt.initMapsLocked()
+	lt.loaded = true
+}
+
+func (lt *liveTextTranslatorState) ensureLoadedLocked() {
+	want := liveTextCacheFilePath()
+	if lt.loaded && lt.cachePath == want {
+		return
+	}
+	lt.cachePath = want
+	lt.cache = make(map[string]liveTextCacheEntry)
+	lt.initMapsLocked()
 	lt.loaded = true
 
 	data, err := os.ReadFile(want)
@@ -125,6 +182,9 @@ func (lt *liveTextTranslatorState) ensureLoadedLocked() {
 }
 
 func (lt *liveTextTranslatorState) scheduleDiskFlushLocked() {
+	if lt.closed {
+		return
+	}
 	lt.dirty = true
 	if lt.flushTimer != nil {
 		return
@@ -140,17 +200,25 @@ func (lt *liveTextTranslatorState) scheduleDiskFlushLocked() {
 
 func (lt *liveTextTranslatorState) stopTimers() {
 	lt.mu.Lock()
+	lt.closed = true
+	lt.dirty = false
 	if lt.flushTimer != nil {
 		lt.flushTimer.Stop()
 		lt.flushTimer = nil
 	}
-	for id, tmr := range lt.focusDebounceTimers {
-		if tmr != nil {
-			tmr.Stop()
+	for id, ent := range lt.focusDebounce {
+		if ent.timer != nil {
+			ent.timer.Stop()
 		}
-		delete(lt.focusDebounceTimers, id)
+		delete(lt.focusDebounce, id)
 	}
+	cancel := lt.cancel
 	lt.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	lt.wg.Wait()
 
 	// Wait for any in-flight disk write to complete before shutdown returns.
 	lt.flushMu.Lock()
@@ -167,7 +235,8 @@ func (lt *liveTextTranslatorState) flushToDiskIfPathMatches(expectedPath string)
 		lt.flushTimer.Stop()
 		lt.flushTimer = nil
 	}
-	if !lt.dirty || lt.cachePath == "" {
+	if lt.closed || !lt.dirty || lt.cachePath == "" {
+		lt.dirty = false
 		lt.mu.Unlock()
 		return
 	}
@@ -185,7 +254,9 @@ func (lt *liveTextTranslatorState) flushToDiskIfPathMatches(expectedPath string)
 	for k, v := range lt.cache {
 		snap[k] = v
 	}
+	lt.wg.Add(1)
 	lt.mu.Unlock()
+	defer lt.wg.Done()
 
 	data, err := json.Marshal(snap)
 	if err != nil {
@@ -194,7 +265,7 @@ func (lt *liveTextTranslatorState) flushToDiskIfPathMatches(expectedPath string)
 	payload := append(data, '\n')
 
 	lt.flushMu.Lock()
-	if seq <= lt.flushedSeq || liveTextCacheFilePath() != path {
+	if lt.isClosed() || seq <= lt.flushedSeq || liveTextCacheFilePath() != path {
 		lt.flushMu.Unlock()
 		return
 	}
@@ -206,7 +277,7 @@ func (lt *liveTextTranslatorState) flushToDiskIfPathMatches(expectedPath string)
 
 	if writeErr != nil {
 		lt.mu.Lock()
-		if lt.cachePath == path && liveTextCacheFilePath() == path {
+		if !lt.closed && lt.cachePath == path && liveTextCacheFilePath() == path {
 			lt.scheduleDiskFlushLocked()
 		}
 		lt.mu.Unlock()
@@ -300,12 +371,12 @@ func (lt *liveTextTranslatorState) PurgeCascade(cascadeID string) {
 	}
 	lt.mu.Lock()
 	delete(lt.cascadeVersion, cid)
-	if tmr := lt.focusDebounceTimers[cid]; tmr != nil {
-		tmr.Stop()
-		delete(lt.focusDebounceTimers, cid)
+	if ent, ok := lt.focusDebounce[cid]; ok {
+		if ent.timer != nil {
+			ent.timer.Stop()
+		}
+		delete(lt.focusDebounce, cid)
 	}
-	delete(lt.focusDebounceGen, cid)
-	delete(lt.focusPendingText, cid)
 	lt.mu.Unlock()
 }
 
@@ -342,15 +413,54 @@ func (p *Proxy) liveTextTranslateSignature(cascadeID string) string {
 		return ""
 	}
 	lt := &p.liveTextTranslator
-	lt.mu.Lock()
+	lt.mu.RLock()
 	pv := lt.prefsVersion
 	cv := lt.cascadeVersion[cascadeID]
-	lt.mu.Unlock()
+	lt.mu.RUnlock()
 	return fmt.Sprintf("%d:%d", pv, cv)
 }
 
 func normalizeLiveTextKey(raw string) string {
-	return stepPlanMultiSpaceRe.ReplaceAllString(strings.TrimSpace(raw), " ")
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	needsCollapse := false
+	prevSpace := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' {
+			if prevSpace {
+				needsCollapse = true
+				break
+			}
+			prevSpace = true
+		} else if c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			needsCollapse = true
+			break
+		} else {
+			prevSpace = false
+		}
+	}
+	if !needsCollapse {
+		return s
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	inWS := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			if !inWS {
+				sb.WriteByte(' ')
+				inWS = true
+			}
+			continue
+		}
+		inWS = false
+		sb.WriteByte(c)
+	}
+	return sb.String()
 }
 
 func makeLiveTextCacheKey(kind, targetLang, original string) string {
@@ -408,6 +518,9 @@ func liveTextNeedsTranslation(raw, targetLang string) bool {
 		return false
 	}
 	if strings.HasPrefix(t, "/") || strings.Contains(t, "/Users/") || strings.Contains(t, "/home/") || strings.Contains(t, `C:\`) {
+		return false
+	}
+	if looksLikeBareCodeToken(t) || looksLikeShellCommand(t) || looksLikeLowercaseIdentifierSlug(t) {
 		return false
 	}
 
@@ -590,12 +703,16 @@ func cleanLiveTranslatedOutput(raw string, maxRunes int) string {
 }
 
 func (p *Proxy) lookupLiveTextTranslation(kind, targetLang, original string) (string, bool) {
-	key := makeLiveTextCacheKey(kind, targetLang, original)
 	lt := &p.liveTextTranslator
-	lt.mu.Lock()
-	lt.ensureLoadedLocked()
+	lt.ensureLoaded(liveTextCacheFilePath())
+	return lt.lookupLoaded(kind, targetLang, original)
+}
+
+func (lt *liveTextTranslatorState) lookupLoaded(kind, targetLang, original string) (string, bool) {
+	key := makeLiveTextCacheKey(kind, targetLang, original)
+	lt.mu.RLock()
 	entry, ok := lt.cache[key]
-	lt.mu.Unlock()
+	lt.mu.RUnlock()
 	if !ok || strings.TrimSpace(entry.Translated) == "" {
 		return "", false
 	}
@@ -651,6 +768,19 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 	if !ok {
 		return nil
 	}
+	lt := &p.liveTextTranslator
+	lt.ensureLoaded(liveTextCacheFilePath())
+	normTargetLang := strings.ToLower(strings.TrimSpace(targetLang))
+	lookupCached := func(kind, original string) (string, bool) {
+		key := kind + "|" + normTargetLang + "|" + normalizeLiveTextKey(original)
+		lt.mu.RLock()
+		entry, hit := lt.cache[key]
+		lt.mu.RUnlock()
+		if !hit || strings.TrimSpace(entry.Translated) == "" {
+			return "", false
+		}
+		return entry.Translated, true
+	}
 
 	applied := make(map[string]string)
 	recordApplied := func(orig, tr string) {
@@ -683,7 +813,7 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 				if !liveTextNeedsTranslation(orig, targetLang) {
 					return
 				}
-				if _, cached := p.lookupLiveTextTranslation(liveTextKindStep, targetLang, orig); cached {
+				if _, cached := lookupCached(liveTextKindStep, orig); cached {
 					return
 				}
 				missingSteps = append(missingSteps, orig)
@@ -705,6 +835,16 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 			if prefs.TitleTranslateEnabled {
 				if dt := strings.TrimSpace(details.Title); dt != "" && titleNeedsTranslation(dt, targetLang) {
 					addAuxStepPhrase(dt)
+				}
+				if details.BranchOrigin != nil {
+					if pt := strings.TrimSpace(details.BranchOrigin.ParentTitle); pt != "" && titleNeedsTranslation(pt, targetLang) {
+						addAuxStepPhrase(pt)
+					}
+				}
+				for _, sq := range details.SideQuestions {
+					if st := strings.TrimSpace(sq.Title); st != "" && titleNeedsTranslation(st, targetLang) {
+						addAuxStepPhrase(st)
+					}
 				}
 			}
 			if prefs.StepPlanTranslateEnabled {
@@ -753,7 +893,7 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 				if !liveTextNeedsTranslation(orig, targetLang) {
 					return
 				}
-				if _, cached := p.lookupLiveTextTranslation(liveTextKindFocus, targetLang, orig); cached {
+				if _, cached := lookupCached(liveTextKindFocus, orig); cached {
 					return
 				}
 				missingFocus = append(missingFocus, orig)
@@ -776,9 +916,21 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 
 	if prefs.TitleTranslateEnabled {
 		if dt := strings.TrimSpace(details.Title); dt != "" {
-			if tr, hit := p.lookupLiveTextTranslation(liveTextKindStep, targetLang, dt); hit && tr != "" {
+			if tr, hit := lookupCached(liveTextKindStep, dt); hit && tr != "" {
 				recordApplied(dt, tr)
 				details.Title = tr
+			}
+		}
+		if details.BranchOrigin != nil {
+			if pt := strings.TrimSpace(details.BranchOrigin.ParentTitle); pt != "" {
+				if tr, hit := lookupCached(liveTextKindStep, pt); hit && tr != "" {
+					recordApplied(pt, tr)
+					if tr != pt {
+						originCopy := *details.BranchOrigin
+						originCopy.ParentTitle = tr
+						details.BranchOrigin = &originCopy
+					}
+				}
 			}
 		}
 	}
@@ -796,7 +948,7 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 	// 1. Apply cached StepPlan translations.
 	if prefs.StepPlanTranslateEnabled {
 		stepLookup := func(orig string) (string, bool) {
-			return p.lookupLiveTextTranslation(liveTextKindStep, targetLang, orig)
+			return lookupCached(liveTextKindStep, orig)
 		}
 		for i := range details.AllMessages {
 			if details.AllMessages[i].StepPlan == nil {
@@ -821,7 +973,7 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 			if ft == "" {
 				continue
 			}
-			if tr, ok := p.lookupLiveTextTranslation(liveTextKindFocus, targetLang, ft); ok && tr != "" {
+			if tr, ok := lookupCached(liveTextKindFocus, ft); ok && tr != "" {
 				recordApplied(ft, tr)
 				if tr != ft {
 					mc := ensureMsgsCopy()
@@ -830,7 +982,7 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 			}
 		}
 		if af := strings.TrimSpace(details.ActiveFocus); af != "" {
-			if tr, ok := p.lookupLiveTextTranslation(liveTextKindFocus, targetLang, af); ok && tr != "" {
+			if tr, ok := lookupCached(liveTextKindFocus, af); ok && tr != "" {
 				recordApplied(af, tr)
 				if tr != af {
 					details.ActiveFocus = tr
@@ -915,28 +1067,28 @@ func (p *Proxy) ApplyLiveTextTranslations(cascadeID string, details *TrajectoryD
 				details.SubagentRole = tr
 			}
 		}
+	}
 
-		if len(details.SideQuestions) > 0 {
-			var sqCopy []SideQuestionCardItem
-			for i, sq := range details.SideQuestions {
-				st := strings.TrimSpace(sq.Title)
-				if st == "" {
-					continue
-				}
-				if tr, ok := p.lookupLiveTextTranslation(liveTextKindStep, targetLang, st); ok && tr != "" {
-					recordApplied(st, tr)
-					if tr != st {
-						if sqCopy == nil {
-							sqCopy = make([]SideQuestionCardItem, len(details.SideQuestions))
-							copy(sqCopy, details.SideQuestions)
-						}
-						sqCopy[i].Title = tr
+	if (prefs.TitleTranslateEnabled || prefs.StepPlanTranslateEnabled || prefs.FocusTranslateEnabled) && len(details.SideQuestions) > 0 {
+		var sqCopy []SideQuestionCardItem
+		for i, sq := range details.SideQuestions {
+			st := strings.TrimSpace(sq.Title)
+			if st == "" {
+				continue
+			}
+			if tr, ok := p.lookupLiveTextTranslation(liveTextKindStep, targetLang, st); ok && tr != "" {
+				recordApplied(st, tr)
+				if tr != st {
+					if sqCopy == nil {
+						sqCopy = make([]SideQuestionCardItem, len(details.SideQuestions))
+						copy(sqCopy, details.SideQuestions)
 					}
+					sqCopy[i].Title = tr
 				}
 			}
-			if sqCopy != nil {
-				details.SideQuestions = sqCopy
-			}
+		}
+		if sqCopy != nil {
+			details.SideQuestions = sqCopy
 		}
 	}
 
@@ -969,6 +1121,10 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 	now := time.Now()
 	lt := &p.liveTextTranslator
 	lt.mu.Lock()
+	if lt.closed {
+		lt.mu.Unlock()
+		return nil
+	}
 	lt.ensureLoadedLocked()
 
 	var toTranslate []string
@@ -992,11 +1148,14 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 		toTranslate = append(toTranslate, orig)
 		toKeys = append(toKeys, key)
 	}
-	lt.mu.Unlock()
-
 	if len(toTranslate) == 0 {
+		lt.mu.Unlock()
 		return waitChs
 	}
+	baseCtx := lt.baseContextLocked()
+	lt.wg.Add(1)
+	lt.mu.Unlock()
+
 	waitChs = append(waitChs, batchDone)
 
 	snap := p.translationSnapshot()
@@ -1010,6 +1169,7 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 			}
 			lt.mu.Unlock()
 			close(batchDone)
+			lt.wg.Done()
 		}()
 
 		startedAt := time.Now()
@@ -1044,7 +1204,7 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 		rateLimited := false
 		useMachine := snap.UsesMachineRoute(targetLang)
 		for start := 0; start < len(toTranslate); start += maxLiveChunk {
-			if !snap.current(p) {
+			if baseCtx.Err() != nil || !snap.current(p) {
 				return
 			}
 			end := start + maxLiveChunk
@@ -1056,7 +1216,7 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 			for j := range chunkItems {
 				chunkIdx[j] = start + j
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), liveTextBatchTimeout)
+			ctx, cancel := context.WithTimeout(baseCtx, liveTextBatchTimeout)
 			if useMachine {
 				rows, err := p.translateMachine(ctx, snap.machineRouteSnapshot(targetLang), targetLang, chunkItems)
 				cancel()
@@ -1091,6 +1251,9 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 			extractBatch(rawResp, chunkIdx)
 		}
 
+		if baseCtx.Err() != nil {
+			return
+		}
 		if len(accepted) == 0 && lastCallErr != nil {
 			slog.Debug("[LiveTextTranslate] step batch failed", "cascade_id", shortCascadeID(cascadeID), "count", len(toTranslate), "err", lastCallErr)
 			engMode, prov, mdl := snap.logMeta(usedModel)
@@ -1140,8 +1303,8 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 				missingIdx = append(missingIdx, i)
 			}
 		}
-		if !useMachine && snap.current(p) && !rateLimited && len(missingIdx) > 0 && len(missingIdx) <= maxLiveChunk {
-			fbCtx, fbCancel := context.WithTimeout(context.Background(), liveTextBatchTimeout)
+		if !useMachine && baseCtx.Err() == nil && snap.current(p) && !rateLimited && len(missingIdx) > 0 && len(missingIdx) <= maxLiveChunk {
+			fbCtx, fbCancel := context.WithTimeout(baseCtx, liveTextBatchTimeout)
 			fbModel := p.ResolveTranslationFallbackModel(fbCtx, usedModel.Enum)
 			if fbModel != nil {
 				subItems := make([]string, len(missingIdx))
@@ -1158,12 +1321,15 @@ func (p *Proxy) scheduleStepPlanTranslationBatch(cascadeID string, items []strin
 			fbCancel()
 		}
 
+		if baseCtx.Err() != nil {
+			return
+		}
 		updated := false
 		translatedCount := 0
 		var samples []TranslationLogSample
 		shouldNotifySummaryEvent := false
 		lt.mu.Lock()
-		if !snap.current(p) {
+		if lt.closed || !snap.current(p) {
 			lt.mu.Unlock()
 			return
 		}
@@ -1281,6 +1447,13 @@ func (p *Proxy) ApplyLiveSummaryTitleTranslationsForLang(summaries map[string]ma
 	ts := &p.titleTranslator
 	ts.mu.Lock()
 	ts.ensureInitLocked()
+	// baselineIDs is an immutable map snapshot replaced only on re-enable, so reading
+	// the map reference after releasing ts.mu avoids holding ts.mu across 500+ items and nested locks.
+	baselineIDs := ts.baselineIDs
+	ts.mu.Unlock()
+
+	lt := &p.liveTextTranslator
+	lt.ensureLoaded(liveTextCacheFilePath())
 	var missing []string
 	seen := make(map[string]bool)
 	isCLIUpstream := p.isCLIUpstreamForVisibility()
@@ -1295,6 +1468,35 @@ func (p *Proxy) ApplyLiveSummaryTitleTranslationsForLang(summaries map[string]ma
 			ann = a
 			if t, ok := a["title"].(string); ok {
 				annTitle = strings.TrimSpace(t)
+			}
+			// 0-cost read-only overlay onto parent annotations.sideQuestionTitles when translations are cached.
+			if rawSQTitles, ok := a["sideQuestionTitles"].(map[string]interface{}); ok && len(rawSQTitles) > 0 {
+				var patchedSQ map[string]interface{}
+				for sid, rawTitle := range rawSQTitles {
+					st, _ := rawTitle.(string)
+					st = strings.TrimSpace(st)
+					if st == "" || !titleNeedsTranslation(st, targetLang) {
+						continue
+					}
+					if tr, hit := lt.lookupLoaded(liveTextKindStep, targetLang, st); hit && tr != "" && tr != st {
+						if patchedSQ == nil {
+							patchedSQ = make(map[string]interface{}, len(rawSQTitles))
+							for k, v := range rawSQTitles {
+								patchedSQ[k] = v
+							}
+						}
+						patchedSQ[sid] = tr
+					}
+				}
+				if patchedSQ != nil {
+					annCopy := make(map[string]interface{}, len(a))
+					for k, v := range a {
+						annCopy[k] = v
+					}
+					annCopy["sideQuestionTitles"] = patchedSQ
+					s["annotations"] = annCopy
+					ann = annCopy
+				}
 			}
 		}
 		summaryTitle, _ := s["summary"].(string)
@@ -1317,7 +1519,7 @@ func (p *Proxy) ApplyLiveSummaryTitleTranslationsForLang(summaries map[string]ma
 		}
 
 		// 1. Always overlay already-cached translations with 0 LLM cost.
-		if tr, hit := p.lookupLiveTextTranslation(liveTextKindStep, targetLang, effective); hit && tr != "" {
+		if tr, hit := lt.lookupLoaded(liveTextKindStep, targetLang, effective); hit && tr != "" {
 			if ann == nil {
 				ann = make(map[string]interface{})
 			}
@@ -1332,7 +1534,7 @@ func (p *Proxy) ApplyLiveSummaryTitleTranslationsForLang(summaries map[string]ma
 		if !hasEnabledAt || len(missing) >= liveTextMaxTitleOverlayBatch {
 			continue
 		}
-		if ts.baselineIDs[id] || isSubagentTrajectoryMap(s, id) || isHiddenTrajectoryMapForMode(s, id, isCLIUpstream) {
+		if baselineIDs[id] || isSubagentTrajectoryMap(s, id) || isHiddenTrajectoryMapForMode(s, id, isCLIUpstream) {
 			continue
 		}
 		createdAt, hasCreated := parseSummaryTimestamp(s["createdTime"])
@@ -1348,9 +1550,12 @@ func (p *Proxy) ApplyLiveSummaryTitleTranslationsForLang(summaries map[string]ma
 		} else {
 			continue
 		}
-		// Regular conversations in the gateway's primary target language are translated once by
-		// gateway.title_auto (which also warms liveTextTranslator); do not double-bill here.
-		if !isSideQ && strings.EqualFold(targetLang, gwTitleLang) {
+		// Local conversations (including local /btw side-questions) in the gateway's primary target
+		// language are translated once by gateway.title_auto (which writes back upstream and warms
+		// liveTextTranslator); only schedule read-only live overlays here for secondary multi-device
+		// locales or Remote Control mirrors that gateway.title_auto cannot write back to.
+		isRC := isRemoteControlMirrorSummary(s) || p.IsRemoteControlCascade(id)
+		if !isRC && strings.EqualFold(targetLang, gwTitleLang) {
 			continue
 		}
 
@@ -1360,11 +1565,74 @@ func (p *Proxy) ApplyLiveSummaryTitleTranslationsForLang(summaries map[string]ma
 			missing = append(missing, effective)
 		}
 	}
-	ts.mu.Unlock()
 
 	if len(missing) > 0 {
 		p.scheduleStepPlanTranslationBatch("", missing, targetLang, targetLangName)
 	}
+}
+
+// ApplySideQuestionEntriesTranslations overlays cached translations onto /gateway/btw/list
+// side-question titles (copy-on-write) and optionally schedules uncached titles when Smart Translation
+// is enabled for titles, step plans, or focus status.
+func (p *Proxy) ApplySideQuestionEntriesTranslations(entries []BtwSideQuestionEntry, fallbackLang string, allowSchedule bool) []BtwSideQuestionEntry {
+	if p == nil || len(entries) == 0 {
+		return entries
+	}
+	prefs := p.AIAssistPrefs()
+	if !prefs.TitleTranslateEnabled && !prefs.StepPlanTranslateEnabled && !prefs.FocusTranslateEnabled {
+		return entries
+	}
+	if !p.IsTranslationAvailable() {
+		return entries
+	}
+	targetLang, targetLangName, ok := resolveLiveTranslateTargetLang(prefs, fallbackLang)
+	if !ok {
+		return entries
+	}
+
+	var copied []BtwSideQuestionEntry
+	var missing []string
+	seen := make(map[string]bool)
+	for i, it := range entries {
+		orig := strings.TrimSpace(it.Title)
+		if orig == "" {
+			continue
+		}
+		if tr, hit := p.lookupLiveTextTranslation(liveTextKindStep, targetLang, orig); hit && tr != "" {
+			if tr != orig {
+				if copied == nil {
+					copied = make([]BtwSideQuestionEntry, len(entries))
+					copy(copied, entries)
+				}
+				copied[i].Title = tr
+			}
+			continue
+		}
+		if !allowSchedule || len(missing) >= liveTextMaxTitleOverlayBatch {
+			continue
+		}
+		needs := false
+		if prefs.TitleTranslateEnabled && titleNeedsTranslation(orig, targetLang) {
+			needs = true
+		} else if (prefs.StepPlanTranslateEnabled || prefs.FocusTranslateEnabled) && liveTextNeedsTranslation(orig, targetLang) {
+			needs = true
+		}
+		if !needs {
+			continue
+		}
+		norm := normalizeLiveTextKey(orig)
+		if !seen[norm] {
+			seen[norm] = true
+			missing = append(missing, orig)
+		}
+	}
+	if len(missing) > 0 {
+		p.scheduleStepPlanTranslationBatch("", missing, targetLang, targetLangName)
+	}
+	if copied != nil {
+		return copied
+	}
+	return entries
 }
 
 // scheduleFocusTranslationDebounced coalesces rapid ephemeral update_focus changes per cascade
@@ -1382,6 +1650,10 @@ func (p *Proxy) scheduleFocusTranslationDebounced(cascadeID, focus, targetLang, 
 	now := time.Now()
 	lt := &p.liveTextTranslator
 	lt.mu.Lock()
+	if lt.closed {
+		lt.mu.Unlock()
+		return
+	}
 	lt.ensureLoadedLocked()
 	if _, cached := lt.cache[key]; cached {
 		lt.mu.Unlock()
@@ -1395,26 +1667,31 @@ func (p *Proxy) scheduleFocusTranslationDebounced(cascadeID, focus, targetLang, 
 		lt.mu.Unlock()
 		return
 	}
-	if lt.focusDebounceGen == nil {
-		lt.focusDebounceGen = make(map[string]uint64)
+	if lt.focusDebounce == nil {
+		lt.focusDebounce = make(map[string]focusDebounceEntry)
 	}
-	lt.focusPendingText[cascadeID] = orig
-	lt.focusDebounceGen[cascadeID]++
-	gen := lt.focusDebounceGen[cascadeID]
-	if oldTmr := lt.focusDebounceTimers[cascadeID]; oldTmr != nil {
-		oldTmr.Stop()
+	if prev, exists := lt.focusDebounce[cascadeID]; exists && prev.timer != nil {
+		prev.timer.Stop()
 	}
+	lt.focusDebounceSeq++
+	gen := lt.focusDebounceSeq
 	cidCopy, langCopy, nameCopy := cascadeID, targetLang, targetLangName
-	lt.focusDebounceTimers[cascadeID] = time.AfterFunc(liveTextFocusDebounce, func() {
+	tmr := time.AfterFunc(liveTextFocusDebounce, func() {
 		lt.mu.Lock()
-		if lt.focusDebounceGen[cidCopy] != gen {
+		if lt.closed {
 			lt.mu.Unlock()
 			return
 		}
-		pending := lt.focusPendingText[cidCopy]
-		delete(lt.focusPendingText, cidCopy)
-		delete(lt.focusDebounceTimers, cidCopy)
+		cur, ok := lt.focusDebounce[cidCopy]
+		if !ok || cur.gen != gen {
+			lt.mu.Unlock()
+			return
+		}
+		pending := cur.text
+		delete(lt.focusDebounce, cidCopy)
+		lt.wg.Add(1)
 		lt.mu.Unlock()
+		defer lt.wg.Done()
 		if strings.TrimSpace(pending) == "" {
 			return
 		}
@@ -1423,6 +1700,11 @@ func (p *Proxy) scheduleFocusTranslationDebounced(cascadeID, focus, targetLang, 
 		}
 		p.scheduleFocusTranslation(cidCopy, pending, langCopy, nameCopy)
 	})
+	lt.focusDebounce[cascadeID] = focusDebounceEntry{
+		timer: tmr,
+		gen:   gen,
+		text:  orig,
+	}
 	lt.mu.Unlock()
 }
 
@@ -1437,6 +1719,10 @@ func (p *Proxy) scheduleFocusTranslation(cascadeID, focus, targetLang, targetLan
 	now := time.Now()
 	lt := &p.liveTextTranslator
 	lt.mu.Lock()
+	if lt.closed {
+		lt.mu.Unlock()
+		return nil
+	}
 	lt.ensureLoadedLocked()
 	if _, cached := lt.cache[key]; cached {
 		lt.mu.Unlock()
@@ -1452,6 +1738,8 @@ func (p *Proxy) scheduleFocusTranslation(cascadeID, focus, targetLang, targetLan
 	}
 	done := make(chan struct{})
 	lt.inFlight[key] = done
+	baseCtx := lt.baseContextLocked()
+	lt.wg.Add(1)
 	lt.mu.Unlock()
 
 	snap := p.translationSnapshot()
@@ -1463,17 +1751,18 @@ func (p *Proxy) scheduleFocusTranslation(cascadeID, focus, targetLang, targetLan
 			}
 			lt.mu.Unlock()
 			close(done)
+			lt.wg.Done()
 		}()
 
 		startedAt := time.Now()
-		ctx, cancel := context.WithTimeout(context.Background(), liveTextSingleTimeout)
+		ctx, cancel := context.WithTimeout(baseCtx, liveTextSingleTimeout)
 		defer cancel()
 
 		var prompt, rawResp string
 		var usedModel AIAssistModelInfo
 		var err error
 		llmCalls := 0
-		if !snap.current(p) {
+		if baseCtx.Err() != nil || !snap.current(p) {
 			return
 		}
 		useMachine := snap.UsesMachineRoute(targetLang)
@@ -1488,6 +1777,9 @@ func (p *Proxy) scheduleFocusTranslation(cascadeID, focus, targetLang, targetLan
 		}
 		totalUsage := usedModel.Usage
 		if err != nil {
+			if baseCtx.Err() != nil {
+				return
+			}
 			slog.Debug("[LiveTextTranslate] focus failed", "cascade_id", shortCascadeID(cascadeID), "err", err)
 			engMode, prov, mdl := snap.logMeta(usedModel)
 			p.recordTranslationLog(TranslationLogEntry{
@@ -1532,9 +1824,9 @@ func (p *Proxy) scheduleFocusTranslation(cascadeID, focus, targetLang, targetLan
 		if !isTranslationAcceptable(orig, cleaned, targetLang) {
 			cleaned = ""
 		}
-		if cleaned == "" && !useMachine && snap.current(p) {
+		if cleaned == "" && !useMachine && baseCtx.Err() == nil && snap.current(p) {
 			if fbModel := p.ResolveTranslationFallbackModel(ctx, usedModel.Enum); fbModel != nil {
-				fbCtx, fbCancel := context.WithTimeout(context.Background(), liveTextSingleTimeout)
+				fbCtx, fbCancel := context.WithTimeout(ctx, liveTextSingleTimeout)
 				fbResp, fbUsed, fbErr := p.CallTranslationModelResponse(fbCtx, prompt, fbModel)
 				fbCancel()
 				llmCalls++
@@ -1548,8 +1840,11 @@ func (p *Proxy) scheduleFocusTranslation(cascadeID, focus, targetLang, targetLan
 				}
 			}
 		}
+		if baseCtx.Err() != nil {
+			return
+		}
 		lt.mu.Lock()
-		if !snap.current(p) {
+		if lt.closed || !snap.current(p) {
 			lt.mu.Unlock()
 			return
 		}

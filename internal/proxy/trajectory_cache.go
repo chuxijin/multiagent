@@ -90,11 +90,13 @@ type metadataCacheEntry struct {
 }
 
 // annotationFieldsCacheEntry caches all parsed fields from a single .pbtxt annotation file read
-// so title, archived, starred, permission_preset, and read-state share one parse and one cache lookup.
+// so title, archived, pinned, starred, permission_preset, and read-state share one parse and one cache lookup.
 type annotationFieldsCacheEntry struct {
 	title               string
 	hasArchived         bool
 	archived            bool
+	hasPinned           bool
+	pinned              bool
 	hasStarred          bool
 	starred             bool
 	permissionPreset    string
@@ -147,7 +149,7 @@ type TrajectoryCache struct {
 	cascadeConfigs   map[string]json.RawMessage
 	cascadeConfigsMu sync.RWMutex
 
-	cascadeModels            map[string]string
+	cascadeModels            map[string]cascadeModelSelection
 	cascadePlanExecute       map[string]bool
 	cascadePlanExecuteSynced map[string]bool
 	cascadeModelsMu          sync.RWMutex
@@ -189,7 +191,7 @@ func NewTrajectoryCache() *TrajectoryCache {
 		cascadeTitleFallback:  make(map[string]bool),
 		cascadeScheduled:      make(map[string]bool),
 		cascadeConfigs:        make(map[string]json.RawMessage),
-		cascadeModels:         make(map[string]string),
+		cascadeModels:         make(map[string]cascadeModelSelection),
 		loadedCascades:        make(map[string]bool),
 		deletedCascades:       make(map[string]time.Time),
 		externallyEvicted:     make(map[string]time.Time),
@@ -375,6 +377,7 @@ func RecordDeletedCascade(cascadeID string) {
 		return
 	}
 	purgeCascadeAuxiliaryCaches(cascadeID)
+	RemoveScheduledPromptsForCascade(cascadeID)
 
 	defaultTrajCache.deletedCascadesMu.Lock()
 	defer defaultTrajCache.deletedCascadesMu.Unlock()
@@ -951,6 +954,7 @@ func ClearTrajectoryCache(cascadeID string) {
 	defaultTrajCache.trajCacheMu.Unlock()
 	// Callers arriving after the invalidation must not join a fetch that may predate it.
 	trajFlights.forget(cascadeID)
+	resetSubagentLazyLoadCooldownsForCascade(cascadeID)
 
 	defaultTrajCache.cascadeTitlesMu.Lock()
 	delete(defaultTrajCache.cascadeTitles, cascadeID)
@@ -1043,6 +1047,25 @@ func invalidateAnnotationCache(cascadeID string) {
 	defaultTrajCache.annotationFieldsCacheMu.Unlock()
 }
 
+// invalidateAnnotationFieldsEntry evicts only cascadeID from annotationFieldsCache without
+// clearing annotationDirIndex, so live upstream summary deltas for an existing local session
+// immediately re-read its updated .pbtxt (e.g. Desktop direct unpin) without extra ReadDir scans.
+func invalidateAnnotationFieldsEntry(cascadeID string) {
+	if cascadeID == "" {
+		return
+	}
+	defaultTrajCache.annotationFieldsCacheMu.Lock()
+	if defaultTrajCache.annotationFieldsCache != nil {
+		suffix := "\x00" + cascadeID
+		for k := range defaultTrajCache.annotationFieldsCache {
+			if k == cascadeID || strings.HasSuffix(k, suffix) {
+				delete(defaultTrajCache.annotationFieldsCache, k)
+			}
+		}
+	}
+	defaultTrajCache.annotationFieldsCacheMu.Unlock()
+}
+
 func annotationFileExistsInDir(annDir, filename string) bool {
 	now := time.Now()
 	defaultTrajCache.annotationFieldsCacheMu.RLock()
@@ -1097,13 +1120,21 @@ func readAnnotationFields(cascadeID string) annotationFieldsCacheEntry {
 }
 
 func readAnnotationFieldsInDirs(candidates []string, cascadeID string) annotationFieldsCacheEntry {
+	if candidates == nil {
+		candidates = antigravityHomeCandidates()
+	}
+	return readAnnotationFieldsInDirsWithPrefix(candidates, candidatesCachePrefix(candidates), cascadeID)
+}
+
+func readAnnotationFieldsInDirsWithPrefix(candidates []string, prefix, cascadeID string) annotationFieldsCacheEntry {
 	if cascadeID == "" || !cascadeIDRe.MatchString(cascadeID) {
 		return annotationFieldsCacheEntry{}
 	}
 	if candidates == nil {
 		candidates = antigravityHomeCandidates()
+		prefix = candidatesCachePrefix(candidates)
 	}
-	cacheKey := candidatesCachePrefix(candidates) + "\x00" + cascadeID
+	cacheKey := prefix + "\x00" + cascadeID
 
 	defaultTrajCache.annotationFieldsCacheMu.RLock()
 	if entry, ok := defaultTrajCache.annotationFieldsCache[cacheKey]; ok {
@@ -1159,6 +1190,10 @@ func readAnnotationFieldsInDirs(candidates []string, cascadeID string) annotatio
 			if spans := findPbtxtTopLevelFields(s, "archived", isPbtxtBoolVal); len(spans) > 0 {
 				parsed.hasArchived = true
 				parsed.archived = spans[len(spans)-1].val == "true"
+			}
+			if spans := findPbtxtTopLevelFields(s, "pinned", isPbtxtBoolVal); len(spans) > 0 {
+				parsed.hasPinned = true
+				parsed.pinned = spans[len(spans)-1].val == "true"
 			}
 			if spans := findPbtxtTopLevelFields(s, "starred", isPbtxtBoolVal); len(spans) > 0 {
 				parsed.hasStarred = true
@@ -1265,7 +1300,7 @@ func writeFileAtomicWithSync(path string, data []byte, perm os.FileMode, syncFil
 	if err := f.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, path); err != nil {
+	if err := renameFileAtomic(tmpPath, path); err != nil {
 		return err
 	}
 	cleanup = false
@@ -1639,6 +1674,15 @@ func writeAnnotationPinnedInDir(baseDir, cascadeID string, pinned bool) {
 		}
 	}
 	invalidateAnnotationCache(cascadeID)
+}
+
+func readAnnotationPinned(cascadeID string) (bool, bool) {
+	return readAnnotationPinnedInDirs(nil, cascadeID)
+}
+
+func readAnnotationPinnedInDirs(candidates []string, cascadeID string) (bool, bool) {
+	f := readAnnotationFieldsInDirs(candidates, cascadeID)
+	return f.pinned, f.hasPinned
 }
 
 func writeAnnotationStarred(cascadeID string, starred bool) {

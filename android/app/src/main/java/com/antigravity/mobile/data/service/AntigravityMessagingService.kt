@@ -25,15 +25,20 @@ class AntigravityMessagingService : FirebaseMessagingService() {
 
     override fun onNewToken(token: String) {
         super.onNewToken(token)
-        val prefs = PreferencesManager.shared(applicationContext)
+        val appCtx = applicationContext
+        val prefs = PreferencesManager.shared(appCtx)
         prefs.fcmPushToken = token
 
-        val store = GatewayProfileStore.getOrCreate(applicationContext, prefs)
+        val store = GatewayProfileStore.getOrCreate(appCtx, prefs)
         if (prefs.isPaired() || store.profiles.isNotEmpty()) {
             val apiClient = ApiClient.defaultInstance
-                ?: ApiClient(applicationContext, prefs, ConnectionManager(applicationContext))
-            scope.launch {
-                apiClient.syncPushTokenToAllGateways(token)
+                ?: ApiClient(appCtx, prefs, ConnectionManager(appCtx))
+            // Run on bounded process-lifetime appScope because FirebaseMessagingService may stop
+            // and invoke onDestroy() immediately after onNewToken() returns, cancelling service scope.
+            com.antigravity.mobile.MultigravityApplication.appScope.launch {
+                kotlinx.coroutines.withTimeoutOrNull(10_000L) {
+                    apiClient.syncPushTokenToAllGateways(token)
+                }
             }
         }
     }
@@ -65,6 +70,35 @@ class AntigravityMessagingService : FirebaseMessagingService() {
             }
             com.antigravity.mobile.widget.WidgetUpdater.onPushReceived(applicationContext, category)
             return
+        }
+
+        if (isSilentLiveEndPush(pushAction, category)) {
+            if (!cascadeId.isNullOrBlank()) {
+                dismissLiveActivityForRemoteEnd(
+                    context = applicationContext,
+                    cascadeId = cascadeId,
+                    gatewayId = gatewayId,
+                    finalState = data["state"]
+                )
+            }
+            com.antigravity.mobile.widget.WidgetUpdater.onPushReceived(applicationContext, category)
+            return
+        }
+
+        if (isGenericSilentPush(data["silent"])) {
+            com.antigravity.mobile.widget.WidgetUpdater.onPushReceived(applicationContext, category)
+            return
+        }
+
+        if (isTerminalLiveEndCategory(category) && !cascadeId.isNullOrBlank()) {
+            // Clear any stuck OS ongoing Live Update / Fluid Cloud notification deterministically,
+            // even if the app process was killed/recreated or loud push alerts are disabled.
+            dismissLiveActivityForRemoteEnd(
+                context = applicationContext,
+                cascadeId = cascadeId,
+                gatewayId = gatewayId,
+                finalState = inferFinalStateFromCategory(category)
+            )
         }
 
         com.antigravity.mobile.widget.WidgetUpdater.onPushReceived(applicationContext, category)
@@ -179,14 +213,6 @@ class AntigravityMessagingService : FirebaseMessagingService() {
 
         if (!gatewayLabel.isNullOrBlank()) {
             builder.setSubText(gatewayLabel)
-        }
-
-        val isTerminalPush = lowerCat.contains("complete") || lowerCat.contains("done") ||
-            lowerCat.contains("finish") || lowerCat.contains("error") || lowerCat.contains("fail") ||
-            lowerCat.contains("proceed")
-        if (isTerminalPush && !cascadeId.isNullOrBlank()) {
-            // Clear any stale local "running" live notification / foreground service when a terminal push arrives
-            LiveActivityNotificationManager.sharedInstanceOrNull()?.cancelActivity(cascadeId)
         }
 
         val dedupBucket = when {
@@ -454,6 +480,73 @@ class AntigravityMessagingService : FirebaseMessagingService() {
                     nm.cancel(id)
                 } catch (_: Exception) {}
             }
+        }
+
+        internal fun isSilentLiveEndPush(action: String?, category: String?): Boolean {
+            val a = action?.trim().orEmpty()
+            val c = category?.trim().orEmpty()
+            return a.equals("end_live_activity", ignoreCase = true) ||
+                a.equals("live_activity_end", ignoreCase = true) ||
+                c.equals("live_activity_end", ignoreCase = true)
+        }
+
+        internal fun isGenericSilentPush(rawSilent: String?): Boolean {
+            val v = rawSilent?.trim().orEmpty()
+            return v.equals("true", ignoreCase = true) || v == "1"
+        }
+
+        internal fun isTerminalLiveEndCategory(category: String?): Boolean {
+            val lower = category?.trim()?.lowercase().orEmpty()
+            if (lower.isEmpty()) return false
+            if (lower == "antigravity_auto_compact" ||
+                lower == "quota_alert" ||
+                lower == "cockpit_alert" ||
+                lower.contains("stall") ||
+                lower.contains("cache_miss")
+            ) {
+                return false
+            }
+            return lower.contains("complete") ||
+                lower.contains("done") ||
+                lower.contains("finish") ||
+                lower.contains("error") ||
+                lower.contains("fail") ||
+                lower.contains("cancel") ||
+                lower.contains("proceed")
+        }
+
+        internal fun inferFinalStateFromCategory(category: String?): String {
+            val lower = category?.trim()?.lowercase().orEmpty()
+            return when {
+                lower.contains("cancel") -> "CANCELLED"
+                lower.contains("error") || lower.contains("fail") -> "FAILED"
+                lower.contains("proceed") -> "PROCEED"
+                else -> "COMPLETED"
+            }
+        }
+
+        /**
+         * Cancels any ongoing Live Update / Fluid Cloud notification for [cascadeId] even when
+         * the process was killed and recreated by FCM (where [LiveActivityNotificationManager.sharedInstanceOrNull]
+         * is null), while guarding against mismatched gateways and already-ended summary cards.
+         */
+        fun dismissLiveActivityForRemoteEnd(
+            context: Context,
+            cascadeId: String,
+            gatewayId: String? = null,
+            finalState: String? = null
+        ): Boolean {
+            val cid = cascadeId.trim()
+            if (cid.isEmpty()) return false
+            val liveMgr = LiveActivityNotificationManager.sharedInstanceOrNull()
+            if (liveMgr != null) {
+                return liveMgr.dismissActivityForRemoteEnd(cid, gatewayId, finalState)
+            }
+            return LiveActivityNotificationManager.cancelOngoingSystemLiveNotifications(
+                context = context.applicationContext,
+                cascadeId = cid,
+                gatewayId = gatewayId
+            )
         }
     }
 }

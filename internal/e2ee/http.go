@@ -310,7 +310,7 @@ const maxE2EECompressBytes = 32 << 20 // 32 MiB: keep large conversation lists d
 func isRestrictedInnerHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
 	switch lower {
-	case "x-mgy-engine", "x-mgy-queue-aware", "x-mgy-draft-scope", "x-mgy-lang", "x-mgy-ai-assist-capabilities", "x-mgy-interaction-source":
+	case "x-mgy-engine", "x-mgy-queue-aware", "x-mgy-draft-scope", "x-mgy-lang", "x-mgy-ai-assist-capabilities", "x-mgy-interaction-source", "x-mgy-dev-preview-mount":
 		return false
 	case "accept-encoding", "cf-connecting-ip", "cf-ipcountry", "cf-ray",
 		"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-real-ip", "forwarded":
@@ -477,12 +477,13 @@ type Handler struct {
 	MaxResponseBytes int // optional override for testing; defaults to MaxRelayResponseBytes (128 MiB)
 
 	// Optional pre-handshake and RPC resource budget overrides (0 = secure default; < 0 = disabled).
-	PairRateLimitPerIP       int   // default 12/min per IP (IPv6 /64 normalized)
-	PairRateLimitGlobal      int   // default 60/min global
-	DecryptFailLimitPerMin   int   // default 20/min per (IP, deviceID)
-	MaxPendingWSHandshakes   int   // default 32 concurrent pre-Frame-0 WS handshakes
-	MaxConcurrentLargeRPCs   int   // default 4 concurrent >1 MiB ciphertext RPC reads
-	MaxInflightLargeRPCBytes int64 // default 192 MiB total inflight >1 MiB ciphertext budget
+	PairRateLimitPerIP          int   // default 12/min per IP (IPv6 /64 normalized)
+	PairRateLimitGlobal         int   // default 60/min global
+	DecryptFailLimitPerMin      int   // default 20/min per (IP, deviceID)
+	MaxPendingWSHandshakes      int   // default 32 concurrent pre-Frame-0 WS handshakes globally
+	MaxPendingWSHandshakesPerIP int   // default 8 concurrent pre-Frame-0 WS handshakes per IP
+	MaxConcurrentLargeRPCs      int   // default 8 concurrent >1 MiB ciphertext RPC reads/responses
+	MaxInflightLargeRPCBytes    int64 // default 192 MiB total inflight >1 MiB ciphertext budget
 
 	replayInitOnce sync.Once
 	defaultReplay  *ReplayGuard
@@ -492,6 +493,8 @@ type Handler struct {
 	pairGlobalLimiter  *boundedWindowLimiter
 	decryptFailLimiter *boundedWindowLimiter
 	wsPendingSem       chan struct{}
+	wsPendingMu        sync.Mutex
+	wsPendingByIP      map[string]int
 	rpcLargeBudget     *largeBodyBudget
 
 	wsMu     sync.Mutex
@@ -959,13 +962,13 @@ func (h *Handler) HandleRPC(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if isTrustedOuterProxyHop(r) {
-		if cfIP := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cfIP != "" {
+		if cfIP, multiCF := singleNonEmptyHeaderValue(r, "CF-Connecting-IP"); !multiCF && cfIP != "" {
 			innerReq.Header.Set("CF-Connecting-IP", cfIP)
 		}
-		if cfRay := strings.TrimSpace(r.Header.Get("CF-Ray")); cfRay != "" {
+		if cfRay, multiRay := singleNonEmptyHeaderValue(r, "CF-Ray"); !multiRay && cfRay != "" {
 			innerReq.Header.Set("CF-Ray", cfRay)
 		}
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
+		if xff := joinedHeaderValues(r, "X-Forwarded-For"); xff != "" {
 			innerReq.Header.Set("X-Forwarded-For", xff)
 		}
 	}
@@ -1294,14 +1297,24 @@ const deviceCookieName = "agy_dt"
 // an inner E2EE HTTP request (Authorization: Bearer, Cookie: agy_dt, and query auth_token/token)
 // so HandleRPC can reject any cross-device credential mismatched against X-Mgy-E2EE-Device.
 func extractInnerAuthTokens(headers map[string]string, innerPath string) []string {
-	var tokens []string
+	headerOrCookie, queryTokens := extractInnerAuthTokensSplit(headers, innerPath)
+	if len(queryTokens) == 0 {
+		return headerOrCookie
+	}
+	out := make([]string, 0, len(headerOrCookie)+len(queryTokens))
+	out = append(out, headerOrCookie...)
+	out = append(out, queryTokens...)
+	return out
+}
+
+func extractInnerAuthTokensSplit(headers map[string]string, innerPath string) (headerOrCookieTokens, queryTokens []string) {
 	for k, v := range headers {
 		trimmedKey := strings.TrimSpace(k)
 		if strings.EqualFold(trimmedKey, "Authorization") {
 			val := strings.TrimSpace(v)
 			if len(val) > 7 && strings.EqualFold(val[:7], "Bearer ") {
 				if tok := strings.TrimSpace(val[7:]); tok != "" {
-					tokens = append(tokens, tok)
+					headerOrCookieTokens = append(headerOrCookieTokens, tok)
 				}
 			}
 			continue
@@ -1311,7 +1324,7 @@ func extractInnerAuthTokens(headers map[string]string, innerPath string) []strin
 			for _, c := range probeReq.Cookies() {
 				if c.Name == deviceCookieName {
 					if tok := strings.TrimSpace(c.Value); tok != "" {
-						tokens = append(tokens, tok)
+						headerOrCookieTokens = append(headerOrCookieTokens, tok)
 					}
 				}
 			}
@@ -1327,10 +1340,10 @@ func extractInnerAuthTokens(headers map[string]string, innerPath string) []strin
 		for _, key := range []string{"auth_token", "token"} {
 			for _, raw := range q[key] {
 				if tok := strings.TrimSpace(raw); tok != "" {
-					tokens = append(tokens, tok)
+					queryTokens = append(queryTokens, tok)
 				}
 			}
 		}
 	}
-	return tokens
+	return headerOrCookieTokens, queryTokens
 }

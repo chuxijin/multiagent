@@ -7,8 +7,11 @@ import (
 )
 
 func TestDiscoverEndpointUsesDesktopSharedWebSocket(t *testing.T) {
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("MCODEX_DESKTOP_APP_SERVER_URL", "")
 	t.Setenv("MCODEX_CODEX_APP_SERVER_SOCKET", "")
+	t.Setenv("MCODEX_CODEX_RUNTIME_DIR", "")
 	t.Setenv("MCODEX_CODEX_CLI_PATH", "")
 	t.Setenv("CODEX_APP_SERVER_WS_URL", "ws://127.0.0.1:13987/rpc")
 
@@ -22,7 +25,10 @@ func TestDiscoverEndpointUsesDesktopSharedWebSocket(t *testing.T) {
 }
 
 func TestDiscoverEndpointMcodexOverrideTakesPrecedence(t *testing.T) {
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 	t.Setenv("MCODEX_CODEX_APP_SERVER_SOCKET", "")
+	t.Setenv("MCODEX_CODEX_RUNTIME_DIR", "")
 	t.Setenv("MCODEX_CODEX_CLI_PATH", "")
 	t.Setenv("MCODEX_DESKTOP_APP_SERVER_URL", "ws://127.0.0.1:10001")
 	t.Setenv("CODEX_APP_SERVER_WS_URL", "ws://127.0.0.1:13987/rpc")
@@ -46,7 +52,7 @@ func TestDiscoverEndpointUsesManagedCLISocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ep.SocketPath != "/run/user/1000/mcg/codex.sock" || !ep.ManagedCLI {
+	if ep.SocketPath != "/run/user/1000/mcg/codex.sock" || ep.ManagedCLI != (runtime.GOOS != "windows") {
 		t.Fatalf("unexpected managed CLI socket endpoint: %+v", ep)
 	}
 	if ep.URL != "ws://localhost/" {
@@ -86,5 +92,16 @@ func TestIsCodexDesktopPath(t *testing.T) {
 		if got := isCodexDesktopPath(tt.path); got != tt.want {
 			t.Errorf("isCodexDesktopPath(%q) = %t, want %t", tt.path, got, tt.want)
 		}
+	}
+}
+
+func TestManagedDaemonHomeRequiresManagedAppServer(t *testing.T) {
+	path := `C:\Users\19396\pirten-codex-home\packages\app-server-daemon\releases\0.180.0\bin\codex.exe`
+	command := `"` + path + `" app-server --listen unix:// --managed-daemon`
+	if got := managedDaemonHome(path, command); got != `C:\Users\19396\pirten-codex-home` {
+		t.Fatalf("managed daemon home = %q", got)
+	}
+	if got := managedDaemonHome(path, `codex.exe app-server --listen ws://127.0.0.1:1234`); got != "" {
+		t.Fatalf("ordinary app-server must not be classified as a managed daemon: %q", got)
 	}
 }

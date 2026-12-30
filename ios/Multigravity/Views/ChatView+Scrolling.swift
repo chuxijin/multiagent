@@ -105,7 +105,11 @@ extension ChatView {
         }
 
         let distFromBottom = liveDistanceFromBottom()
-        let isAtBottomNow = isScrollContentFitting() || distFromBottom <= 48
+        let isAtBottomNow = ChatScrollBottomPolicy.isAtBottom(
+            distanceFromBottom: distFromBottom,
+            includesTail: scrollHUD.includesTail,
+            isContentFitting: isScrollContentFitting()
+        )
 
         // 未被用户手动打断：绝不写入书签；若已处于跟底态且本身无待保护旧书签，确保持久层干净
         guard scrollHUD.mode == .userBrowsing && scrollHUD.hasUserManuallyScrolledThisVisit else {
@@ -132,7 +136,11 @@ extension ChatView {
     /// 进场单次落位入口（幂等、无定时器轮询打架）：
     /// - 用户一旦触屏（`hasUserManuallyScrolledThisVisit`）立即永久让位；
     /// - `isPostNetworkRefresh == true` 用于首包网络快照回包后的精确收口（缓存漏掉的新消息/新未读回复补齐，或确认清理失效旧书签）。
-    func commitEntryAlignmentIfNeeded(proxy: ScrollViewProxy, isPostNetworkRefresh: Bool = false) {
+    func commitEntryAlignmentIfNeeded(
+        proxy: ScrollViewProxy,
+        isPostNetworkRefresh: Bool = false,
+        allowStaleFallback: Bool = false
+    ) {
         ensureFreshVisitPrepared()
         guard !viewModel.messages.isEmpty else { return }
         guard !preserveScrollOnReturn,
@@ -141,7 +149,34 @@ extension ChatView {
             return
         }
 
-        let target = resolveEntryScrollTarget()
+        // While holding a known-stale cached snapshot invisible awaiting the first live WS/HTTP frame,
+        // skip pre-network alignment so we never lock `lastAppliedEntryAnchorId` onto an outdated reply.
+        if !allowStaleFallback && entryWait == .snapshot { return }
+
+        let rawTarget = resolveEntryScrollTarget()
+        let isStaleUnreadFallback: Bool = {
+            guard !isPostNetworkRefresh && (viewModel.isEntryCacheKnownStale || (allowStaleFallback && viewModel.syncFailureWhileCached)) else {
+                return false
+            }
+            if case .unreadAgentStart = rawTarget { return true }
+            return false
+        }()
+        let target: ChatEntryScrollTarget = isStaleUnreadFallback ? .bottom : rawTarget
+
+        // A completed fetch only selects the target. SwiftUI may not have mounted
+        // that row yet. The row probe will release the viewport if it arrives later.
+        defer {
+            if entryWait == .anchor {
+                switch target {
+                case .unreadAgentStart(let id):
+                    if scrollHUD.lastAppliedEntryAnchorId == id { hasRevealedEntry = true }
+                case .bookmark(let bookmark):
+                    if scrollHUD.lastAppliedEntryAnchorId == bookmark.anchorMessageId { hasRevealedEntry = true }
+                case .bottom:
+                    hasRevealedEntry = true
+                }
+            }
+        }
 
         if isPostNetworkRefresh {
             switch target {
@@ -171,6 +206,14 @@ extension ChatView {
         case .unreadAgentStart(let agentId):
             // 新未读回复优先生效，顺手清掉旧轮次留下的过时书签
             ChatScrollBookmarkStore.shared.clear(for: viewModel.cascadeId)
+            if scrollHUD.pendingAnchor?.messageId != agentId {
+                // An old reader can force ChatMessageWindow to retain the wrong
+                // slice, preventing the new reply's probe from ever mounting.
+                scrollHUD.cancelEntryPhaseTask()
+                scrollHUD.readingAnchor = nil
+                scrollHUD.pendingRefillCompensation = nil
+                scrollHUD.bottomPinner?.clearImmediateBottomSnap()
+            }
             scrollHUD.mode = .userBrowsing
             scrollHUD.entryPhase = .anchoringTarget
             scrollHUD.pendingAnchor = ChatPendingAnchor(
@@ -210,6 +253,9 @@ extension ChatView {
                 scrollHUD.entryPhase = .waitingData
                 scrollHUD.beginBottomEntrySettle(maxDuration: 0.65)
             }
+            scrollHUD.bottomPinner?.armImmediateBottomSnapForWindowExpansion(
+                duration: ChatScrollBottomPolicy.entryBottomSnapWindowDuration
+            )
             hideStepperImmediately()
             let isBottomReady = scrollHUD.includesTail
             if !isPostNetworkRefresh || !isBottomReady || liveDistanceFromBottom() > 1 {
@@ -221,7 +267,11 @@ extension ChatView {
 
     func syncPostEntryVisualState() {
         let dist = liveDistanceFromBottom()
-        let atBottom = isScrollContentFitting() || dist <= 48
+        let atBottom = ChatScrollBottomPolicy.isAtBottom(
+            distanceFromBottom: dist,
+            includesTail: scrollHUD.includesTail,
+            isContentFitting: isScrollContentFitting()
+        )
         if scrollHUD.isNearBottom != atBottom {
             scrollHUD.isNearBottom = atBottom
         }
@@ -414,7 +464,7 @@ extension ChatView {
         }
     }
 
-    /// 合并同一 runloop 周期内的多次自动回底触发（例如发送瞬间同时触发 `messages.last?.id` 与 `scrollToBottomTrigger`），
+    /// 合并同一 runloop 周期内的多次自动回底触发（例如发送瞬间同时触发 `messages.last?.stableRenderId` 与 `scrollToBottomTrigger`），
     /// 保证每拍仅发出一次回底动作，避免与键盘收起/视口重排双向抢滚。
     func scheduleCoalescedScrollToBottom(
         proxy: ScrollViewProxy,

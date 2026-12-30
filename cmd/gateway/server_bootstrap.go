@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -130,6 +131,10 @@ func runGatewayServerOnce(mode gatewayMode, args []string) gatewayRunResult {
 		rawListener, err = listenWithTransientRetry(listenNet, listenAddr, startupAcquireRetryWindow, startupAcquireRetryInterval)
 		if err != nil {
 			log.Fatalf("❌ Failed to bind server address %s (%s): %v", listenAddr, listenNet, err)
+		}
+		if tcpAddr, ok := rawListener.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 && *port != tcpAddr.Port {
+			*port = tcpAddr.Port
+			listenNet, listenAddr, ipv6Active = resolveListenSpec(*host, *port, *enableIPv6)
 		}
 	}
 	defer rawListener.Close()
@@ -596,6 +601,7 @@ func runGatewayServerOnce(mode gatewayMode, args []string) gatewayRunResult {
 		slog.Warn("[WebhookStore] Failed to initialize external push channels store", "path", notifCfg.PushChannelsPath, "err", wsErr)
 		webhookStore, _ = notifier.NewWebhookChannelStore("")
 	}
+	var innerWSPort atomic.Int32
 	webhookDispatcher := notifier.NewWebhookDispatcher(webhookStore, notifier.WebhookDispatcherOptions{
 		GatewayPort: func() int { return actualListenPort },
 		UpstreamLSPort: func() int {
@@ -609,6 +615,9 @@ func runGatewayServerOnce(mode gatewayMode, args []string) gatewayRunResult {
 			ports := []int{actualListenPort, 18081}
 			if actualTLSPort > 0 {
 				ports = append(ports, actualTLSPort)
+			}
+			if wp := int(innerWSPort.Load()); wp > 0 {
+				ports = append(ports, wp)
 			}
 			if cliProxy != nil {
 				if cliPort, _ := cliProxy.ActiveUpstream(); cliPort > 0 {
@@ -986,6 +995,13 @@ func runGatewayServerOnce(mode gatewayMode, args []string) gatewayRunResult {
 		}
 		defer innerWSListener.Close()
 		localWSAddr = innerWSListener.Addr().String()
+		if tcpAddr, ok := innerWSListener.Addr().(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+			innerWSPort.Store(int32(tcpAddr.Port))
+			p.AddGatewayListenPort(tcpAddr.Port)
+			if cliProxy != nil {
+				cliProxy.AddGatewayListenPort(tcpAddr.Port)
+			}
+		}
 	}
 
 	adminStopCh := make(chan struct{}, 1)
@@ -1056,7 +1072,7 @@ func runGatewayServerOnce(mode gatewayMode, args []string) gatewayRunResult {
 
 	if innerWSListener != nil {
 		innerWSServer = &http.Server{
-			Handler:           router,
+			Handler:           wrapInnerWSOnlyHandler(router),
 			ReadHeaderTimeout: 10 * time.Second,
 			MaxHeaderBytes:    64 << 10,
 			ReadTimeout:       0,
@@ -1329,4 +1345,75 @@ func runGatewayServerOnce(mode gatewayMode, args []string) gatewayRunResult {
 		return gatewayRunResult{restartBinaryPath: restartBinaryPath, rotLog: rotLog}
 	}
 	return gatewayRunResult{}
+}
+
+// wrapInnerWSOnlyHandler restricts the internal MGY_FORCE_E2EE=1 loopback WS listener strictly
+// to canonical WebSocket upgrade requests on WS-capable paths, and stamps X-Forwarded-Proto: https
+// so direct local callers cannot invoke REST endpoints or obtain implicit localhost admin trust.
+func wrapInnerWSOnlyHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || !hasInnerWSUpgradeHeaders(r) || !isInnerWSAllowedPath(r.URL) {
+			http.Error(w, "websocket upgrade required", http.StatusUpgradeRequired)
+			return
+		}
+		// Force AuthMiddleware's proxied-request path (matching e2ee.HandleWS) so the
+		// internal loopback WS listener can never grant implicit unauthenticated localhost admin trust.
+		r.Header.Set("X-Forwarded-Proto", "https")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isInnerWSAllowedPath(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	p := u.Path
+	if !e2ee.IsCanonicalCleanPath(p) {
+		return false
+	}
+	if u.RawPath != "" && !e2ee.IsCanonicalCleanPath(u.RawPath) {
+		return false
+	}
+	switch p {
+	case "/connect-websocket",
+		"/voice/ws",
+		"/gateway/events",
+		"/gateway/rpc-mux",
+		"/gateway/terminal/stream",
+		"/gateway/audio/dictate",
+		"/gateway/cascade/stream":
+		return true
+	}
+	return strings.HasPrefix(p, "/gateway/sidecar-ui/") ||
+		strings.HasPrefix(p, "/gateway/dev-preview/")
+}
+
+func hasInnerWSUpgradeHeaders(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Key")) == "" {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get("Sec-WebSocket-Version")) != "13" {
+		return false
+	}
+	hasUpgrade := false
+	for _, v := range r.Header.Values("Upgrade") {
+		if strings.EqualFold(strings.TrimSpace(v), "websocket") {
+			hasUpgrade = true
+			break
+		}
+	}
+	if !hasUpgrade {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		for _, tok := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
 }

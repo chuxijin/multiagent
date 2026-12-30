@@ -62,7 +62,7 @@ func (p *Proxy) ParseTrajectoryDetailsWithCache(rawResp *upstreamTrajectoryResp,
 		wsURI = rawResp.Trajectory.WorkspaceUris[0]
 	}
 
-	branchOrigin := extractBranchOrigin(rawResp, steps)
+	branchOrigin, standalonePromoted := extractBranchOriginDetailed(rawResp, steps)
 	title := resolveTrajectoryTitleWithOrigin(rawResp, steps, branchOrigin)
 
 	lastUserInputIdx := lastUserInputIndex(steps)
@@ -72,6 +72,12 @@ func (p *Proxy) ParseTrajectoryDetailsWithCache(rawResp *upstreamTrajectoryResp,
 	runningTasks := buildRunningTasks(steps)
 	subagents := p.buildSubagents(steps)
 	parentID, subagentRole := subagentIdentity(rawResp)
+	if standalonePromoted || branchOrigin != nil ||
+		isKnownStandaloneCascade(rawResp.Trajectory.CascadeID) ||
+		rawResp.Trajectory.TrajectoryType == "CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION" {
+		parentID = ""
+		subagentRole = ""
+	}
 	subagentModel := ""
 	if parentID != "" {
 		if m := strings.TrimSpace(resolveSubagentRuntimeModel(rawResp.Trajectory.CascadeID)); m != "" {
@@ -133,6 +139,7 @@ func (p *Proxy) ParseTrajectoryDetailsWithCache(rawResp *upstreamTrajectoryResp,
 		SubagentRole:         subagentRole,
 		SubagentModel:        subagentModel,
 		BranchOrigin:         branchOrigin,
+		StandalonePromoted:   standalonePromoted,
 		ActiveModel:          activeModel,
 		ActiveModelName:      activeModelName,
 		ModelDisplayName:     modelDisplayName,
@@ -595,6 +602,19 @@ func buildTrajectoryMessagesIncremental(
 		}
 	}
 
+	// Adaptive checkpoint budget: keep normal sessions (<= 2048 steps) identical while
+	// preventing 10k-50k step cold parses from taking hundreds of deep-clone checkpoints
+	// and pinning multi-hundred-MB ToolDetails clones inside stepParseCache.
+	effectiveCheckpointStride := stepParseCheckpointStride
+	checkpointRetentionCap := maxStepParseCheckpoints
+	if len(steps) > 2048 {
+		if adaptive := len(steps) / 16; adaptive > effectiveCheckpointStride {
+			effectiveCheckpointStride = adaptive
+		}
+		checkpointRetentionCap = 12
+	}
+	tailFineCheckpointStart := len(steps) - stepParseCheckpointStride*4
+
 	recordCheckpoint := func(stepCount int) {
 		if len(stepHashes) != len(steps) || stepCount <= 0 || stepCount >= len(steps) {
 			return
@@ -638,14 +658,25 @@ func buildTrajectoryMessagesIncremental(
 			turnArtifacts:           append([]ArtifactItem(nil), turnArtifacts...),
 			seenArtifactURIs:        seenCopy,
 		})
-		if len(keptCheckpoints) > maxStepParseCheckpoints {
-			// Retain the newest half + keep the earliest boundary stride so long chats stay bounded.
-			trimmed := make([]stepParseCheckpoint, 0, maxStepParseCheckpoints)
-			for i := 0; i < len(keptCheckpoints)-maxStepParseCheckpoints/2; i += 2 {
-				trimmed = append(trimmed, keptCheckpoints[i])
+		capLimit := checkpointRetentionCap
+		if len(toolDetails)+len(pendingThinkingBlocks) > 512 && capLimit > 4 {
+			// Giant single-turn tool batch: keep only the newest 4 checkpoints to avoid
+			// pinning dozens of multi-thousand-element ToolDetails clones in memory.
+			capLimit = 4
+		}
+		if len(keptCheckpoints) > capLimit {
+			if capLimit <= 4 {
+				keptCheckpoints = append([]stepParseCheckpoint(nil), keptCheckpoints[len(keptCheckpoints)-capLimit:]...)
+			} else {
+				// Retain the newest half + keep the earliest boundary stride so long chats stay bounded.
+				half := capLimit / 2
+				trimmed := make([]stepParseCheckpoint, 0, capLimit)
+				for i := 0; i < len(keptCheckpoints)-half; i += 2 {
+					trimmed = append(trimmed, keptCheckpoints[i])
+				}
+				trimmed = append(trimmed, keptCheckpoints[len(keptCheckpoints)-half:]...)
+				keptCheckpoints = trimmed
 			}
-			trimmed = append(trimmed, keptCheckpoints[len(keptCheckpoints)-maxStepParseCheckpoints/2:]...)
-			keptCheckpoints = trimmed
 		}
 	}
 
@@ -789,8 +820,22 @@ func buildTrajectoryMessagesIncremental(
 		if stepType == "CORTEX_STEP_TYPE_USER_INPUT" || stepType == "CORTEX_STEP_TYPE_PLANNER_RESPONSE" {
 			lookaheadOpen = false
 		}
-		if !lookaheadOpen && idx > startIdx && (stepType == "CORTEX_STEP_TYPE_USER_INPUT" || idx%stepParseCheckpointStride == 0) {
-			recordCheckpoint(idx)
+		if !lookaheadOpen && idx > startIdx {
+			shouldCheckpoint := false
+			if len(steps) <= 2048 || idx >= tailFineCheckpointStart {
+				shouldCheckpoint = (stepType == "CORTEX_STEP_TYPE_USER_INPUT" || idx%stepParseCheckpointStride == 0)
+			} else if stepType == "CORTEX_STEP_TYPE_USER_INPUT" {
+				lastCP := 0
+				if len(keptCheckpoints) > 0 {
+					lastCP = keptCheckpoints[len(keptCheckpoints)-1].stepCount
+				}
+				shouldCheckpoint = (idx-lastCP >= effectiveCheckpointStride)
+			} else if idx%effectiveCheckpointStride == 0 {
+				shouldCheckpoint = true
+			}
+			if shouldCheckpoint {
+				recordCheckpoint(idx)
+			}
 		}
 
 		// Extract any artifacts created or edited in this step
@@ -1172,7 +1217,7 @@ func buildTrajectoryMessagesIncremental(
 			})
 			preventToolMerge = false
 		} else if stepType == "CORTEX_STEP_TYPE_SYSTEM_MESSAGE" {
-			if isSideQuestionBoundaryStep(s) {
+			if isSideQuestionBoundaryStep(s) || isForkNoticeStep(s) {
 				flushTools()
 				insertTurnPlan()
 				pendingFocus = ""
@@ -1334,6 +1379,29 @@ func buildTrajectoryMessagesIncremental(
 					}
 				}
 				break
+			}
+		}
+	}
+
+	// Guard against upstream trajectories emitting duplicate client_message_id on multiple
+	// user steps (e.g. upstream retries/checkpoints/forks), which would otherwise collide on
+	// mobile clients' "user-cid-<cid>" Compose LazyColumn / SwiftUI list keys. Keep the first
+	// occurrence intact so incremental checkpoints remain stable, and clear subsequent duplicates
+	// so they fall back cleanly to their unique "step-<idx>" ID.
+	if len(allMessages) > 1 {
+		var seenClientMsgIDs map[string]struct{}
+		for i := range allMessages {
+			cid := strings.TrimSpace(allMessages[i].ClientMessageID)
+			if cid == "" {
+				continue
+			}
+			if seenClientMsgIDs == nil {
+				seenClientMsgIDs = make(map[string]struct{}, 8)
+			}
+			if _, dup := seenClientMsgIDs[cid]; dup {
+				allMessages[i].ClientMessageID = ""
+			} else {
+				seenClientMsgIDs[cid] = struct{}{}
 			}
 		}
 	}

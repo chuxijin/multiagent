@@ -2,7 +2,11 @@ package com.antigravity.mobile.ui.util
 
 import com.antigravity.mobile.ui.util.loc
 import android.annotation.SuppressLint
+import android.app.KeyguardManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -18,6 +22,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.util.Log
 import com.antigravity.mobile.data.service.ApiClient
@@ -54,7 +59,226 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.sqrt
+
+internal data class PlaybackQueueItem(
+    val pcmBytes: ByteArray,
+    val flushGeneration: Long
+)
+
+/**
+ * Bounded, single-consumer playback queue that decouples OkHttp WebSocket reads from blocking
+ * `AudioTrack.write(..., WRITE_BLOCKING)` calls while preserving jitter pre-buffering,
+ * monotonic flush-generation cancellation, and accurate active-playback visibility for echo gating.
+ */
+internal class VoicePlaybackQueue(
+    private val flushGenerationCounter: AtomicLong = AtomicLong(0L),
+    private val minJitterBytes: Int = 7200,
+    private val jitterTimeoutMs: Long = 120L,
+    private val maxQueuedBytes: Int = 2 * 1024 * 1024,
+    private val idleRebufferMs: Long = 450L,
+    private val clockMs: () -> Long = { SystemClock.elapsedRealtime() }
+) {
+    private val lock = Object()
+    private val queue = ArrayDeque<PlaybackQueueItem>()
+    private var queuedBytes: Int = 0
+    private var isJitterBuffering: Boolean = true
+    private var jitterBufferStartMs: Long = 0L
+    private var workerActive: Boolean = false
+    private var activeWriteGeneration: Long = -1L
+    private var lastPlaybackDrainedAtMs: Long = 0L
+    private var stopped: Boolean = false
+
+    @Volatile
+    private var pendingAudioFlag: Boolean = false
+
+    fun currentFlushGeneration(): Long = flushGenerationCounter.get()
+
+    fun hasPendingAudio(): Boolean = pendingAudioFlag
+
+    internal fun queuedBytesForTest(): Int = synchronized(lock) { queuedBytes }
+
+    internal fun isJitterBufferingForTest(): Boolean = synchronized(lock) { isJitterBuffering }
+
+    private fun refreshPendingFlagLocked() {
+        val curGen = flushGenerationCounter.get()
+        pendingAudioFlag = queuedBytes > 0 || (workerActive && activeWriteGeneration == curGen)
+    }
+
+    fun enqueue(pcmBytes: ByteArray): Long {
+        if (pcmBytes.isEmpty()) return -1L
+        synchronized(lock) {
+            if (stopped) return -1L
+            val payload = if (pcmBytes.size > maxQueuedBytes) {
+                val alignedCap = maxQueuedBytes and 1.inv()
+                if (alignedCap <= 0) return -1L
+                pcmBytes.copyOfRange(pcmBytes.size - alignedCap, pcmBytes.size)
+            } else {
+                pcmBytes
+            }
+            val now = clockMs()
+            val curGen = flushGenerationCounter.get()
+            if (!isJitterBuffering &&
+                queue.isEmpty() &&
+                !(workerActive && activeWriteGeneration == curGen) &&
+                lastPlaybackDrainedAtMs > 0L &&
+                (now - lastPlaybackDrainedAtMs) >= idleRebufferMs
+            ) {
+                isJitterBuffering = true
+                jitterBufferStartMs = 0L
+            }
+            while (queuedBytes + payload.size > maxQueuedBytes && queue.isNotEmpty()) {
+                val dropped = queue.removeFirst()
+                queuedBytes = (queuedBytes - dropped.pcmBytes.size).coerceAtLeast(0)
+            }
+            queue.addLast(PlaybackQueueItem(payload, curGen))
+            queuedBytes += payload.size
+            if (isJitterBuffering) {
+                if (jitterBufferStartMs == 0L) {
+                    jitterBufferStartMs = now
+                }
+                if (queuedBytes >= minJitterBytes) {
+                    isJitterBuffering = false
+                    jitterBufferStartMs = 0L
+                }
+            }
+            refreshPendingFlagLocked()
+            lock.notifyAll()
+            return curGen
+        }
+    }
+
+    /**
+     * Immediately invalidates queued/in-flight audio and re-arms jitter pre-buffering for the
+     * next AI utterance. Returns the new monotonic flush generation.
+     */
+    fun clear(): Long {
+        synchronized(lock) {
+            val nextGen = flushGenerationCounter.incrementAndGet()
+            queue.clear()
+            queuedBytes = 0
+            isJitterBuffering = true
+            jitterBufferStartMs = 0L
+            lastPlaybackDrainedAtMs = 0L
+            refreshPendingFlagLocked()
+            lock.notifyAll()
+            return nextGen
+        }
+    }
+
+    /**
+     * Permanently stops this queue instance so its dedicated playback worker thread exits.
+     * Returns the new monotonic flush generation.
+     */
+    fun stop(): Long {
+        synchronized(lock) {
+            stopped = true
+            val nextGen = flushGenerationCounter.incrementAndGet()
+            queue.clear()
+            queuedBytes = 0
+            isJitterBuffering = true
+            jitterBufferStartMs = 0L
+            lastPlaybackDrainedAtMs = 0L
+            refreshPendingFlagLocked()
+            lock.notifyAll()
+            return nextGen
+        }
+    }
+
+    /**
+     * Non-blocking poll step used by both [takeNextOrWait] and deterministic unit tests.
+     * Returns `(item, waitMs)`:
+     * - `item != null`: ready to write immediately (marks worker active until [finishWrite]).
+     * - `item == null && waitMs == 0L`: queue is stopped, worker should exit.
+     * - `item == null && waitMs < 0L`: queue is empty and idle, worker should wait indefinitely.
+     * - `item == null && waitMs > 0L`: waiting for jitter pre-buffer timeout (`waitMs` ms).
+     */
+    internal fun pollStep(): Pair<PlaybackQueueItem?, Long> {
+        synchronized(lock) {
+            return pollStepLocked()
+        }
+    }
+
+    private fun pollStepLocked(): Pair<PlaybackQueueItem?, Long> {
+        while (true) {
+            if (stopped) {
+                refreshPendingFlagLocked()
+                return null to 0L
+            }
+            if (queue.isEmpty()) {
+                refreshPendingFlagLocked()
+                return null to -1L
+            }
+            val curGen = flushGenerationCounter.get()
+            val head = queue.first()
+            if (head.flushGeneration != curGen) {
+                queue.removeFirst()
+                queuedBytes = (queuedBytes - head.pcmBytes.size).coerceAtLeast(0)
+                continue
+            }
+            if (isJitterBuffering) {
+                val now = clockMs()
+                if (queuedBytes >= minJitterBytes) {
+                    isJitterBuffering = false
+                    jitterBufferStartMs = 0L
+                } else {
+                    if (jitterBufferStartMs == 0L) {
+                        jitterBufferStartMs = now
+                    }
+                    val elapsed = (now - jitterBufferStartMs).coerceAtLeast(0L)
+                    val remaining = jitterTimeoutMs - elapsed
+                    if (remaining > 0L) {
+                        refreshPendingFlagLocked()
+                        return null to remaining
+                    }
+                    isJitterBuffering = false
+                    jitterBufferStartMs = 0L
+                }
+            }
+            val item = queue.removeFirst()
+            queuedBytes = (queuedBytes - item.pcmBytes.size).coerceAtLeast(0)
+            workerActive = true
+            activeWriteGeneration = item.flushGeneration
+            refreshPendingFlagLocked()
+            return item to 0L
+        }
+    }
+
+    fun takeNextOrWait(): PlaybackQueueItem? {
+        synchronized(lock) {
+            while (true) {
+                val (item, waitMs) = pollStepLocked()
+                if (item != null) return item
+                if (waitMs == 0L) return null
+                try {
+                    if (waitMs < 0L) {
+                        lock.wait()
+                    } else {
+                        lock.wait(waitMs)
+                    }
+                } catch (_: InterruptedException) {
+                    if (stopped) return null
+                }
+            }
+        }
+    }
+
+    fun finishWrite(itemFlushGen: Long, estimatedPlaybackEndAtMs: Long = 0L) {
+        synchronized(lock) {
+            if (activeWriteGeneration == itemFlushGen) {
+                workerActive = false
+                activeWriteGeneration = -1L
+            }
+            val curGen = flushGenerationCounter.get()
+            if (queue.isEmpty() && itemFlushGen == curGen) {
+                lastPlaybackDrainedAtMs = maxOf(clockMs(), estimatedPlaybackEndAtMs)
+            }
+            refreshPendingFlagLocked()
+            lock.notifyAll()
+        }
+    }
+}
 
 enum class VoiceCallState {
     IDLE,
@@ -122,6 +346,9 @@ class VoiceCallManager(private val context: Context) {
                 sharedInstance ?: VoiceCallManager(context.applicationContext).also { sharedInstance = it }
             }
         }
+
+        /** Non-allocating check used by `AppReviewManager` so quiet-state checks never lazily construct a call manager. */
+        fun isAnyActiveCall(): Boolean = sharedInstance?.isInCall?.value == true
 
         internal fun readVarint(bytes: ByteArray, idx: IntArray): Long? {
             var result = 0L
@@ -761,8 +988,11 @@ class VoiceCallManager(private val context: Context) {
         private const val CHUNK_SAMPLES = 640 // 40ms @ 16kHz
         private const val CHUNK_BYTES = CHUNK_SAMPLES * 2 // 1280 bytes
         private const val MIN_JITTER_BYTES = 7200 // ~150ms @ 24kHz 16-bit mono
-        private const val MAX_JITTER_BYTES = 512 * 1024 // 512 KiB (~10.6s @ 24kHz 16-bit mono) hard cap
+        private const val MAX_PLAYBACK_QUEUE_BYTES = 2 * 1024 * 1024 // 2 MiB (~43.6s @ 24kHz 16-bit mono) hard cap
         private const val JITTER_TIMEOUT_MS = 120L // 120ms max initial wait
+        private const val PLAYBACK_IDLE_REBUFFER_MS = 450L // only re-arm jitter pre-buffering after real turn pause
+        private const val AGENT_SPEAKING_DECAY_MS = 250L
+        private const val MAX_TRACK_WRITE_BYTES = 4800 // 100ms slice @ 24kHz PCM16 mono for prompt barge-in & head tracking
         internal const val ECHO_GATE_TAIL_MS = 280L
         internal const val MANUAL_BARGE_IN_SETTLE_MS = 80L
         internal const val MANUAL_BARGE_IN_DROP_MS = 1600L
@@ -825,6 +1055,31 @@ class VoiceCallManager(private val context: Context) {
                 estimatedPlaybackEndAtMs > 0L &&
                 nowMs <= estimatedPlaybackEndAtMs + safetyCapMs
             return isAgentSpeaking || isFallbackNarrating || hasJitterBuffered || trackLikelyPlaying
+        }
+
+        /**
+         * 计算媒体外放回声门控拖尾的基准活跃时间戳：
+         * - 扬声器正在出声时返回 `nowMs`；
+         * - 若硬件 `playbackHeadPosition` 异常卡住、直到超过 `estimatedPlaybackEndAtMs + safetyCapMs` 才退出，
+         *   说明已额外等待了完整安全窗（450ms > 280ms 余音窗），不再在此基础上二次叠加 280ms 静音长尾，
+         *   避免吞掉用户开口音节。
+         */
+        internal fun resolveEchoGateLastActiveMs(
+            speakerActiveNow: Boolean,
+            unplayedTrackFrames: Long,
+            nowMs: Long,
+            estimatedPlaybackEndAtMs: Long,
+            lastSpeakerActiveAtMs: Long,
+            safetyCapMs: Long = PLAYBACK_HEAD_SAFETY_CAP_MS
+        ): Long {
+            if (speakerActiveNow) return nowMs
+            val headStalledPastCap = unplayedTrackFrames > 0L &&
+                estimatedPlaybackEndAtMs > 0L &&
+                nowMs > estimatedPlaybackEndAtMs + safetyCapMs
+            if (headStalledPastCap) {
+                return minOf(lastSpeakerActiveAtMs, estimatedPlaybackEndAtMs)
+            }
+            return lastSpeakerActiveAtMs
         }
 
         /**
@@ -914,10 +1169,46 @@ class VoiceCallManager(private val context: Context) {
             return if (parsed > 0L) parsed else null
         }
 
+        internal const val UNLOCK_STANDBY_GRACE_MS = 1_200L
+
         internal fun shouldKeepFullDuplexOnBackground(
+            isScreenOff: Boolean,
+            isKeyguardLocked: Boolean,
+            hasForegroundServiceSupport: Boolean = true
+        ): Boolean = hasForegroundServiceSupport && (isScreenOff || isKeyguardLocked)
+
+        /**
+         * 息屏全双工通话后用户解锁并直接切入桌面/其他 App（未回到 MainActivity）：
+         * 亮屏且已解锁超过短暂宽限仍未回到本应用前台时，自动转入后台静音待机防外放窜音。
+         */
+        internal fun shouldTransitionScreenOffToStandbyAfterUnlock(
+            isInCall: Boolean,
+            isScreenOffCall: Boolean,
+            isAppBackgrounded: Boolean,
+            isActivityForeground: Boolean,
+            isScreenInteractive: Boolean,
+            isKeyguardLocked: Boolean
+        ): Boolean = isInCall &&
+            isScreenOffCall &&
+            !isAppBackgrounded &&
+            !isActivityForeground &&
+            isScreenInteractive &&
+            !isKeyguardLocked
+
+        /**
+         * 用户在后台待机通知栏手动取消静音时，仅在屏幕实际熄灭或锁屏态下才标记为息屏通话。
+         */
+        internal fun shouldMarkScreenOffOnNotificationUnmute(
             isScreenOff: Boolean,
             isKeyguardLocked: Boolean
         ): Boolean = isScreenOff || isKeyguardLocked
+
+        /**
+         * 按当前有效音频路由选择实体音量键绑定流：媒体外放/有线媒体模式绑定 STREAM_MUSIC，
+         * 通话/蓝牙 HFP 模式绑定 STREAM_VOICE_CALL。
+         */
+        internal fun resolveVolumeControlStream(useMediaPlayback: Boolean): Int =
+            if (useMediaPlayback) AudioManager.STREAM_MUSIC else AudioManager.STREAM_VOICE_CALL
 
         fun resolvePlanModelInt(modelIdOrEnum: String?): Int {
             val raw = modelIdOrEnum?.trim().orEmpty()
@@ -990,6 +1281,9 @@ class VoiceCallManager(private val context: Context) {
     private val _isMediaEchoGateActive = MutableStateFlow(false)
     val isMediaEchoGateActive: StateFlow<Boolean> = _isMediaEchoGateActive.asStateFlow()
 
+    private val _preferredVolumeControlStream = MutableStateFlow(AudioManager.STREAM_VOICE_CALL)
+    val preferredVolumeControlStream: StateFlow<Int> = _preferredVolumeControlStream.asStateFlow()
+
     private val _soundLevels = MutableStateFlow(List(18) { 0.12f })
     val soundLevels: StateFlow<List<Float>> = _soundLevels.asStateFlow()
 
@@ -1048,12 +1342,25 @@ class VoiceCallManager(private val context: Context) {
         var released: Boolean = false
     }
 
+    private data class TrackWriteResult(
+        val outcome: Int,
+        val writtenBytes: Int
+    )
+
     private var managedAudioRecord: ManagedAudioRecord? = null
     private var audioRecord: AudioRecord? = null
     private var managedAudioTrack: ManagedAudioTrack? = null
     @Volatile
     private var audioTrack: AudioTrack? = null
     private val playbackFlushGeneration = AtomicLong(0L)
+    @Volatile
+    private var playbackQueue = VoicePlaybackQueue(
+        flushGenerationCounter = playbackFlushGeneration,
+        minJitterBytes = MIN_JITTER_BYTES,
+        jitterTimeoutMs = JITTER_TIMEOUT_MS,
+        maxQueuedBytes = MAX_PLAYBACK_QUEUE_BYTES,
+        idleRebufferMs = PLAYBACK_IDLE_REBUFFER_MS
+    )
     private var echoCanceler: AcousticEchoCanceler? = null
     private var noiseSuppressor: NoiseSuppressor? = null
     @Volatile
@@ -1066,6 +1373,8 @@ class VoiceCallManager(private val context: Context) {
     private var isAppBackgrounded = false
     @Volatile
     private var isScreenOffCall = false
+    @Volatile
+    private var isActivityForeground = true
     @Volatile
     private var audioMode = VoiceAudioMode.FOREGROUND_CALL
     @Volatile
@@ -1089,13 +1398,15 @@ class VoiceCallManager(private val context: Context) {
     private var audioFocusRequest: AudioFocusRequest? = null
     private var duckAudioFocusRequest: AudioFocusRequest? = null
     private var duckReleaseJob: Job? = null
+    private var unlockStandbyCheckJob: Job? = null
+    private val screenUnlockReceiverLock = Any()
+    private var screenUnlockReceiver: BroadcastReceiver? = null
     private var fallbackNarrationPlayer: NarrationAudioPlayer? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    // Lock hierarchy (strictly acyclic): playbackWriteLock -> audioTrackLock -> jitterLock.
-    // playbackWriteLock is NEVER acquired on the Main Thread; audioTrackLock is a short state lock
-    // NEVER held across blocking AudioTrack.write() calls.
-    private val playbackWriteLock = Any()
+    // Lock hierarchy (strictly acyclic): audioTrackLock -> playbackQueue.lock (leaf).
+    // audioTrackLock is a short state lock NEVER held across blocking AudioTrack.write() calls;
+    // all AudioTrack writes are serialized on the dedicated VoiceCallPlayback worker thread.
     private val audioTrackLock = Any()
     private val audioRecordLock = Any()
 
@@ -1148,16 +1459,7 @@ class VoiceCallManager(private val context: Context) {
     private var micCaptureJob: Job? = null
     private var durationJob: Job? = null
     private var transcriptClearJob: Job? = null
-    private var agentSpeakingDecayJob: Job? = null
-
-    // Jitter Buffer for smooth audio playback against network jitter
-    private val jitterBuffer = mutableListOf<ByteArray>()
-    private var jitterBufferedBytes = 0
-    @Volatile
-    private var jitterHasPendingBytes = false
-    private var isJitterBuffering = true
-    private var jitterFlushJob: Job? = null
-    private val jitterLock = Any()
+    private val agentSpeakingDecayJobRef = AtomicReference<Job?>(null)
 
     @SuppressLint("MissingPermission")
     fun startCall(
@@ -1199,9 +1501,11 @@ class VoiceCallManager(private val context: Context) {
         _soundLevels.value = List(18) { 0.12f }
         isAppBackgrounded = false
         isScreenOffCall = false
+        isActivityForeground = true
         audioMode = VoiceAudioMode.FOREGROUND_CALL
         activeAudioProfile = EffectiveVoiceAudioProfile(useMediaPlayback = false, enableEchoGate = false)
         _isMediaEchoGateActive.value = false
+        _preferredVolumeControlStream.value = AudioManager.STREAM_VOICE_CALL
         trackWrittenFrames = 0L
         estimatedPlaybackEndAtMs = 0L
         lastSpeakerActiveAtMs = 0L
@@ -1210,16 +1514,11 @@ class VoiceCallManager(private val context: Context) {
         preBackgroundMicMuted = false
         duckReleaseJob?.cancel()
         duckReleaseJob = null
+        unlockStandbyCheckJob?.cancel()
+        unlockStandbyCheckJob = null
+        unregisterScreenUnlockReceiver()
+        agentSpeakingDecayJobRef.getAndSet(null)?.cancel()
         fallbackNarrationPlayer?.stop()
-
-        synchronized(jitterLock) {
-            jitterFlushJob?.cancel()
-            jitterFlushJob = null
-            jitterBuffer.clear()
-            jitterBufferedBytes = 0
-            jitterHasPendingBytes = false
-            isJitterBuffering = true
-        }
 
         if (!setupAudioPipeline()) {
             _callState.value = VoiceCallState.FAILED
@@ -1247,7 +1546,8 @@ class VoiceCallManager(private val context: Context) {
             noiseSuppressor == null &&
             durationJob == null &&
             transcriptClearJob == null &&
-            agentSpeakingDecayJob == null &&
+            agentSpeakingDecayJobRef.get() == null &&
+            !playbackQueue.hasPendingAudio() &&
             micCaptureJob == null
         ) {
             return
@@ -1267,10 +1567,12 @@ class VoiceCallManager(private val context: Context) {
         durationJob = null
         transcriptClearJob?.cancel()
         transcriptClearJob = null
-        agentSpeakingDecayJob?.cancel()
-        agentSpeakingDecayJob = null
+        agentSpeakingDecayJobRef.getAndSet(null)?.cancel()
         duckReleaseJob?.cancel()
         duckReleaseJob = null
+        unlockStandbyCheckJob?.cancel()
+        unlockStandbyCheckJob = null
+        unregisterScreenUnlockReceiver()
         micCaptureJob?.cancel()
         micCaptureJob = null
         fallbackNarrationPlayer?.stop()
@@ -1279,6 +1581,7 @@ class VoiceCallManager(private val context: Context) {
         audioMode = VoiceAudioMode.FOREGROUND_CALL
         activeAudioProfile = EffectiveVoiceAudioProfile(useMediaPlayback = false, enableEchoGate = false)
         _isMediaEchoGateActive.value = false
+        _preferredVolumeControlStream.value = AudioManager.STREAM_VOICE_CALL
         trackWrittenFrames = 0L
         estimatedPlaybackEndAtMs = 0L
         lastSpeakerActiveAtMs = 0L
@@ -1322,14 +1625,6 @@ class VoiceCallManager(private val context: Context) {
             }
         }
 
-        synchronized(jitterLock) {
-            jitterFlushJob?.cancel()
-            jitterFlushJob = null
-            jitterBuffer.clear()
-            jitterBufferedBytes = 0
-            jitterHasPendingBytes = false
-            isJitterBuffering = true
-        }
         _callState.value = VoiceCallState.IDLE
         activeCascadeId = ""
         _activeCallCascadeId.value = ""
@@ -1359,8 +1654,21 @@ class VoiceCallManager(private val context: Context) {
             } else {
                 // User explicitly unmuted from notification controls while in background standby:
                 // promote back into active full-duplex audio so mic capture & speaker routing work immediately.
+                val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                val keyguardManager = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                val screenOffOrLocked = shouldMarkScreenOffOnNotificationUnmute(
+                    isScreenOff = powerManager != null && !powerManager.isInteractive,
+                    isKeyguardLocked = keyguardManager?.isKeyguardLocked == true
+                )
                 isAppBackgrounded = false
-                isScreenOffCall = true
+                isScreenOffCall = screenOffOrLocked
+                if (screenOffOrLocked) {
+                    registerScreenUnlockReceiverIfNeeded()
+                } else {
+                    unlockStandbyCheckJob?.cancel()
+                    unlockStandbyCheckJob = null
+                    unregisterScreenUnlockReceiver()
+                }
                 duckReleaseJob?.cancel()
                 duckReleaseJob = null
                 ioScope.launch {
@@ -1418,14 +1726,16 @@ class VoiceCallManager(private val context: Context) {
 
     /**
      * Activity 进入 onStop 时调用：
-     * - 息屏/锁屏（isScreenOff=true）且当前并非已处于后台待机：保持全双工通话不断流，
-     *   严格尊重用户手动静音状态，不销毁 AudioRecord/AudioTrack，通过前台服务 + PARTIAL_WAKE_LOCK 兜底保活；
-     * - 切入其他前台 App（isScreenOff=false，如抖音/YouTube）：
-     *   1. 自动静音麦克风（记住用户原静音态），物理停采 AudioRecord 彻底防外放窜音；
+     * - 息屏/锁屏（isScreenOff=true，且已由调用方确认具备前台服务保活能力）且当前并非已处于后台待机：
+     *   保持全双工通话不断流，严格尊重用户手动静音状态，不销毁 AudioRecord/AudioTrack，
+     *   通过前台服务 + PARTIAL_WAKE_LOCK 兜底保活，并监听解锁广播防止解锁后直切其他 App 窜音；
+     * - 切入其他前台 App（isScreenOff=false，如抖音/YouTube）或当前变体无 FGS 保活能力：
+     *   1. 自动静音麦克风（记住用户原静音态），物理停采 AudioRecord 彻底防外放窜音与无 FGS 静默黑洞；
      *   2. 释放通讯音频焦点并切回 MODE_NORMAL，让视频/蓝牙 A2DP 恢复完整音质；
-     *   3. 通过 direct 变体前台服务保持 /voice/ws 长连，待 AI 汇报时再短时压低混音播报。
+     *   3. 在 direct 变体下通过前台服务保持 /voice/ws 长连，待 AI 汇报时再短时压低混音播报。
      */
     fun onAppBackgrounded(isScreenOff: Boolean = false) {
+        isActivityForeground = false
         if (!_isInCall.value || !audioPipelineActive) return
         if (isScreenOff) {
             if (isAppBackgrounded) {
@@ -1433,10 +1743,29 @@ class VoiceCallManager(private val context: Context) {
                 return
             }
             isScreenOffCall = true
+            registerScreenUnlockReceiverIfNeeded()
             syncForegroundServiceNotification()
             return
         }
+        enterStandbyFromBackground()
+    }
+
+    /**
+     * 当系统超时或外部原因强制终止语音前台服务时调用：若当前仍处于息屏全双工且未回到前台，
+     * 立即切入后台静音待机释放 AudioRecord，避免失去 FGS 后陷入无声采集僵尸态。
+     */
+    fun onForegroundServiceStopped() {
+        if (!_isInCall.value || !audioPipelineActive) return
+        if (isScreenOffCall && !isAppBackgrounded && !isActivityForeground) {
+            enterStandbyFromBackground()
+        }
+    }
+
+    private fun enterStandbyFromBackground() {
         if (isAppBackgrounded) return
+        unlockStandbyCheckJob?.cancel()
+        unlockStandbyCheckJob = null
+        unregisterScreenUnlockReceiver()
         isScreenOffCall = false
         isAppBackgrounded = true
         preBackgroundMicMuted = _isMicMuted.value
@@ -1452,12 +1781,83 @@ class VoiceCallManager(private val context: Context) {
         syncForegroundServiceNotification()
     }
 
+    private fun registerScreenUnlockReceiverIfNeeded() {
+        synchronized(screenUnlockReceiverLock) {
+            if (screenUnlockReceiver != null) return
+            val receiver = object : BroadcastReceiver() {
+                override fun onReceive(ctx: Context?, intent: Intent?) {
+                    val action = intent?.action ?: return
+                    if (!_isInCall.value || !isScreenOffCall || isAppBackgrounded || isActivityForeground) return
+                    if (action == Intent.ACTION_SCREEN_ON) {
+                        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                        if (km?.isKeyguardLocked == true) {
+                            // User merely lit the lock screen to glance at notifications; stay in screen-off call.
+                            return
+                        }
+                    }
+                    if (action == Intent.ACTION_USER_PRESENT || action == Intent.ACTION_SCREEN_ON) {
+                        scheduleUnlockStandbyCheck()
+                    }
+                }
+            }
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_USER_PRESENT)
+                addAction(Intent.ACTION_SCREEN_ON)
+            }
+            try {
+                // Per Android 14+ official guidance, receivers listening exclusively to protected
+                // system broadcasts (ACTION_USER_PRESENT / ACTION_SCREEN_ON) omit export flags.
+                context.applicationContext.registerReceiver(receiver, filter)
+                screenUnlockReceiver = receiver
+            } catch (e: Exception) {
+                Log.w("VoiceCallManager", "Failed to register screen unlock receiver: ${e.message}")
+            }
+        }
+    }
+
+    private fun unregisterScreenUnlockReceiver() {
+        val receiver = synchronized(screenUnlockReceiverLock) {
+            val current = screenUnlockReceiver
+            screenUnlockReceiver = null
+            current
+        } ?: return
+        try {
+            context.applicationContext.unregisterReceiver(receiver)
+        } catch (_: Exception) {}
+    }
+
+    private fun scheduleUnlockStandbyCheck() {
+        val gen = callGeneration
+        unlockStandbyCheckJob?.cancel()
+        unlockStandbyCheckJob = scope.launch {
+            delay(UNLOCK_STANDBY_GRACE_MS)
+            if (gen != callGeneration) return@launch
+            val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+            val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            val shouldStandby = shouldTransitionScreenOffToStandbyAfterUnlock(
+                isInCall = _isInCall.value && audioPipelineActive,
+                isScreenOffCall = isScreenOffCall,
+                isAppBackgrounded = isAppBackgrounded,
+                isActivityForeground = isActivityForeground,
+                isScreenInteractive = pm == null || pm.isInteractive,
+                isKeyguardLocked = km?.isKeyguardLocked == true
+            )
+            if (shouldStandby) {
+                enterStandbyFromBackground()
+            }
+        }
+    }
+
     /**
      * 应用从后台/其他媒体 App（如抖音、YouTube）或锁屏亮屏切回前台时调用：
      * - 从其他 App 切回：恢复退后台前麦克风状态、重新申请语音焦点与首选路由；
      * - 从息屏通话亮屏回到前台：仅清除息屏标记并做轻量健康校验，不打断正在进行的通话音频。
      */
     fun onAppForegrounded() {
+        isActivityForeground = true
+        unlockStandbyCheckJob?.cancel()
+        unlockStandbyCheckJob = null
+        unregisterScreenUnlockReceiver()
         if (!_isInCall.value || !audioPipelineActive) return
         val wasBg = isAppBackgrounded
         isAppBackgrounded = false
@@ -1998,6 +2398,7 @@ class VoiceCallManager(private val context: Context) {
         }
         activeAudioProfile = desiredProfile
         _isMediaEchoGateActive.value = desiredProfile.enableEchoGate
+        _preferredVolumeControlStream.value = resolveVolumeControlStream(desiredProfile.useMediaPlayback)
         audioMode = VoiceAudioMode.FOREGROUND_CALL
         abandonDuckAudioFocus(audioManager)
         requestVoiceAudioFocus(audioManager, useMediaAttributes = desiredProfile.useMediaPlayback)
@@ -2051,6 +2452,7 @@ class VoiceCallManager(private val context: Context) {
             }
             activeAudioProfile = desiredProfile
             _isMediaEchoGateActive.value = desiredProfile.enableEchoGate
+            _preferredVolumeControlStream.value = resolveVolumeControlStream(desiredProfile.useMediaPlayback)
             if (audioManager != null) {
                 requestVoiceAudioFocus(audioManager, useMediaAttributes = desiredProfile.useMediaPlayback)
                 applyActiveAudioRouting(audioManager, desiredProfile, null)
@@ -2068,6 +2470,8 @@ class VoiceCallManager(private val context: Context) {
                 createAndStartAudioTrackLocked(audioManager, profile = desiredTrackProfile)
             }
 
+            startPlaybackWorker()
+
             if (audioManager != null) {
                 registerAudioDeviceObserver(audioManager)
             }
@@ -2079,6 +2483,61 @@ class VoiceCallManager(private val context: Context) {
             teardownAudioPipeline()
             false
         }
+    }
+
+    private fun startPlaybackWorker() {
+        val previous = playbackQueue
+        previous.stop()
+        val nextQueue = VoicePlaybackQueue(
+            flushGenerationCounter = playbackFlushGeneration,
+            minJitterBytes = MIN_JITTER_BYTES,
+            jitterTimeoutMs = JITTER_TIMEOUT_MS,
+            maxQueuedBytes = MAX_PLAYBACK_QUEUE_BYTES,
+            idleRebufferMs = PLAYBACK_IDLE_REBUFFER_MS
+        )
+        playbackQueue = nextQueue
+        Thread({ runPlaybackWorkerLoop(nextQueue) }, "VoiceCallPlayback").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun runPlaybackWorkerLoop(queue: VoicePlaybackQueue) {
+        try {
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
+        } catch (_: Throwable) {}
+        while (true) {
+            val item = queue.takeNextOrWait() ?: break
+            var writeCompleted = false
+            try {
+                if (audioPipelineActive && _isInCall.value && playbackFlushGeneration.get() == item.flushGeneration) {
+                    writePcmToTrack(item.pcmBytes, item.flushGeneration)
+                    writeCompleted = true
+                }
+            } catch (t: Throwable) {
+                Log.w("VoiceCallManager", "Playback worker error: ${t.message}")
+            } finally {
+                val estEnd = if (writeCompleted) estimatedPlaybackEndAtMs else 0L
+                queue.finishWrite(item.flushGeneration, estEnd)
+                if (writeCompleted && !queue.hasPendingAudio() && audioPipelineActive && _isInCall.value) {
+                    scheduleAgentSpeakingDecay(callGeneration, queue)
+                }
+            }
+        }
+    }
+
+    private fun scheduleAgentSpeakingDecay(callGen: Long, queue: VoicePlaybackQueue) {
+        val remainingPlaybackMs = (estimatedPlaybackEndAtMs - SystemClock.elapsedRealtime())
+            .coerceIn(0L, 2_000L)
+        val decayDelayMs = remainingPlaybackMs + AGENT_SPEAKING_DECAY_MS
+        val nextJob = scope.launch {
+            delay(decayDelayMs)
+            if (callGen != callGeneration || !audioPipelineActive || !_isInCall.value) return@launch
+            if (queue.hasPendingAudio()) return@launch
+            _isAgentSpeaking.value = false
+            syncForegroundServiceNotification()
+        }
+        agentSpeakingDecayJobRef.getAndSet(nextJob)?.cancel()
     }
 
     private fun startMicCaptureLoop() {
@@ -2188,9 +2647,12 @@ class VoiceCallManager(private val context: Context) {
                 }
                 val speakerActiveNow = if (echoGateEnabled) {
                     isSpeakerActivelyPlaying(
-                        isAgentSpeaking = _isAgentSpeaking.value,
+                        // Gate strictly on real queued/in-flight/hardware-unplayed audio rather than
+                        // UI waveform decay (_isAgentSpeaking), preventing 250-320ms UI decay from
+                        // stacking on top of ECHO_GATE_TAIL_MS (280ms) and clipping opening syllables.
+                        isAgentSpeaking = false,
                         isFallbackNarrating = fallbackNarrationPlayer?.isPlaying?.value == true,
-                        hasJitterBuffered = jitterHasPendingBytes,
+                        hasJitterBuffered = playbackQueue.hasPendingAudio(),
                         unplayedTrackFrames = unplayedFrames,
                         nowMs = nowMs,
                         estimatedPlaybackEndAtMs = estimatedPlaybackEndAtMs
@@ -2201,12 +2663,19 @@ class VoiceCallManager(private val context: Context) {
                 if (speakerActiveNow) {
                     lastSpeakerActiveAtMs = nowMs
                 }
+                val effectiveLastSpeakerActiveAtMs = resolveEchoGateLastActiveMs(
+                    speakerActiveNow = speakerActiveNow,
+                    unplayedTrackFrames = unplayedFrames,
+                    nowMs = nowMs,
+                    estimatedPlaybackEndAtMs = estimatedPlaybackEndAtMs,
+                    lastSpeakerActiveAtMs = lastSpeakerActiveAtMs
+                )
                 val echoGated = shouldGateMicForSpeakerEcho(
                     enableEchoGate = echoGateEnabled,
                     isSpeakerMuted = _isSpeakerMuted.value,
                     speakerActiveNow = speakerActiveNow,
                     nowMs = nowMs,
-                    lastSpeakerActiveAtMs = lastSpeakerActiveAtMs
+                    lastSpeakerActiveAtMs = effectiveLastSpeakerActiveAtMs
                 )
                 val suppressUplink = muted || echoGated
 
@@ -2241,7 +2710,7 @@ class VoiceCallManager(private val context: Context) {
         }
 
         val detachedTrack = synchronized(audioTrackLock) {
-            playbackFlushGeneration.incrementAndGet()
+            playbackQueue.stop()
             detachAudioTrackLocked()
         }
         if (detachedTrack != null) {
@@ -2387,9 +2856,9 @@ class VoiceCallManager(private val context: Context) {
             }
             manualBargeInUntilMs = 0L
         }
-        val gen = callGeneration
+        if (!audioPipelineActive || !_isInCall.value) return
         if (fallbackNarrationPlayer?.isPlaying?.value == true) {
-            scope.launch { fallbackNarrationPlayer?.stop() }
+            scope.launch { fallbackNarrationPlayer?.stop(notifyFinished = false) }
         }
         val level = computePcm16Rms(pcmBytes, gain = 4.5f).coerceIn(0.16f, 1.0f)
         val wasSpeaking = _isAgentSpeaking.value
@@ -2400,81 +2869,10 @@ class VoiceCallManager(private val context: Context) {
         }
         pushSoundLevel(level)
 
-        var drainBuffered = false
-        var writeDirect = false
-        synchronized(jitterLock) {
-            if (isJitterBuffering) {
-                if (pcmBytes.size <= MAX_JITTER_BYTES) {
-                    while (jitterBufferedBytes + pcmBytes.size > MAX_JITTER_BYTES && jitterBuffer.isNotEmpty()) {
-                        val dropped = jitterBuffer.removeAt(0)
-                        jitterBufferedBytes = (jitterBufferedBytes - dropped.size).coerceAtLeast(0)
-                    }
-                    jitterBuffer.add(pcmBytes)
-                    jitterBufferedBytes += pcmBytes.size
-                    jitterHasPendingBytes = jitterBufferedBytes > 0
-                }
-
-                if (jitterBufferedBytes >= MIN_JITTER_BYTES) {
-                    jitterFlushJob?.cancel()
-                    jitterFlushJob = null
-                    drainBuffered = true
-                } else if (jitterFlushJob == null) {
-                    jitterFlushJob = ioScope.launch {
-                        delay(JITTER_TIMEOUT_MS)
-                        drainAndWritePlayback(extraChunk = null)
-                    }
-                }
-            } else {
-                writeDirect = true
-            }
-        }
-
-        if (drainBuffered) {
-            drainAndWritePlayback(extraChunk = null)
-        } else if (writeDirect) {
-            drainAndWritePlayback(extraChunk = pcmBytes)
-        }
-
-        agentSpeakingDecayJob?.cancel()
-        agentSpeakingDecayJob = scope.launch {
-            delay(320)
-            if (gen != callGeneration) return@launch
-            synchronized(jitterLock) {
-                isJitterBuffering = true
-            }
-            _isAgentSpeaking.value = false
-            syncForegroundServiceNotification()
-        }
-    }
-
-    private fun drainAndWritePlayback(extraChunk: ByteArray?) {
-        if (!audioPipelineActive || !_isInCall.value) return
-        synchronized(playbackWriteLock) {
-            if (!audioPipelineActive || !_isInCall.value) return
-            val startFlushGen = playbackFlushGeneration.get()
-            val bufferedChunks = synchronized(jitterLock) {
-                jitterFlushJob?.cancel()
-                jitterFlushJob = null
-                isJitterBuffering = false
-                if (jitterBuffer.isNotEmpty()) {
-                    val copy = jitterBuffer.toList()
-                    jitterBuffer.clear()
-                    jitterBufferedBytes = 0
-                    jitterHasPendingBytes = false
-                    copy
-                } else {
-                    jitterHasPendingBytes = false
-                    emptyList()
-                }
-            }
-            for (chunk in bufferedChunks) {
-                if (!audioPipelineActive || !_isInCall.value || playbackFlushGeneration.get() != startFlushGen) break
-                writePcmToTrack(chunk, startFlushGen)
-            }
-            if (extraChunk != null && audioPipelineActive && _isInCall.value && playbackFlushGeneration.get() == startFlushGen) {
-                writePcmToTrack(extraChunk, startFlushGen)
-            }
-        }
+        // Cancel any pending UI speaking-decay timer immediately on the non-blocking WS reader
+        // thread before handing the PCM frame off to the bounded serial playback worker.
+        agentSpeakingDecayJobRef.getAndSet(null)?.cancel()
+        playbackQueue.enqueue(pcmBytes)
     }
 
     private fun recordTrackWriteTimingLocked(track: AudioTrack, writtenBytes: Int) {
@@ -2492,8 +2890,10 @@ class VoiceCallManager(private val context: Context) {
     }
 
     private fun writePcmToTrack(pcmBytes: ByteArray, startFlushGen: Long) {
-        if (!audioPipelineActive || !_isInCall.value || pcmBytes.isEmpty()) return
+        val alignedSize = pcmBytes.size and 1.inv()
+        if (!audioPipelineActive || !_isInCall.value || alignedSize <= 0) return
         if (playbackFlushGeneration.get() != startFlushGen) return
+        val payload = if (alignedSize == pcmBytes.size) pcmBytes else pcmBytes.copyOf(alignedSize)
         val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
         val wantAssistant = isAppBackgrounded
         val desiredProfile = when {
@@ -2511,8 +2911,9 @@ class VoiceCallManager(private val context: Context) {
             }
             scheduleDuckRelease(callGeneration)
         }
-        val outcome = writePcmAttempt(pcmBytes, audioManager, desiredProfile, startFlushGen)
-        if (outcome == WRITE_OUTCOME_RECOVER &&
+        val first = writePcmAttempt(payload, audioManager, desiredProfile, startFlushGen)
+        if (first.outcome == WRITE_OUTCOME_RECOVER &&
+            first.writtenBytes < payload.size &&
             audioPipelineActive &&
             _isInCall.value &&
             playbackFlushGeneration.get() == startFlushGen
@@ -2525,7 +2926,12 @@ class VoiceCallManager(private val context: Context) {
                     return
                 }
             }
-            writePcmAttempt(pcmBytes, audioManager, desiredProfile, startFlushGen)
+            val remaining = if (first.writtenBytes > 0) {
+                payload.copyOfRange(first.writtenBytes, payload.size)
+            } else {
+                payload
+            }
+            writePcmAttempt(remaining, audioManager, desiredProfile, startFlushGen)
         }
     }
 
@@ -2534,10 +2940,10 @@ class VoiceCallManager(private val context: Context) {
         audioManager: AudioManager?,
         desiredProfile: TrackAudioProfile,
         startFlushGen: Long
-    ): Int {
+    ): TrackWriteResult {
         val managed = synchronized(audioTrackLock) {
             if (!audioPipelineActive || !_isInCall.value || playbackFlushGeneration.get() != startFlushGen) {
-                return WRITE_OUTCOME_ABORTED
+                return TrackWriteResult(WRITE_OUTCOME_ABORTED, 0)
             }
             var current = managedAudioTrack
             if (current == null ||
@@ -2550,7 +2956,7 @@ class VoiceCallManager(private val context: Context) {
                     createAndStartAudioTrackLocked(audioManager, profile = desiredProfile)
                 } catch (e: Exception) {
                     Log.w("VoiceCallManager", "AudioTrack lazy init failed: ${e.message}")
-                    return WRITE_OUTCOME_ABORTED
+                    return TrackWriteResult(WRITE_OUTCOME_ABORTED, 0)
                 }
             }
             try {
@@ -2559,17 +2965,56 @@ class VoiceCallManager(private val context: Context) {
                 }
             } catch (e: Exception) {
                 Log.w("VoiceCallManager", "AudioTrack play failed: ${e.message}")
-                return WRITE_OUTCOME_RECOVER
+                return TrackWriteResult(WRITE_OUTCOME_RECOVER, 0)
             }
             current.writing = true
             current
         }
 
-        var written = 0
+        var offset = 0
         var writeThrew = false
+        var fatalWriteCode = 0
         var aborted = false
         try {
-            written = managed.track.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_BLOCKING)
+            while (offset < pcmBytes.size) {
+                val shouldAbort = synchronized(audioTrackLock) {
+                    managed.releasePending ||
+                        managed.released ||
+                        managed.flushPending ||
+                        playbackFlushGeneration.get() != startFlushGen ||
+                        !audioPipelineActive ||
+                        !_isInCall.value
+                }
+                if (shouldAbort) {
+                    aborted = true
+                    break
+                }
+                val sliceLen = (pcmBytes.size - offset).coerceAtMost(MAX_TRACK_WRITE_BYTES)
+                val written = managed.track.write(pcmBytes, offset, sliceLen, AudioTrack.WRITE_BLOCKING)
+                if (written < 0) {
+                    fatalWriteCode = written
+                    break
+                }
+                if (written == 0) {
+                    break
+                }
+                offset += written
+                synchronized(audioTrackLock) {
+                    if (!managed.releasePending &&
+                        !managed.released &&
+                        !managed.flushPending &&
+                        playbackFlushGeneration.get() == startFlushGen &&
+                        audioPipelineActive &&
+                        _isInCall.value &&
+                        managed === managedAudioTrack
+                    ) {
+                        recordTrackWriteTimingLocked(managed.track, written)
+                    } else {
+                        aborted = true
+                    }
+                }
+                if (aborted) break
+            }
         } catch (e: Exception) {
             writeThrew = true
             Log.w("VoiceCallManager", "AudioTrack write exception: ${e.message}")
@@ -2595,8 +3040,6 @@ class VoiceCallManager(private val context: Context) {
                     } catch (_: Exception) {}
                 } else if (playbackFlushGeneration.get() != startFlushGen || !audioPipelineActive || !_isInCall.value) {
                     aborted = true
-                } else if (!writeThrew && written > 0 && managed === managedAudioTrack) {
-                    recordTrackWriteTimingLocked(managed.track, written)
                 }
             }
             if (deferredRelease != null) {
@@ -2605,31 +3048,27 @@ class VoiceCallManager(private val context: Context) {
         }
 
         if (aborted) {
-            return WRITE_OUTCOME_ABORTED
+            return TrackWriteResult(WRITE_OUTCOME_ABORTED, offset)
         }
-        if (writeThrew || written == AudioTrack.ERROR_DEAD_OBJECT || written == AudioTrack.ERROR_INVALID_OPERATION) {
+        if (writeThrew || fatalWriteCode == AudioTrack.ERROR_DEAD_OBJECT || fatalWriteCode == AudioTrack.ERROR_INVALID_OPERATION) {
             if (!writeThrew) {
-                Log.w("VoiceCallManager", "AudioTrack write error ($written), recreating playback track")
+                Log.w("VoiceCallManager", "AudioTrack write error ($fatalWriteCode), recreating playback track")
             }
-            return WRITE_OUTCOME_RECOVER
+            return TrackWriteResult(WRITE_OUTCOME_RECOVER, offset)
         }
-        return WRITE_OUTCOME_OK
+        if (offset < pcmBytes.size && managed.track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+            return TrackWriteResult(WRITE_OUTCOME_RECOVER, offset)
+        }
+        return TrackWriteResult(WRITE_OUTCOME_OK, offset)
     }
 
     private fun clearPlaybackQueue(fromServerInterrupt: Boolean = true) {
         if (fromServerInterrupt) {
             manualBargeInUntilMs = 0L
         }
+        agentSpeakingDecayJobRef.getAndSet(null)?.cancel()
         synchronized(audioTrackLock) {
-            playbackFlushGeneration.incrementAndGet()
-            synchronized(jitterLock) {
-                jitterFlushJob?.cancel()
-                jitterFlushJob = null
-                jitterBuffer.clear()
-                jitterBufferedBytes = 0
-                jitterHasPendingBytes = false
-                isJitterBuffering = true
-            }
+            playbackQueue.clear()
             val managed = managedAudioTrack
             if (managed != null && !managed.releasePending && !managed.released) {
                 try {

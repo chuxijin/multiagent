@@ -4,7 +4,9 @@ import android.util.Log
 import com.antigravity.mobile.ui.util.L10n
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -71,17 +73,31 @@ class DesktopWorkbenchLoopbackProxy(
     private val connectionManager: ConnectionManager? = null,
     private val onDesktopStatusObserved: ((String) -> Unit)? = null,
     allowedPathPrefix: String? = null,
-    private val injectDesktopCookies: Boolean = true
+    upstreamMountPrefix: String? = null,
+    private val injectDesktopCookies: Boolean = true,
+    private val onDiagnosticEvent: ((String, String) -> Unit)? = null
 ) {
     private val normalizedAllowedPrefix: String? = allowedPathPrefix
         ?.trim()
         ?.trim('/')
         ?.takeIf { it.isNotEmpty() }
         ?.let { "/$it" }
+    private val normalizedUpstreamMountPrefix: String? = upstreamMountPrefix
+        ?.trim()
+        ?.trim('/')
+        ?.takeIf { it.isNotEmpty() }
+        ?.let { "/$it" }
+    internal sealed class BodyFraming {
+        data object Chunked : BodyFraming()
+        data class Fixed(val length: Int) : BodyFraming()
+    }
+
     companion object {
         private const val TAG = "DesktopLoopbackProxy"
         const val BOOTSTRAP_PATH = "/__mgy_app_boot"
         const val SESSION_COOKIE_NAME = "__mgy_loopback_sid"
+        const val DEV_PREVIEW_MOUNT_HEADER = "X-Mgy-Dev-Preview-Mount"
+        const val UPSTREAM_SET_COOKIES_HEADER = "X-Mgy-Upstream-Set-Cookies"
         private const val WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
         private const val MAX_HEADER_BYTES = 64 * 1024
         private const val MAX_LINE_BYTES = MAX_HEADER_BYTES
@@ -157,6 +173,12 @@ class DesktopWorkbenchLoopbackProxy(
             return clean == "http://127.0.0.1:$expectedPort"
         }
 
+        internal fun combineCookieHeaderValues(values: List<String>?): String? {
+            if (values.isNullOrEmpty()) return null
+            val parts = values.mapNotNull { it.trim().takeIf { s -> s.isNotEmpty() } }
+            return if (parts.isEmpty()) null else parts.joinToString("; ")
+        }
+
         internal fun extractCookieValue(cookieHeader: String?, name: String): String? {
             if (cookieHeader.isNullOrBlank()) return null
             val parts = cookieHeader.split(';')
@@ -205,8 +227,31 @@ class DesktopWorkbenchLoopbackProxy(
             return kept.joinToString("; ")
         }
 
+        internal fun isSafeOriginFormTarget(rawTarget: String): Boolean {
+            if (rawTarget.isEmpty() || !rawTarget.startsWith("/") || rawTarget.startsWith("//")) {
+                return false
+            }
+            for (ch in rawTarget) {
+                val c = ch.code
+                if (c < 0x20 || c == 0x7F || ch == ' ' || ch == '#' || ch == '\\') {
+                    return false
+                }
+            }
+            return true
+        }
+
+        internal fun hasForbiddenHeaderValueChars(raw: String): Boolean {
+            for (ch in raw) {
+                val c = ch.code
+                if (ch == '\r' || ch == '\n' || ch == '\u0000' || (c < 0x20 && ch != '\t') || c == 0x7F) {
+                    return true
+                }
+            }
+            return false
+        }
+
         internal fun isPathAllowedByScope(rawPath: String, allowedPrefix: String?): Boolean {
-            if (allowedPrefix.isNullOrBlank()) return true
+            if (allowedPrefix.isNullOrBlank()) return isSafeOriginFormTarget(rawPath)
             val qIdx = rawPath.indexOfAny(charArrayOf('?', '#'))
             val pathOnly = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
             if (pathOnly.isEmpty() || !pathOnly.startsWith("/") || pathOnly.startsWith("//") || pathOnly.contains("//")) {
@@ -235,6 +280,129 @@ class DesktopWorkbenchLoopbackProxy(
             }
             if (!isPathAllowedByScope(t, allowedPrefix)) return null
             return t
+        }
+
+        internal fun isSafeRootMountedPath(rawPath: String): Boolean {
+            val qIdx = rawPath.indexOfAny(charArrayOf('?', '#'))
+            val pathOnly = if (qIdx >= 0) rawPath.substring(0, qIdx) else rawPath
+            if (pathOnly.isEmpty() || !pathOnly.startsWith("/") || pathOnly.startsWith("//")) {
+                return false
+            }
+            if (pathOnly.contains('\\') || pathOnly.contains('\r') || pathOnly.contains('\n') || pathOnly.contains('\u0000')) {
+                return false
+            }
+            val lower = pathOnly.lowercase(Locale.US)
+            if (lower.contains("%2e") || lower.contains("%5c") || lower.contains("%00")) {
+                return false
+            }
+            for (seg in pathOnly.split('/')) {
+                if (seg == ".." || seg == ".") return false
+            }
+            return true
+        }
+
+        internal fun sanitizeRootBootstrapTarget(rawTarget: String?, mountPrefix: String): String? {
+            val trimmed = rawTarget?.trim().orEmpty()
+            val candidate = if (trimmed.isEmpty()) "/" else trimmed
+            if (candidate.contains('\r') || candidate.contains('\n') || candidate.contains('\u0000') || candidate.contains('\\')) {
+                return null
+            }
+            val stripped = stripMountPrefixFromLocation(candidate, mountPrefix)
+            if (!isSafeRootMountedPath(stripped)) return null
+            return stripped
+        }
+
+        internal fun mapLocalTargetToUpstream(rawTarget: String, mountPrefix: String): String? {
+            if (rawTarget.contains('#') ||
+                rawTarget.contains('\r') || rawTarget.contains('\n') || rawTarget.contains('\u0000') || rawTarget.contains('\\')
+            ) {
+                return null
+            }
+            val qIdx = rawTarget.indexOf('?')
+            val pathPart = if (qIdx >= 0) rawTarget.substring(0, qIdx) else rawTarget
+            val queryPart = if (qIdx >= 0) rawTarget.substring(qIdx) else ""
+            if (!isSafeRootMountedPath(pathPart)) return null
+            val collapsed = buildString(pathPart.length) {
+                var prevSlash = false
+                for (ch in pathPart) {
+                    if (ch == '/') {
+                        if (!prevSlash) append(ch)
+                        prevSlash = true
+                    } else {
+                        append(ch)
+                        prevSlash = false
+                    }
+                }
+            }
+            if (!isSafeRootMountedPath(collapsed)) return null
+            val normMount = "/" + mountPrefix.trim().trim('/')
+            val mappedPath = if (collapsed == normMount || collapsed.startsWith("$normMount/")) {
+                collapsed
+            } else {
+                "$normMount$collapsed"
+            }
+            if ((mappedPath != normMount && !mappedPath.startsWith("$normMount/")) || mappedPath.contains("//")) {
+                return null
+            }
+            return "$mappedPath$queryPart"
+        }
+
+        internal fun stripMountPrefixFromLocation(location: String, mountPrefix: String): String {
+            val clean = sanitizeHeaderValue(location).trim()
+            if (!clean.startsWith("/") || clean.startsWith("//")) return clean
+            val normMount = "/" + mountPrefix.trim().trim('/')
+            if (clean == normMount) return "/"
+            if (clean.startsWith("$normMount/")) {
+                val rest = clean.substring(normMount.length)
+                return if (rest.isEmpty()) "/" else rest
+            }
+            if (clean.startsWith("$normMount?") || clean.startsWith("$normMount#")) {
+                return "/" + clean.substring(normMount.length)
+            }
+            return clean
+        }
+
+        internal fun isReservedGatewayCookieName(name: String): Boolean {
+            val lower = name.trim().lowercase(Locale.US)
+            if (lower.isEmpty()) return true
+            return lower == SESSION_COOKIE_NAME ||
+                lower == "csrftoken" ||
+                lower == "csrf_token" ||
+                lower.startsWith("agy_") ||
+                lower.startsWith("mgy_")
+        }
+
+        internal fun parseUpstreamSetCookiesHeader(rawValue: String): List<String> {
+            return runCatching {
+                Json.parseToJsonElement(rawValue).jsonArray
+                    .mapNotNull { it.jsonPrimitive.contentOrNull }
+                    .take(16)
+            }.getOrDefault(emptyList())
+        }
+
+        private fun redactedLogPath(path: String): String {
+            val clean = path.trim()
+            return if (clean.length > 120) clean.take(120) + "…" else clean
+        }
+
+        internal fun extractSafeDiagnosticErrorCode(mgyErrorHeader: String?, bodySnippet: String?): String? {
+            fun sanitize(raw: String?): String? {
+                val trimmed = raw?.trim().orEmpty()
+                if (trimmed.isEmpty() || trimmed.length > 48) return null
+                for (ch in trimmed) {
+                    val ok = ch in '0'..'9' || ch in 'A'..'Z' || ch in 'a'..'z' || ch == '_' || ch == '-' || ch == ':'
+                    if (!ok) return null
+                }
+                return trimmed
+            }
+            sanitize(mgyErrorHeader)?.let { return it }
+            if (!bodySnippet.isNullOrBlank()) {
+                runCatching {
+                    val obj = Json.parseToJsonElement(bodySnippet).jsonObject
+                    sanitize(obj["error"]?.jsonPrimitive?.contentOrNull)?.let { return it }
+                }
+            }
+            return null
         }
 
         internal fun isSidecarEventStreamRequest(method: String, path: String, acceptHeader: String?): Boolean {
@@ -311,7 +479,10 @@ class DesktopWorkbenchLoopbackProxy(
             )
         }
 
-        internal fun sanitizeSetCookieForLoopback(rawSetCookie: String): String? {
+        internal fun sanitizeSetCookieForLoopback(
+            rawSetCookie: String,
+            rejectReservedGatewayCookies: Boolean = false
+        ): String? {
             val trimmed = rawSetCookie.trim()
             if (trimmed.isEmpty()) return null
             val segments = trimmed.split(';')
@@ -320,6 +491,7 @@ class DesktopWorkbenchLoopbackProxy(
             if (eq <= 0) return null
             val name = first.substring(0, eq).trim()
             if (name == SESSION_COOKIE_NAME) return null
+            if (rejectReservedGatewayCookies && isReservedGatewayCookieName(name)) return null
             val rebuilt = mutableListOf(first)
             for (i in 1 until segments.size) {
                 val attr = segments[i].trim()
@@ -332,10 +504,86 @@ class DesktopWorkbenchLoopbackProxy(
             return rebuilt.joinToString("; ")
         }
 
+        @Throws(IOException::class)
+        internal fun resolveRequestBodyFraming(headers: Map<String, List<String>>): BodyFraming {
+            val rawTe = headers["transfer-encoding"]
+            val rawCl = headers["content-length"]
+            val hasTe = !rawTe.isNullOrEmpty()
+            val hasCl = !rawCl.isNullOrEmpty()
+            if (hasTe && hasCl) {
+                throw IOException("Conflicting Transfer-Encoding and Content-Length headers")
+            }
+            if (hasTe) {
+                val teTokens = rawTe!!.flatMap { it.split(',') }.map { it.trim().lowercase(Locale.US) }
+                if (teTokens.isEmpty() || teTokens.any { it.isEmpty() } || teTokens.size != 1 || teTokens.first() != "chunked") {
+                    throw IOException("Unsupported Transfer-Encoding: ${rawTe.joinToString(",")}")
+                }
+                return BodyFraming.Chunked
+            }
+            if (!hasCl) {
+                return BodyFraming.Fixed(0)
+            }
+            val clTokens = rawCl!!.flatMap { it.split(',') }.map { it.trim() }
+            if (clTokens.isEmpty()) {
+                throw IOException("Empty Content-Length header")
+            }
+            var resolvedLength: Long? = null
+            for (rawVal in clTokens) {
+                if (rawVal.isEmpty() || rawVal.any { it !in '0'..'9' }) {
+                    throw IOException("Malformed Content-Length: '$rawVal'")
+                }
+                val parsed = rawVal.toLongOrNull() ?: throw IOException("Malformed Content-Length: '$rawVal'")
+                if (resolvedLength != null && resolvedLength != parsed) {
+                    throw IOException("Conflicting Content-Length headers")
+                }
+                resolvedLength = parsed
+            }
+            val cl = resolvedLength ?: 0L
+            if (cl < 0L || cl > MAX_REQUEST_BODY_BYTES.toLong()) {
+                throw IOException("Request body too large: $cl")
+            }
+            return BodyFraming.Fixed(cl.toInt())
+        }
+
+        @Throws(IOException::class)
+        internal fun readChunkedBody(input: InputStream): ByteArray {
+            val out = ByteArrayOutputStream()
+            while (true) {
+                val sizeLine = readCrLfLineWithLimit(input, MAX_LINE_BYTES)
+                    ?: throw EOFException("Unexpected EOF in chunk size")
+                val hex = sizeLine.substringBefore(';').trim()
+                if (hex.isEmpty() || hex.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' }) {
+                    throw IOException("Invalid chunk size: '$hex'")
+                }
+                val chunkLen = hex.toIntOrNull(16) ?: throw IOException("Invalid chunk size: '$hex'")
+                if (chunkLen == 0) {
+                    var trailerCount = 0
+                    while (true) {
+                        val trailer = readCrLfLineWithLimit(input, MAX_LINE_BYTES)
+                            ?: throw EOFException("Unexpected EOF in chunked trailers")
+                        if (trailer.isEmpty()) break
+                        if (++trailerCount > 256) throw IOException("Too many chunked trailers")
+                    }
+                    break
+                }
+                if (chunkLen > MAX_REQUEST_BODY_BYTES || out.size().toLong() + chunkLen.toLong() > MAX_REQUEST_BODY_BYTES.toLong()) {
+                    throw IOException("Chunked body exceeds limit")
+                }
+                val chunk = ByteArray(chunkLen)
+                readFully(input, chunk)
+                out.write(chunk)
+                val trailing = readCrLfLineWithLimit(input, MAX_LINE_BYTES)
+                if (trailing == null || trailing.isNotEmpty()) {
+                    throw IOException("Malformed chunk terminator")
+                }
+            }
+            return out.toByteArray()
+        }
+
         internal fun sanitizeBootstrapTarget(rawTarget: String?): String {
             val t = rawTarget?.trim().orEmpty()
             if (t.isEmpty() || !t.startsWith("/") || t.startsWith("//") ||
-                t.contains('\r') || t.contains('\n') || t.contains('\\')
+                t.contains('\r') || t.contains('\n') || t.contains('\\') || t.contains('\u0000')
             ) {
                 return "/?view=desktop&embed=app"
             }
@@ -720,7 +968,11 @@ class DesktopWorkbenchLoopbackProxy(
 
     fun bootstrapUrl(targetPath: String): String? {
         val origin = originUrl() ?: return null
-        val safeTarget = sanitizeScopedBootstrapTarget(targetPath, normalizedAllowedPrefix) ?: return null
+        val safeTarget = if (normalizedUpstreamMountPrefix != null) {
+            sanitizeRootBootstrapTarget(targetPath, normalizedUpstreamMountPrefix)
+        } else {
+            sanitizeScopedBootstrapTarget(targetPath, normalizedAllowedPrefix)
+        } ?: return null
         val encTarget = URLEncoder.encode(safeTarget, "UTF-8")
         return "$origin$BOOTSTRAP_PATH?s=$sessionSecret&target=$encTarget"
     }
@@ -741,6 +993,9 @@ class DesktopWorkbenchLoopbackProxy(
     ) {
         fun firstHeader(name: String): String? =
             headers[name.lowercase(Locale.US)]?.firstOrNull()
+
+        fun combinedCookieHeader(): String? =
+            combineCookieHeaderValues(headers["cookie"])
     }
 
     private data class ParsedHttpRequest(
@@ -753,6 +1008,9 @@ class DesktopWorkbenchLoopbackProxy(
     ) {
         fun firstHeader(name: String): String? =
             headers[name.lowercase(Locale.US)]?.firstOrNull()
+
+        fun combinedCookieHeader(): String? =
+            combineCookieHeaderValues(headers["cookie"])
     }
 
     private fun handleClientSocket(socket: Socket) {
@@ -779,18 +1037,32 @@ class DesktopWorkbenchLoopbackProxy(
                 return
             }
 
+            if (!isSafeOriginFormTarget(head.rawTarget)) {
+                onDiagnosticEvent?.invoke("WARN", "Loopback 400 malformed target path=${redactedLogPath(head.path)}")
+                writeSimpleResponse(output, 400, "Bad Request", "Invalid request target")
+                return
+            }
+
             if (head.path == BOOTSTRAP_PATH && head.method.equals("GET", ignoreCase = true)) {
                 handleBootstrapRequest(head, output)
                 return
             }
 
-            val cookieSecret = extractCookieValue(head.firstHeader("cookie"), SESSION_COOKIE_NAME)
+            val cookieSecret = extractCookieValue(head.combinedCookieHeader(), SESSION_COOKIE_NAME)
             if (!constantTimeEquals(cookieSecret, sessionSecret)) {
+                onDiagnosticEvent?.invoke("WARN", "Loopback 403 unauthorized session path=${redactedLogPath(head.path)}")
                 writeSimpleResponse(output, 403, "Forbidden", "Unauthorized loopback session")
                 return
             }
 
-            if (!isPathAllowedByScope(head.path, normalizedAllowedPrefix)) {
+            if (normalizedUpstreamMountPrefix != null) {
+                if (!isSafeRootMountedPath(head.path) || mapLocalTargetToUpstream(head.rawTarget, normalizedUpstreamMountPrefix) == null) {
+                    onDiagnosticEvent?.invoke("WARN", "Loopback 403 invalid root-mount path=${redactedLogPath(head.path)}")
+                    writeSimpleResponse(output, 403, "Forbidden", "Path out of scope")
+                    return
+                }
+            } else if (!isPathAllowedByScope(head.path, normalizedAllowedPrefix)) {
+                onDiagnosticEvent?.invoke("WARN", "Loopback 403 out of scope path=${redactedLogPath(head.path)}")
                 writeSimpleResponse(output, 403, "Forbidden", "Path out of scope")
                 return
             }
@@ -799,11 +1071,15 @@ class DesktopWorkbenchLoopbackProxy(
                 head.firstHeader("connection")?.lowercase(Locale.US)?.contains("upgrade") == true
             if (isWebSocketUpgrade) {
                 if (!isValidLoopbackOriginHeader(head.firstHeader("origin"), expectedPort)) {
+                    onDiagnosticEvent?.invoke("WARN", "Loopback 403 invalid WS origin path=${redactedLogPath(head.path)}")
                     writeSimpleResponse(output, 403, "Forbidden", "Invalid WebSocket origin")
                     return
                 }
                 socket.soTimeout = 0
-                handleWebSocketProxy(head, input, output)
+                handleWebSocketProxy(head, input, output) {
+                    runCatching { socket.shutdownInput() }
+                    runCatching { socket.close() }
+                }
                 return
             }
 
@@ -824,7 +1100,8 @@ class DesktopWorkbenchLoopbackProxy(
                 body = body
             )
 
-            if (isSidecarEventStreamRequest(req.method, req.path, req.firstHeader("accept"))) {
+            val effectiveSsePath = normalizedUpstreamMountPrefix?.let { mapLocalTargetToUpstream(req.path, it) } ?: req.path
+            if (isSidecarEventStreamRequest(req.method, effectiveSsePath, req.firstHeader("accept"))) {
                 socket.soTimeout = 0
                 val handled = handleSidecarSseViaRpcMux(req, input, output)
                 if (handled) return
@@ -843,7 +1120,12 @@ class DesktopWorkbenchLoopbackProxy(
             writeSimpleResponse(output, 403, "Forbidden", "Invalid bootstrap token")
             return
         }
-        val target = if (normalizedAllowedPrefix != null) {
+        val target = if (normalizedUpstreamMountPrefix != null) {
+            sanitizeRootBootstrapTarget(params["target"], normalizedUpstreamMountPrefix) ?: run {
+                writeSimpleResponse(output, 403, "Forbidden", "Invalid bootstrap target")
+                return
+            }
+        } else if (normalizedAllowedPrefix != null) {
             sanitizeScopedBootstrapTarget(params["target"], normalizedAllowedPrefix) ?: run {
                 writeSimpleResponse(output, 403, "Forbidden", "Invalid bootstrap target")
                 return
@@ -874,22 +1156,56 @@ class DesktopWorkbenchLoopbackProxy(
             writeSimpleResponse(output, 503, "Service Unavailable", "Gateway endpoint not configured")
             return false
         }
-        val upstreamUrl = buildUpstreamUrl(baseUrl, req.rawTarget)
-        val upstreamBuilder = Request.Builder().url(upstreamUrl)
+        val upstreamRawTarget = if (normalizedUpstreamMountPrefix != null) {
+            mapLocalTargetToUpstream(req.rawTarget, normalizedUpstreamMountPrefix) ?: run {
+                writeSimpleResponse(output, 403, "Forbidden", "Path out of scope")
+                return false
+            }
+        } else {
+            req.rawTarget
+        }
+        val upstreamUrl = buildUpstreamUrl(baseUrl, upstreamRawTarget)
+        val upstreamBuilder = try {
+            Request.Builder().url(upstreamUrl)
+        } catch (_: IllegalArgumentException) {
+            writeSimpleResponse(output, 400, "Bad Request", "Invalid request target")
+            return false
+        }
 
         var contentType: String? = null
-        val isScopedSidecar = normalizedAllowedPrefix != null
+        val isScopedSidecar = normalizedAllowedPrefix != null || normalizedUpstreamMountPrefix != null
         for ((key, values) in req.headers) {
+            if (!isValidHttpHeaderName(key)) {
+                writeSimpleResponse(output, 400, "Bad Request", "Invalid request header")
+                return false
+            }
             if (key in HOP_BY_HOP_REQUEST_HEADERS || key == "cookie" || key == "authorization" || key == "accept-language") continue
             if (isScopedSidecar && isPrivilegedSidecarBlockedHeader(key)) continue
             if (key == "content-type") contentType = values.firstOrNull()
             for (v in values) {
-                upstreamBuilder.addHeader(key, v)
+                if (hasForbiddenHeaderValueChars(v)) {
+                    writeSimpleResponse(output, 400, "Bad Request", "Invalid request header value")
+                    return false
+                }
+                try {
+                    upstreamBuilder.addHeader(key, v)
+                } catch (_: IllegalArgumentException) {
+                    writeSimpleResponse(output, 400, "Bad Request", "Invalid request header")
+                    return false
+                }
             }
         }
-        val forwardedCookie = stripLoopbackCookie(req.firstHeader("cookie"), injectDesktopCookies)
+        if (normalizedUpstreamMountPrefix != null) {
+            upstreamBuilder.header(DEV_PREVIEW_MOUNT_HEADER, "root")
+        }
+        val forwardedCookie = stripLoopbackCookie(req.combinedCookieHeader(), injectDesktopCookies)
         if (forwardedCookie.isNotEmpty()) {
-            upstreamBuilder.header("Cookie", forwardedCookie)
+            try {
+                upstreamBuilder.header("Cookie", sanitizeHeaderValue(forwardedCookie))
+            } catch (_: IllegalArgumentException) {
+                writeSimpleResponse(output, 400, "Bad Request", "Invalid Cookie header")
+                return false
+            }
         }
         prefs.deviceToken?.trim()?.takeIf { it.isNotEmpty() }?.let { tok ->
             upstreamBuilder.header("Authorization", "Bearer $tok")
@@ -914,11 +1230,21 @@ class DesktopWorkbenchLoopbackProxy(
             forwardHttpClient.newCall(upstreamBuilder.build()).execute()
         } catch (e: IOException) {
             Log.w(TAG, "Upstream HTTP forward failed for ${req.path}: ${e.message}")
+            onDiagnosticEvent?.invoke("ERROR", "HTTP forward failed ${req.method} ${redactedLogPath(req.path)}: ${e.message ?: "network error"}")
             writeSimpleResponse(output, 502, "Bad Gateway", "Upstream request failed: ${e.message ?: "network error"}")
             return false
         }
 
         response.use { resp ->
+            if (resp.code >= 400) {
+                val snippet = runCatching { resp.peekBody(512).string() }.getOrNull()
+                val errTag = extractSafeDiagnosticErrorCode(resp.header("X-Mgy-Error"), snippet)
+                val errPart = if (errTag != null) " ($errTag)" else ""
+                onDiagnosticEvent?.invoke(
+                    if (resp.code >= 500) "ERROR" else "WARN",
+                    "HTTP ${resp.code}$errPart ${req.method} ${redactedLogPath(req.path)}"
+                )
+            }
             resp.header("X-Mgy-Desktop-Status")?.trim()?.takeIf { it.isNotEmpty() }?.let { status ->
                 onDesktopStatusObserved?.invoke(status)
             }
@@ -942,13 +1268,28 @@ class DesktopWorkbenchLoopbackProxy(
                 if (lower in HOP_BY_HOP_RESPONSE_HEADERS) continue
                 val value = sanitizeHeaderValue(resp.headers.value(i))
                 if (lower == "set-cookie") {
-                    sanitizeSetCookieForLoopback(value)?.let { cleanCookie ->
+                    val rejectReserved = normalizedUpstreamMountPrefix != null || normalizedAllowedPrefix != null
+                    sanitizeSetCookieForLoopback(value, rejectReservedGatewayCookies = rejectReserved)?.let { cleanCookie ->
                         sb.append("Set-Cookie: ").append(sanitizeHeaderValue(cleanCookie)).append("\r\n")
                     }
                     continue
                 }
+                if (lower == UPSTREAM_SET_COOKIES_HEADER.lowercase(Locale.US)) {
+                    if (normalizedUpstreamMountPrefix != null) {
+                        for (rawCookie in parseUpstreamSetCookiesHeader(value)) {
+                            sanitizeSetCookieForLoopback(rawCookie, rejectReservedGatewayCookies = true)?.let { cleanCookie ->
+                                sb.append("Set-Cookie: ").append(sanitizeHeaderValue(cleanCookie)).append("\r\n")
+                            }
+                        }
+                    }
+                    continue
+                }
                 if (lower == "location") {
-                    sb.append("Location: ").append(sanitizeHeaderValue(rewriteRedirectLocation(value, baseUrl))).append("\r\n")
+                    var rewritten = rewriteRedirectLocation(value, baseUrl)
+                    if (normalizedUpstreamMountPrefix != null) {
+                        rewritten = stripMountPrefixFromLocation(rewritten, normalizedUpstreamMountPrefix)
+                    }
+                    sb.append("Location: ").append(sanitizeHeaderValue(rewritten)).append("\r\n")
                     continue
                 }
                 if (lower == "content-security-policy") {
@@ -1025,7 +1366,8 @@ class DesktopWorkbenchLoopbackProxy(
     private fun handleWebSocketProxy(
         req: ParsedHttpRequestHead,
         localInput: InputStream,
-        localOutput: OutputStream
+        localOutput: OutputStream,
+        onCloseLocal: () -> Unit = {}
     ) {
         val wsKey = req.firstHeader("sec-websocket-key")?.trim()
         if (wsKey.isNullOrEmpty()) {
@@ -1038,20 +1380,57 @@ class DesktopWorkbenchLoopbackProxy(
             return
         }
 
-        val upstreamWsUrl = buildUpstreamWsUrl(baseUrl, req.rawTarget)
-        val wsReqBuilder = Request.Builder()
-            .url(upstreamWsUrl)
-            .header("Accept-Language", DeviceTitleTargetLanguage.current().bcp47Tag)
-        val forwardedCookie = stripLoopbackCookie(req.firstHeader("cookie"), injectDesktopCookies)
+        val upstreamWsTarget = if (normalizedUpstreamMountPrefix != null) {
+            mapLocalTargetToUpstream(req.rawTarget, normalizedUpstreamMountPrefix) ?: run {
+                writeSimpleResponse(localOutput, 403, "Forbidden", "Path out of scope")
+                return
+            }
+        } else {
+            req.rawTarget
+        }
+        val upstreamWsUrl = buildUpstreamWsUrl(baseUrl, upstreamWsTarget)
+        val wsReqBuilder = try {
+            Request.Builder()
+                .url(upstreamWsUrl)
+                .header("Accept-Language", DeviceTitleTargetLanguage.current().bcp47Tag)
+        } catch (_: IllegalArgumentException) {
+            writeSimpleResponse(localOutput, 400, "Bad Request", "Invalid WebSocket target")
+            return
+        }
+        if (normalizedUpstreamMountPrefix != null) {
+            wsReqBuilder.header(DEV_PREVIEW_MOUNT_HEADER, "root")
+        }
+        val forwardedCookie = stripLoopbackCookie(req.combinedCookieHeader(), injectDesktopCookies)
         if (forwardedCookie.isNotEmpty()) {
-            wsReqBuilder.header("Cookie", forwardedCookie)
+            try {
+                wsReqBuilder.header("Cookie", sanitizeHeaderValue(forwardedCookie))
+            } catch (_: IllegalArgumentException) {
+                writeSimpleResponse(localOutput, 400, "Bad Request", "Invalid Cookie header")
+                return
+            }
         }
         prefs.deviceToken?.trim()?.takeIf { it.isNotEmpty() }?.let { tok ->
             wsReqBuilder.header("Authorization", "Bearer $tok")
         }
-        req.firstHeader("sec-websocket-protocol")?.trim()?.takeIf { it.isNotEmpty() }?.let { proto ->
-            wsReqBuilder.header("Sec-WebSocket-Protocol", proto)
+        val requestedSubprotocol = req.firstHeader("sec-websocket-protocol")?.trim()?.takeIf { it.isNotEmpty() }
+        requestedSubprotocol?.let { proto ->
+            if (hasForbiddenHeaderValueChars(proto)) {
+                writeSimpleResponse(localOutput, 400, "Bad Request", "Invalid WebSocket subprotocol")
+                return
+            }
+            try {
+                wsReqBuilder.header("Sec-WebSocket-Protocol", proto)
+            } catch (_: IllegalArgumentException) {
+                writeSimpleResponse(localOutput, 400, "Bad Request", "Invalid WebSocket subprotocol")
+                return
+            }
         }
+        val upstreamWsBuiltReq = wsReqBuilder.build()
+        val isE2eeWs = E2eeCrypto.requiresEncryption(
+            upstreamWsBuiltReq.url.scheme,
+            upstreamWsBuiltReq.url.host,
+            upstreamWsBuiltReq.url.encodedPath
+        )
 
         val writeLock = Any()
         val closed = AtomicBoolean(false)
@@ -1103,11 +1482,15 @@ class DesktopWorkbenchLoopbackProxy(
                 sendLocalFrame(0x8, closePayload)
                 closed.set(true)
                 runCatching { webSocket.close(code, reason) }
+                // Unblock readClientWsFrame(localInput) so this worker thread cannot hang
+                // indefinitely on soTimeout=0 when the local client never closes TCP.
+                onCloseLocal()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 closed.set(true)
                 activeUpstreamWs.remove(webSocket)
+                onCloseLocal()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -1118,10 +1501,13 @@ class DesktopWorkbenchLoopbackProxy(
                 }
                 closed.set(true)
                 activeUpstreamWs.remove(webSocket)
+                if (upstreamOpened.get()) {
+                    onCloseLocal()
+                }
             }
         }
 
-        val upstreamWs = E2eeWebSocketHelper.openWebSocket(forwardWsClient, wsReqBuilder.build(), prefs, listener)
+        val upstreamWs = E2eeWebSocketHelper.openWebSocket(forwardWsClient, upstreamWsBuiltReq, prefs, listener)
         activeUpstreamWs.add(upstreamWs)
 
         try {
@@ -1131,17 +1517,24 @@ class DesktopWorkbenchLoopbackProxy(
                 handshakeWrittenLatch.countDown()
                 runCatching { upstreamWs.cancel() }
                 activeUpstreamWs.remove(upstreamWs)
+                onDiagnosticEvent?.invoke("WARN", "WS upgrade failed path=${redactedLogPath(req.path)}: ${upstreamFailureMsg.get() ?: "timeout"}")
                 writeSimpleResponse(localOutput, 502, "Bad Gateway", upstreamFailureMsg.get() ?: "WebSocket upstream timeout")
                 return
             }
 
             val accept = computeWebSocketAccept(wsKey)
+            val negotiatedProto = upstreamSelectedProtocol.get()?.trim()?.takeIf { it.isNotEmpty() }
+                ?: if (isE2eeWs) {
+                    requestedSubprotocol?.split(',')?.firstOrNull()?.trim()?.takeIf { it.isNotEmpty() }
+                } else {
+                    null
+                }
             val handshake = buildString {
                 append("HTTP/1.1 101 Switching Protocols\r\n")
                 append("Upgrade: websocket\r\n")
                 append("Connection: Upgrade\r\n")
                 append("Sec-WebSocket-Accept: ").append(accept).append("\r\n")
-                upstreamSelectedProtocol.get()?.trim()?.let { sanitizeHeaderValue(it) }?.takeIf { it.isNotEmpty() }?.let { proto ->
+                negotiatedProto?.let { sanitizeHeaderValue(it) }?.takeIf { it.isNotEmpty() }?.let { proto ->
                     append("Sec-WebSocket-Protocol: ").append(proto).append("\r\n")
                 }
                 append("\r\n")
@@ -1242,7 +1635,12 @@ class DesktopWorkbenchLoopbackProxy(
 
         val streamId = 1
         val safeHeaders = filterRpcMuxSidecarHeaders(req.headers)
-        val openFrame = encodeRpcMuxOpenFrame(streamId, "GET", req.rawTarget, safeHeaders)
+        val upstreamSseTarget = if (normalizedUpstreamMountPrefix != null) {
+            mapLocalTargetToUpstream(req.rawTarget, normalizedUpstreamMountPrefix) ?: return false
+        } else {
+            req.rawTarget
+        }
+        val openFrame = encodeRpcMuxOpenFrame(streamId, "GET", upstreamSseTarget, safeHeaders)
 
         val headWritten = AtomicBoolean(false)
         val headLatch = java.util.concurrent.CountDownLatch(1)
@@ -1307,7 +1705,11 @@ class DesktopWorkbenchLoopbackProxy(
                                 if (lower == "content-type") hasContentType = true
                                 val v = sanitizeHeaderValue(runCatching { vElem.jsonPrimitive.content }.getOrDefault(""))
                                 if (lower == "location") {
-                                    val rewritten = sanitizeHeaderValue(rewriteRedirectLocation(v, baseUrl))
+                                    var rewritten = rewriteRedirectLocation(v, baseUrl)
+                                    if (normalizedUpstreamMountPrefix != null) {
+                                        rewritten = stripMountPrefixFromLocation(rewritten, normalizedUpstreamMountPrefix)
+                                    }
+                                    rewritten = sanitizeHeaderValue(rewritten)
                                     if (rewritten.isNotEmpty()) sb.append("Location: ").append(rewritten).append("\r\n")
                                     continue
                                 }
@@ -1549,53 +1951,16 @@ class DesktopWorkbenchLoopbackProxy(
         input: BufferedInputStream,
         headers: Map<String, List<String>>
     ): ByteArray {
-        val te = headers["transfer-encoding"]?.firstOrNull()?.lowercase(Locale.US)
-        return if (te != null && te.contains("chunked")) {
-            readChunkedBody(input)
-        } else {
-            val cl = headers["content-length"]?.firstOrNull()?.toIntOrNull() ?: 0
-            if (cl < 0 || cl > MAX_REQUEST_BODY_BYTES) {
-                throw IOException("Request body too large: $cl")
-            }
-            if (cl > 0) {
-                val buf = ByteArray(cl)
+        return when (val framing = resolveRequestBodyFraming(headers)) {
+            BodyFraming.Chunked -> readChunkedBody(input)
+            is BodyFraming.Fixed -> if (framing.length > 0) {
+                val buf = ByteArray(framing.length)
                 readFully(input, buf)
                 buf
             } else {
                 ByteArray(0)
             }
         }
-    }
-
-    @Throws(IOException::class)
-    private fun readChunkedBody(input: BufferedInputStream): ByteArray {
-        val out = ByteArrayOutputStream()
-        while (true) {
-            val sizeLine = readCrLfLineBounded(input) ?: throw EOFException("Unexpected EOF in chunk size")
-            val hex = sizeLine.substringBefore(';').trim()
-            val chunkLen = hex.toIntOrNull(16) ?: throw IOException("Invalid chunk size: $hex")
-            if (chunkLen < 0) {
-                throw IOException("Negative chunk size: $hex")
-            }
-            if (chunkLen == 0) {
-                // Consume trailing headers until blank line
-                var trailerCount = 0
-                while (true) {
-                    val trailer = readCrLfLineBounded(input) ?: break
-                    if (trailer.isEmpty()) break
-                    if (++trailerCount > 256) throw IOException("Too many chunked trailers")
-                }
-                break
-            }
-            if (chunkLen > MAX_REQUEST_BODY_BYTES || out.size().toLong() + chunkLen.toLong() > MAX_REQUEST_BODY_BYTES.toLong()) {
-                throw IOException("Chunked body exceeds limit")
-            }
-            val chunk = ByteArray(chunkLen)
-            readFully(input, chunk)
-            out.write(chunk)
-            readCrLfLineBounded(input) // trailing CRLF after chunk data
-        }
-        return out.toByteArray()
     }
 
     @Throws(IOException::class)

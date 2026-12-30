@@ -192,6 +192,7 @@ fun WorkspaceQuickDrawerOverlay(
                     .statusBarsPadding()
                     .navigationBarsPadding()
             ) {
+                val drawerIsProject = sections.firstOrNull()?.supportsProjectActions != false
                 // Header
                 Row(
                     modifier = Modifier
@@ -201,14 +202,20 @@ fun WorkspaceQuickDrawerOverlay(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Text(
-                        text = "工作区".loc,
+                        text = if (drawerIsProject) "工作区".loc else "分组".loc,
                         color = colors.textPrimary,
                         fontSize = 18.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1
                     )
+                    val drawerCount = if (drawerIsProject) {
+                        val projectsOnly = sections.count { !it.isPinnedSection }
+                        if (projectsOnly > 0) projectsOnly else sections.size
+                    } else {
+                        sections.size
+                    }
                     Text(
-                        text = sections.size.toString(),
+                        text = drawerCount.toString(),
                         color = colors.textSecondary,
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -292,7 +299,7 @@ fun WorkspaceQuickDrawerOverlay(
                                 )
                             }
                             Text(
-                                text = "全部工作区".loc,
+                                text = if (drawerIsProject) "全部工作区".loc else "全部分组".loc,
                                 color = colors.textPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.SemiBold,
@@ -351,7 +358,7 @@ fun WorkspaceQuickDrawerOverlay(
                                         .size(30.dp)
                                         .clip(RoundedCornerShape(9.dp))
                                         .background(
-                                            if (section.isPinned) {
+                                            if (section.isPinned || section.isPinnedSection) {
                                                 colors.accentOrange.copy(alpha = 0.16f)
                                             } else {
                                                 colors.textPrimary.copy(alpha = if (colors.isDark) 0.08f else 0.06f)
@@ -360,9 +367,9 @@ fun WorkspaceQuickDrawerOverlay(
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
-                                        imageVector = if (section.isPureChat) Icons.Default.ChatBubbleOutline else Icons.Default.Folder,
+                                        imageVector = sectionGroupIcon(section),
                                         contentDescription = null,
-                                        tint = if (section.isPinned) colors.accentOrange else colors.accentIndigo,
+                                        tint = sectionGroupTint(section, colors),
                                         modifier = Modifier.size(15.dp)
                                     )
                                 }
@@ -375,7 +382,7 @@ fun WorkspaceQuickDrawerOverlay(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        if (section.isPinned) {
+                                        if (section.isPinned && section.supportsProjectActions) {
                                             Icon(
                                                 imageVector = Icons.Default.PushPin,
                                                 contentDescription = null,
@@ -383,12 +390,14 @@ fun WorkspaceQuickDrawerOverlay(
                                                 modifier = Modifier.size(10.dp)
                                             )
                                         }
+                                        val useDrawerMono = (section.groupBy == com.antigravity.mobile.data.service.ConversationGroupBy.PROJECT && !section.isPureChat && !section.isPinnedSection) ||
+                                            (section.groupBy == com.antigravity.mobile.data.service.ConversationGroupBy.REPO && section.folderId != "repo:none")
                                         Text(
                                             text = section.displayName,
                                             color = colors.textPrimary,
                                             fontSize = 13.5.sp,
                                             fontWeight = FontWeight.SemiBold,
-                                            fontFamily = if (section.isPureChat) FontFamily.Default else FontFamily.Monospace,
+                                            fontFamily = if (useDrawerMono) FontFamily.Monospace else FontFamily.Default,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier.weight(1f, fill = false)
@@ -433,20 +442,22 @@ fun WorkspaceQuickDrawerOverlay(
                                 )
                             }
 
-                            Box(
-                                modifier = Modifier
-                                    .size(27.dp)
-                                    .clip(CircleShape)
-                                    .background(colors.textPrimary.copy(alpha = 0.07f))
-                                    .clickable { onStartNewConversation(section) },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Add,
-                                    contentDescription = "在 %s 新建会话".loc(section.displayName),
-                                    tint = colors.textSecondary,
-                                    modifier = Modifier.size(14.dp)
-                                )
+                            if (section.supportsProjectActions) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(27.dp)
+                                        .clip(CircleShape)
+                                        .background(colors.textPrimary.copy(alpha = 0.07f))
+                                        .clickable { onStartNewConversation(section) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = "在 %s 新建会话".loc(section.displayName),
+                                        tint = colors.textSecondary,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
                             }
                         }
                     }

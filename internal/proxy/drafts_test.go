@@ -2,6 +2,9 @@ package proxy
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"image"
 	"image/color"
@@ -46,6 +49,14 @@ func doDraftPut(t *testing.T, p *Proxy, body map[string]any) *httptest.ResponseR
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodPut, "/gateway/drafts", bytes.NewReader(raw))
+	rec := httptest.NewRecorder()
+	p.HandleDrafts(rec, req)
+	return rec
+}
+
+func doDraftGet(t *testing.T, p *Proxy, query string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/gateway/drafts"+query, nil)
 	rec := httptest.NewRecorder()
 	p.HandleDrafts(rec, req)
 	return rec
@@ -1265,5 +1276,535 @@ func TestRoamingDrafts_ContextScopeMentionSelfHealOnPutAndLoad(t *testing.T) {
 	}
 	if healedConv.Title != "@main.go explain this" {
 		t.Fatalf("expected healed title '@main.go explain this', got %q", healedConv.Title)
+	}
+}
+
+func TestMarkDraftSent_SlashCommandAndContextMentionClearsNewDraftWithoutCrossClearing(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	// 1. Seed three new-chat drafts that share the same "/release" command prefix:
+	//    - new:home -> "/release 6.3.1" (should be cleared when /release 6.3.1 is sent)
+	//    - new:project:other -> "/release 6.3.2" (must NOT be cleared)
+	//    - new:project:bare -> "/release" (must NOT be cleared by /release 6.3.1)
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:home", "baseRev": 0, "deviceId": "desk-1", "text": "/release 6.3.1",
+	})
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:project:other", "baseRev": 0, "deviceId": "desk-1", "text": "/release 6.3.2",
+	})
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:project:bare", "baseRev": 0, "deviceId": "desk-1", "text": "/release",
+	})
+
+	// Simulate Antigravity Desktop /connect-websocket JSON envelope with structured slashCommand item + trailing text item.
+	const cid1 = "11111111-2222-3333-4444-555555555555"
+	slashPayload := []byte(`{"streamId":"s-1","type":"start","procedure":"/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage","payload":{"cascadeId":"` + cid1 + `","items":[{"item":{"slashCommand":{"info":{"name":"release","modelFacingText":"Run release checklist..."}}}},{"text":" 6.3.1"}]}}`)
+	p.MarkDraftSentFromPayload(cid1, slashPayload)
+
+	draftsMu.Lock()
+	home := cloneDraft(draftsStore["new:home"])
+	other := cloneDraft(draftsStore["new:project:other"])
+	bare := cloneDraft(draftsStore["new:project:bare"])
+	conv := cloneDraft(draftsStore["conv:"+cid1])
+	draftsMu.Unlock()
+
+	if home == nil || !home.Deleted || home.DeletedReason != "sent" {
+		t.Fatalf("expected new:home '/release 6.3.1' draft tombstoned as sent, got %+v", home)
+	}
+	if conv == nil || conv.SentTextHash != hashDraftText("/release 6.3.1") {
+		t.Fatalf("expected sent fingerprint hash for '/release 6.3.1', got %+v", conv)
+	}
+	if other == nil || other.Deleted {
+		t.Fatalf("unrelated '/release 6.3.2' draft must NOT be cleared, got %+v", other)
+	}
+	if bare == nil || bare.Deleted {
+		t.Fatalf("bare '/release' draft must NOT be cleared by '/release 6.3.1', got %+v", bare)
+	}
+
+	// 2. Sending bare "/release" clears ONLY new:project:bare, NOT new:project:other.
+	const cid2 = "22222222-2222-3333-4444-555555555555"
+	barePayload := []byte(`{"cascadeId":"` + cid2 + `","items":[{"item":{"slashCommand":{"info":{"name":"release"}}}}]}`)
+	p.MarkDraftSentFromPayload(cid2, barePayload)
+
+	draftsMu.Lock()
+	bareAfter := cloneDraft(draftsStore["new:project:bare"])
+	otherAfter := cloneDraft(draftsStore["new:project:other"])
+	draftsMu.Unlock()
+	if bareAfter == nil || !bareAfter.Deleted || bareAfter.DeletedReason != "sent" {
+		t.Fatalf("expected bare '/release' draft tombstoned, got %+v", bareAfter)
+	}
+	if otherAfter == nil || otherAfter.Deleted {
+		t.Fatalf("'/release 6.3.2' must still survive bare '/release' send, got %+v", otherAfter)
+	}
+
+	// 3. Context mention draft ("@main.swift check nil guard") cleared by structured file item + text.
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:project:proj-mention", "baseRev": 0, "deviceId": "desk-1", "text": "@main.swift check nil guard",
+	})
+	const cid3 = "33333333-2222-3333-4444-555555555555"
+	mentionPayload := []byte(`{"cascadeId":"` + cid3 + `","items":[{"item":{"file":{"absoluteUri":"file:///Users/dev/LinePulse/main.swift"}}},{"text":" check nil guard"}]}`)
+	p.MarkDraftSentFromPayload(cid3, mentionPayload)
+
+	draftsMu.Lock()
+	mentionDraft := cloneDraft(draftsStore["new:project:proj-mention"])
+	draftsMu.Unlock()
+	if mentionDraft == nil || !mentionDraft.Deleted || mentionDraft.DeletedReason != "sent" {
+		t.Fatalf("expected @mention project draft tombstoned as sent, got %+v", mentionDraft)
+	}
+
+	// 4. Oversized/truncated JSON frame (e.g. truncated after trailing text) still clears matching slash draft
+	//    without clearing unrelated version!
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:project:proj-trunc", "baseRev": 0, "deviceId": "desk-1", "text": "/release 6.3.9",
+	})
+	const cid4 = "44444444-2222-3333-4444-555555555555"
+	truncated := []byte(`{"streamId":"s-4","type":"start","payload":{"cascadeId":"` + cid4 + `","items":[{"item":{"slashCommand":{"info":{"name":"release"}}}},{"text":" 6.3.9"}],"cascadeConfig":{"huge":"` + strings.Repeat("Z", 1000)) // intentionally missing closing quotes/braces
+	p.MarkDraftSentFromPayload(cid4, truncated)
+
+	draftsMu.Lock()
+	truncDraft := cloneDraft(draftsStore["new:project:proj-trunc"])
+	otherStill := cloneDraft(draftsStore["new:project:other"])
+	draftsMu.Unlock()
+	if truncDraft == nil || !truncDraft.Deleted || truncDraft.DeletedReason != "sent" {
+		t.Fatalf("expected truncated slash payload to still clear matching draft, got %+v", truncDraft)
+	}
+	if otherStill == nil || otherStill.Deleted {
+		t.Fatalf("unrelated '/release 6.3.2' must survive truncated '/release 6.3.9' send, got %+v", otherStill)
+	}
+
+	// 5. Existing conv:* draft with "/release 6.3.1" must NOT be mistaken as a diverged draft on slow send completion!
+	const cid5 = "55555555-2222-3333-4444-555555555555"
+	_ = doDraftPut(t, p, map[string]any{
+		"scopeKey": "conv:" + cid5, "baseRev": 0, "deviceId": "desk-1", "text": "/release 6.3.1",
+	})
+	convSlashPayload := []byte(`{"cascadeId":"` + cid5 + `","items":[{"item":{"slashCommand":{"info":{"name":"release"}}}},{"text":" 6.3.1"}]}`)
+	p.MarkDraftSentFromPayload(cid5, convSlashPayload)
+
+	draftsMu.Lock()
+	conv5 := cloneDraft(draftsStore["conv:"+cid5])
+	draftsMu.Unlock()
+	if conv5 == nil || !conv5.Deleted || conv5.DeletedReason != "sent" {
+		t.Fatalf("expected conv slash draft tombstoned on send completion, got %+v", conv5)
+	}
+}
+
+func TestDraftsPutAndGet_EnrichesNewProjectMetadataFromProjectsCache(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+	p.projectsCacheMu.Lock()
+	p.cachedProjectsList = []ProjectItem{
+		{
+			ID:          "proj-linepulse",
+			Name:        "LinePulse",
+			URI:         "file:///Users/dev/LinePulse",
+			Path:        "/Users/dev/LinePulse",
+			IsWorkspace: true,
+		},
+	}
+	p.projectsCacheMu.Unlock()
+
+	rec := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "new:project:proj-linepulse",
+		"baseRev":     0,
+		"deviceId":    "desk-1",
+		"deviceLabel": "Desktop Web",
+		"text":        "/release 6.3.1",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var putResp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &putResp); err != nil {
+		t.Fatal(err)
+	}
+	if putResp.Draft == nil || putResp.Draft.WorkspaceName != "LinePulse" || putResp.Draft.WorkspaceURI != "file:///Users/dev/LinePulse" {
+		t.Fatalf("expected PUT to auto-enrich new:project metadata, got %+v", putResp.Draft)
+	}
+
+	// Also verify GET self-enriches legacy stored drafts that missed workspace metadata.
+	draftsMu.Lock()
+	draftsStore["new:project:proj-linepulse"].WorkspaceName = ""
+	draftsStore["new:project:proj-linepulse"].WorkspaceURI = ""
+	draftsMu.Unlock()
+
+	getRec := httptest.NewRecorder()
+	p.HandleDrafts(getRec, httptest.NewRequest(http.MethodGet, "/gateway/drafts?scopeKey=new:project:proj-linepulse", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET status=%d", getRec.Code)
+	}
+	var getResp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getResp); err != nil {
+		t.Fatal(err)
+	}
+	if getResp.Draft == nil || getResp.Draft.WorkspaceName != "LinePulse" || getResp.Draft.WorkspaceURI != "file:///Users/dev/LinePulse" {
+		t.Fatalf("expected GET to enrich legacy new:project metadata, got %+v", getResp.Draft)
+	}
+}
+
+func TestDraftsPutAndGet_AliasConvEnrichmentAndMetadataPreservation(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+	p.projectsCacheMu.Lock()
+	p.cachedProjectsList = []ProjectItem{
+		{
+			ID:          "proj-alias-1",
+			Name:        "raw-repo",
+			Alias:       "Custom Alias",
+			URI:         "file:///Users/dev/raw-repo",
+			Path:        "/Users/dev/raw-repo",
+			IsWorkspace: true,
+		},
+	}
+	p.projectsCacheMu.Unlock()
+
+	// 1. new:project:* prefers Alias over Name.
+	recAlias := doDraftPut(t, p, map[string]any{
+		"scopeKey": "new:project:proj-alias-1",
+		"baseRev":  0,
+		"deviceId": "desk-1",
+		"text":     "fix issue #258",
+	})
+	if recAlias.Code != http.StatusOK {
+		t.Fatalf("PUT alias project status=%d body=%s", recAlias.Code, recAlias.Body.String())
+	}
+	var aliasResp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(recAlias.Body.Bytes(), &aliasResp); err != nil {
+		t.Fatal(err)
+	}
+	if aliasResp.Draft == nil || aliasResp.Draft.WorkspaceName != "Custom Alias" {
+		t.Fatalf("expected Alias 'Custom Alias', got %+v", aliasResp.Draft)
+	}
+
+	// 2. Seed enrichedList per-ID cache for a project conversation and an outside-of-project conversation.
+	const projCID = "11111111-aaaa-4bbb-8ccc-111111111111"
+	const soloCID = "22222222-aaaa-4bbb-8ccc-222222222222"
+	p.enrichedList.putPerIDBatch([]*perIDEnrichedSummaryEntry{
+		{
+			key: perIDEnrichedSummaryKey{id: projCID, variant: "desktop"},
+			marshaled: json.RawMessage(`{
+				"summary": "Auth timeout fix",
+				"workspaceName": "antigravity-mobile",
+				"trajectoryMetadata": {"projectId": "proj-mgy", "workspaceUris": ["file:///Users/dev/antigravity-mobile"]}
+			}`),
+		},
+		{
+			key: perIDEnrichedSummaryKey{id: soloCID, variant: "desktop"},
+			marshaled: json.RawMessage(`{
+				"summary": "Weekend travel ideas",
+				"workspaceName": "Chat",
+				"annotations": {"projectId": "outside-of-project", "title": "Weekend travel"},
+				"trajectoryMetadata": {"projectId": "outside-of-project"}
+			}`),
+		},
+	})
+
+	// PUT conv draft without workspace metadata -> enriched from per-ID cache.
+	recConv := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:" + projCID,
+		"baseRev":     0,
+		"deviceId":    "desk-1",
+		"deviceLabel": "Desktop Web",
+		"text":        "check backoff logic",
+	})
+	if recConv.Code != http.StatusOK {
+		t.Fatalf("PUT conv status=%d body=%s", recConv.Code, recConv.Body.String())
+	}
+	var convResp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(recConv.Body.Bytes(), &convResp); err != nil {
+		t.Fatal(err)
+	}
+	if convResp.Draft == nil || convResp.Draft.WorkspaceName != "antigravity-mobile" || convResp.Draft.WorkspaceURI != "file:///Users/dev/antigravity-mobile" || convResp.Draft.Title != "Auth timeout fix" {
+		t.Fatalf("expected conv draft enriched from cache, got %+v", convResp.Draft)
+	}
+
+	// PUT standalone conv draft -> keeps empty workspaceName (individual chat) while capturing title.
+	recSolo := doDraftPut(t, p, map[string]any{
+		"scopeKey":    "conv:" + soloCID,
+		"baseRev":     0,
+		"deviceId":    "desk-1",
+		"deviceLabel": "Desktop Web",
+		"text":        "compare trains vs flights",
+	})
+	if recSolo.Code != http.StatusOK {
+		t.Fatalf("PUT solo conv status=%d", recSolo.Code)
+	}
+	var soloResp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(recSolo.Body.Bytes(), &soloResp); err != nil {
+		t.Fatal(err)
+	}
+	if soloResp.Draft == nil || soloResp.Draft.WorkspaceName != "" || soloResp.Draft.Title != "Weekend travel" {
+		t.Fatalf("expected solo conv empty workspaceName + title 'Weekend travel', got %+v", soloResp.Draft)
+	}
+
+	// 3. Fast-path PUT on conv:* without workspace metadata must preserve existing workspace attribution.
+	const preserveCID = "33333333-aaaa-4bbb-8ccc-333333333333"
+	r1 := doDraftPut(t, p, map[string]any{
+		"scopeKey":      "conv:" + preserveCID,
+		"baseRev":       0,
+		"deviceId":      "ios-1",
+		"text":          "initial draft",
+		"workspaceName": "LinePulse",
+		"workspaceUri":  "file:///Users/dev/LinePulse",
+		"title":         "Release prep",
+	})
+	if r1.Code != http.StatusOK {
+		t.Fatalf("r1 status=%d", r1.Code)
+	}
+	r2 := doDraftPut(t, p, map[string]any{
+		"scopeKey": "conv:" + preserveCID,
+		"baseRev":  1,
+		"deviceId": "desk-1",
+		"text":     "initial draft updated",
+	})
+	if r2.Code != http.StatusOK {
+		t.Fatalf("r2 status=%d", r2.Code)
+	}
+	var r2Resp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(r2.Body.Bytes(), &r2Resp); err != nil {
+		t.Fatal(err)
+	}
+	if r2Resp.Draft == nil || r2Resp.Draft.WorkspaceName != "LinePulse" || r2Resp.Draft.WorkspaceURI != "file:///Users/dev/LinePulse" || r2Resp.Draft.Title != "Release prep" {
+		t.Fatalf("expected fast-path conv PUT to preserve existing project metadata, got %+v", r2Resp.Draft)
+	}
+
+	// 4. session:* fast-path PUT must STILL allow switching from a project to Pure Chat (empty workspaceName/URI).
+	s1 := doDraftPut(t, p, map[string]any{
+		"scopeKey":      "session:switch-pure",
+		"baseRev":       0,
+		"deviceId":      "ios-1",
+		"text":          "switch me",
+		"workspaceName": "LinePulse",
+		"workspaceUri":  "file:///Users/dev/LinePulse",
+	})
+	if s1.Code != http.StatusOK {
+		t.Fatalf("s1 status=%d", s1.Code)
+	}
+	s2 := doDraftPut(t, p, map[string]any{
+		"scopeKey":      "session:switch-pure",
+		"baseRev":       1,
+		"deviceId":      "ios-1",
+		"text":          "switch me",
+		"workspaceName": "",
+		"workspaceUri":  "",
+	})
+	if s2.Code != http.StatusOK {
+		t.Fatalf("s2 status=%d", s2.Code)
+	}
+	var s2Resp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(s2.Body.Bytes(), &s2Resp); err != nil {
+		t.Fatal(err)
+	}
+	if s2Resp.Draft == nil || s2Resp.Draft.WorkspaceName != "" || s2Resp.Draft.WorkspaceURI != "" || s2Resp.Draft.Rev != 2 {
+		t.Fatalf("expected session:* Pure Chat switch to clear workspace metadata and bump rev, got %+v", s2Resp.Draft)
+	}
+
+	// 5. Updating only workspaceName on identical text must NOT be dropped as a no-op.
+	m1 := doDraftPut(t, p, map[string]any{
+		"scopeKey":      "session:rename-ws",
+		"baseRev":       0,
+		"deviceId":      "ios-1",
+		"text":          "same text",
+		"workspaceName": "OldName",
+	})
+	if m1.Code != http.StatusOK {
+		t.Fatalf("m1 status=%d", m1.Code)
+	}
+	m2 := doDraftPut(t, p, map[string]any{
+		"scopeKey":      "session:rename-ws",
+		"baseRev":       1,
+		"deviceId":      "ios-1",
+		"text":          "same text",
+		"workspaceName": "NewName",
+	})
+	if m2.Code != http.StatusOK {
+		t.Fatalf("m2 status=%d", m2.Code)
+	}
+	var m2Resp struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(m2.Body.Bytes(), &m2Resp); err != nil {
+		t.Fatal(err)
+	}
+	if m2Resp.Draft == nil || m2Resp.Draft.WorkspaceName != "NewName" || m2Resp.Draft.Rev != 2 {
+		t.Fatalf("expected workspaceName-only update to persist and bump rev, got %+v", m2Resp.Draft)
+	}
+}
+
+func TestMarkDraftSent_InlineMediaScreenshotMatchesSHA256AndClearsDraft(t *testing.T) {
+	p, _ := setupIsolatedDraftEnv(t)
+
+	// 1. Pure-screenshot draft stored on conv:<cid>, then sent as inline media[].inlineData
+	//    (e.g. when eager upload timed out or client fell back to inline media).
+	const cid1 = "inline-shot-clear-1"
+	const scope1 = "conv:" + cid1
+	imgBytes := []byte("fake-jpeg-screenshot-bytes-for-sha256-matching-001")
+	sum := sha256.Sum256(imgBytes)
+	shaHex := hex.EncodeToString(sum[:])
+	attID := shaHex[:attachmentIDLen]
+	imgB64 := base64.StdEncoding.EncodeToString(imgBytes)
+
+	putRec := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope1,
+		"baseRev":  0,
+		"deviceId": "ios-alex",
+		"text":     "",
+		"attachments": []map[string]any{
+			{
+				"attachmentId": attID,
+				"kind":         "image",
+				"filename":     "draft_" + attID[:8] + ".jpg",
+				"mimeType":     "image/jpeg",
+				"sizeBytes":    len(imgBytes),
+				"sha256":       shaHex,
+			},
+		},
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT screenshot draft status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+
+	inlinePayload := []byte(`{"cascadeId":"` + cid1 + `","items":[],"media":[{"inlineData":"` + imgB64 + `","mimeType":"image/jpeg"}]}`)
+	p.MarkDraftSentFromPayloadWithMediaIDs(cid1, inlinePayload, nil, scope1)
+
+	getRec := doDraftGet(t, p, "?scopeKey="+scope1)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET scope1 status=%d", getRec.Code)
+	}
+	var got1 struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &got1); err != nil {
+		t.Fatal(err)
+	}
+	if got1.Draft == nil || !got1.Draft.Deleted || got1.Draft.DeletedReason != "sent" {
+		t.Fatalf("expected inline screenshot draft to be tombstoned as sent, got %+v", got1.Draft)
+	}
+	if len(got1.Draft.SentAttachmentIDs) != 1 || got1.Draft.SentAttachmentIDs[0] != attID {
+		t.Fatalf("expected SentAttachmentIDs=[%s], got %+v", attID, got1.Draft.SentAttachmentIDs)
+	}
+
+	// 2. Pure inline screenshot sent BEFORE any PUT landed on conv:<cid> must STILL create a sent
+	//    tombstone (not skipped as a non-draft command) so a late-arriving PUT with baseRev=0 is rejected.
+	const cid2 = "inline-shot-race-2"
+	const scope2 = "conv:" + cid2
+	p.MarkDraftSentFromPayloadWithMediaIDs(cid2, []byte(`{"cascadeId":"`+cid2+`","items":[],"media":[{"inlineData":"`+imgB64+`","mimeType":"image/jpeg"}]}`), nil)
+
+	latePut := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope2,
+		"baseRev":  0,
+		"deviceId": "ios-alex",
+		"text":     "",
+		"attachments": []map[string]any{
+			{
+				"attachmentId": attID,
+				"kind":         "image",
+				"filename":     "draft_" + attID[:8] + ".jpg",
+				"mimeType":     "image/jpeg",
+				"sha256":       shaHex,
+			},
+		},
+	})
+	if latePut.Code != http.StatusOK {
+		t.Fatalf("latePut status=%d body=%s", latePut.Code, latePut.Body.String())
+	}
+	var lateResp struct {
+		Status string        `json:"status"`
+		Draft  *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(latePut.Body.Bytes(), &lateResp); err != nil {
+		t.Fatal(err)
+	}
+	if lateResp.Status != "superseded_by_sent" {
+		t.Fatalf("expected late PUT of already-sent inline screenshot to be superseded_by_sent, got %q (%s)", lateResp.Status, latePut.Body.String())
+	}
+
+	// 3. Diverged newer draft (different text and different screenshot) MUST still be preserved.
+	const cid3 = "inline-shot-preserve-3"
+	const scope3 = "conv:" + cid3
+	otherBytes := []byte("completely-different-newer-screenshot-bytes")
+	otherSum := sha256.Sum256(otherBytes)
+	otherSHA := hex.EncodeToString(otherSum[:])
+	otherAttID := otherSHA[:attachmentIDLen]
+	putRec3 := doDraftPut(t, p, map[string]any{
+		"scopeKey": scope3,
+		"baseRev":  0,
+		"deviceId": "ios-alex",
+		"text":     "next follow-up message",
+		"attachments": []map[string]any{
+			{
+				"attachmentId": otherAttID,
+				"kind":         "image",
+				"filename":     "next.jpg",
+				"mimeType":     "image/jpeg",
+				"sha256":       otherSHA,
+			},
+		},
+	})
+	if putRec3.Code != http.StatusOK {
+		t.Fatalf("PUT scope3 status=%d", putRec3.Code)
+	}
+
+	p.MarkDraftSentFromPayloadWithMediaIDs(cid3, []byte(`{"cascadeId":"`+cid3+`","items":[],"media":[{"inlineData":"`+imgB64+`","mimeType":"image/jpeg"}]}`), nil)
+
+	getRec3 := doDraftGet(t, p, "?scopeKey="+scope3)
+	var got3 struct {
+		Draft *RoamingDraft `json:"draft"`
+	}
+	if err := json.Unmarshal(getRec3.Body.Bytes(), &got3); err != nil {
+		t.Fatal(err)
+	}
+	if got3.Draft == nil || got3.Draft.Deleted || got3.Draft.Text != "next follow-up message" {
+		t.Fatalf("expected diverged newer draft to be preserved, got %+v", got3.Draft)
+	}
+}
+
+func TestCloudDraftSendMissingInboxAttachmentReturns409DraftStale(t *testing.T) {
+	_, _ = setupIsolatedDraftEnv(t)
+
+	p := newContractMockProxy(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("upstream should not be called when cloud draft attachment is missing from inbox: %s", r.URL.Path)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+
+	const cid = "cid-cloud-missing-inbox"
+	const scope = "conv:" + cid
+	const deadID = "a3a8aa77a9cf88ae"
+
+	putRec := doDraftPut(t, p, map[string]any{
+		"scopeKey":    scope,
+		"baseRev":     0,
+		"deviceId":    "ios-alex",
+		"deviceLabel": "iPhone",
+		"text":        "check screenshots",
+		"attachments": []map[string]any{
+			{"attachmentId": deadID, "kind": "image", "filename": "draft_a3a8aa77.jpg", "mimeType": "image/jpeg"},
+		},
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT draft failed: %d %s", putRec.Code, putRec.Body.String())
+	}
+
+	// Send with useCloudDraft=true when attachment deadID was already pruned from Inbox -> MUST return 409 draft_stale
+	// (not 400 invalid_attachments) so mobile/web clients fall back cleanly to full payload.
+	req := httptest.NewRequest(http.MethodPost, "/api/exa.language_server_pb.LanguageServerService/SendUserCascadeMessage",
+		strings.NewReader(`{"cascadeId":"`+cid+`","draftScopeKey":"`+scope+`","useCloudDraft":true,"draftRev":1}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || rec.Header().Get(HeaderMgyError) != ErrCodeDraftStale {
+		t.Fatalf("expected 409 draft_stale for pruned cloud draft attachment, got %d hdr=%q body=%s",
+			rec.Code, rec.Header().Get(HeaderMgyError), rec.Body.String())
 	}
 }

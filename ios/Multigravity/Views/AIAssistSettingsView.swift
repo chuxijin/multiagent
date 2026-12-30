@@ -18,15 +18,7 @@ struct AIAssistSettingsView: View {
     }
 
     private var autoCompactSummary: String {
-        let mode = manager.prefs.normalizedAutoCompactMode
-        guard mode != "off" else { return String(localized: "已关闭") }
-        let modeLabel = mode == "notify" ? String(localized: "仅推送提醒") : String(localized: "自动压缩")
-        let pct = manager.prefs.effectiveAutoCompactThresholdPercent
-        let tok = manager.prefs.effectiveAutoCompactThresholdTokens
-        if tok > 0 {
-            return "\(modeLabel) · \(pct)% / \(tok / 1000)K"
-        }
-        return "\(modeLabel) · \(pct)%"
+        manager.prefs.autoCompactSummaryText
     }
 
     var body: some View {
@@ -83,19 +75,35 @@ struct AIAssistSettingsView: View {
                 NavigationLink {
                     AutoCompactSettingsView()
                 } label: {
-                    HStack(spacing: 8) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(String(localized: "自动压缩上下文"))
-                            Text(String(localized: "上下文达阈值或闲置缓存冷却后自动提醒或压缩，共享下方项目范围"))
-                                .font(.caption)
-                                .foregroundColor(.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        ViewThatFits(in: .horizontal) {
+                            HStack(spacing: 8) {
+                                Text(String(localized: "自动压缩上下文"))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Spacer(minLength: 8)
+                                Text(autoCompactSummary)
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(localized: "自动压缩上下文"))
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Text(autoCompactSummary)
+                                    .font(.subheadline)
+                                    .foregroundColor(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.82)
+                            }
                         }
-                        Spacer(minLength: 8)
-                        Text(autoCompactSummary)
-                            .font(.subheadline)
+                        Text(String(localized: "上下文达阈值或闲置缓存冷却后自动提醒或压缩，共享下方项目范围"))
+                            .font(.caption)
                             .foregroundColor(.secondary)
-                            .lineLimit(1)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
+                    .padding(.vertical, 1)
                 }
                 .disabled(settings.isDemoMode)
 

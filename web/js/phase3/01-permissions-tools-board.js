@@ -126,15 +126,29 @@
       return true;
     },
 
+    showSandboxInPermissionLabels() {
+      for (const st of [this.conversationPermissionState, this.globalPermissionState, this.permissionState]) {
+        if (!st) continue;
+        if (String(st.source || "").trim().toLowerCase() === "cli-settings") {
+          return st.enableTerminalSandbox !== false;
+        }
+        if (typeof st.source === "string" && st.source.trim() !== "") {
+          return true;
+        }
+      }
+      return true;
+    },
+
     permissionModeLabel(mode) {
       const m = this.canonicalPermissionMode(mode);
+      const showSandbox = this.showSandboxInPermissionLabels();
       if (this.isConsolidatedPermissions() && (m === "strict" || m === "default")) {
-        return tr("请求审批 (沙箱)");
+        return showSandbox ? tr("请求审批 (沙箱)") : tr("请求审批");
       }
       switch (m) {
         case "default": return tr("默认沙箱");
-        case "auto": return tr("智能自动 (沙箱)");
-        case "turbo": return tr("全自动 (无沙箱)");
+        case "auto": return showSandbox ? tr("智能自动 (沙箱)") : tr("智能自动");
+        case "turbo": return tr("Turbo 全自动 (无沙箱)");
         default: return tr("严格审批");
       }
     },
@@ -231,6 +245,8 @@
             label: st.globalLabel || this.permissionModeLabel(gMode),
             isUnlocked: gMode !== "strict",
             consolidatedPresets: typeof st.consolidatedPresets === "boolean" ? st.consolidatedPresets : this.isConsolidatedPermissions(),
+            source: st.source || this.globalPermissionState?.source || "",
+            enableTerminalSandbox: typeof st.enableTerminalSandbox === "boolean" ? st.enableTerminalSandbox : this.globalPermissionState?.enableTerminalSandbox,
           };
         }
         this.renderPermissionUI();
@@ -354,9 +370,12 @@
             label: st.globalLabel || this.permissionModeLabel(gMode),
             isUnlocked: gMode !== "strict",
             consolidatedPresets: typeof st.consolidatedPresets === "boolean" ? st.consolidatedPresets : this.isConsolidatedPermissions(),
+            source: st.source || this.globalPermissionState?.source || "",
+            enableTerminalSandbox: typeof st.enableTerminalSandbox === "boolean" ? st.enableTerminalSandbox : this.globalPermissionState?.enableTerminalSandbox,
           };
         }
         this.renderPermissionUI();
+        window.GuestShareHost?.syncLivePermissionMode?.(cid, this.currentEffectiveMode());
         const isRunning = typeof isCascadeRunning === "function" && isCascadeRunning(cid);
         if (!normalized) {
           showToast?.(tr("当前会话已恢复跟随全局默认") + (isRunning ? tr("（下轮生效）") : ""));
@@ -409,6 +428,7 @@
 
       // 2. Settings subpage radio rows + chip toggle (Antigravity 2.39.0: hide legacy default row when consolidated)
       const consolidated = this.isConsolidatedPermissions();
+      const showSandbox = this.showSandboxInPermissionLabels();
       const effectiveGlobal = consolidated && globalMode === "default" ? "strict" : globalMode;
       document.querySelectorAll("#settings-perm-options-list .perm-option-row").forEach((row) => {
         const permId = row.getAttribute("data-global-perm");
@@ -418,8 +438,18 @@
         if (permId === "strict") {
           const lbl = row.querySelector(".cell-label");
           const desc = row.querySelector(".compact-subdesc");
-          if (lbl) lbl.textContent = consolidated ? tr("请求审批 (沙箱)") : tr("严格审批");
-          if (desc) desc.textContent = consolidated ? tr("沙箱内自动运行命令，敏感操作前询问") : tr("命令与文件修改前均需确认");
+          if (lbl) lbl.textContent = consolidated ? (showSandbox ? tr("请求审批 (沙箱)") : tr("请求审批")) : tr("严格审批");
+          if (desc) desc.textContent = (consolidated && showSandbox) ? tr("沙箱内自动运行命令，敏感操作前询问") : tr("命令与文件修改前均需确认");
+        }
+        if (permId === "auto") {
+          const lbl = row.querySelector(".cell-label");
+          const desc = row.querySelector(".compact-subdesc");
+          if (lbl) lbl.textContent = showSandbox ? tr("智能自动 (沙箱)") : tr("智能自动");
+          if (desc) desc.textContent = showSandbox ? tr("在终端沙箱保护下自动推进") : tr("自动判断并放行常规命令");
+        }
+        if (permId === "turbo") {
+          const lbl = row.querySelector(".cell-label");
+          if (lbl) lbl.textContent = tr("Turbo 全自动 (无沙箱)");
         }
         const active = permId === effectiveGlobal;
         row.classList.toggle("active", active);
@@ -476,17 +506,22 @@
       const globalCompact = this.permissionCompactLabel(globalMode);
 
       const consolidated = this.isConsolidatedPermissions();
+      const showSandbox = this.showSandboxInPermissionLabels();
+      const strictTitle = showSandbox ? tr("请求审批 (沙箱)") : tr("请求审批");
+      const strictSub = showSandbox ? tr("沙箱内自动运行命令，敏感操作前询问") : tr("命令与文件修改前均需确认");
+      const autoTitle = showSandbox ? tr("智能自动 (沙箱)") : tr("智能自动");
+      const autoSub = showSandbox ? tr("在终端沙箱保护下自动推进") : tr("自动判断并放行常规命令");
       const presets = consolidated
         ? [
-            { id: "strict", title: tr("请求审批 (沙箱)"), sub: tr("沙箱内自动运行命令，敏感操作前询问") },
-            { id: "auto", title: tr("智能自动 (沙箱)"), sub: tr("在终端沙箱保护下自动推进") },
-            { id: "turbo", title: tr("全自动 (无沙箱)"), sub: tr("关闭终端沙箱并自动放行命令与跨区写入") },
+            { id: "strict", title: strictTitle, sub: strictSub },
+            { id: "auto", title: autoTitle, sub: autoSub },
+            { id: "turbo", title: tr("Turbo 全自动 (无沙箱)"), sub: tr("关闭终端沙箱并自动放行命令与跨区写入") },
           ]
         : [
             { id: "strict", title: tr("严格审批"), sub: tr("命令与文件修改前均需确认") },
             { id: "default", title: tr("默认沙箱"), sub: tr("安全命令自动执行，其余需确认") },
-            { id: "auto", title: tr("智能自动 (沙箱)"), sub: tr("在终端沙箱保护下自动推进") },
-            { id: "turbo", title: tr("全自动 (无沙箱)"), sub: tr("关闭终端沙箱并自动放行命令与跨区写入") },
+            { id: "auto", title: autoTitle, sub: autoSub },
+            { id: "turbo", title: tr("Turbo 全自动 (无沙箱)"), sub: tr("关闭终端沙箱并自动放行命令与跨区写入") },
           ];
       const isTurnRunning = typeof isCascadeRunning === "function" && activeCascadeId && isCascadeRunning(activeCascadeId);
       const runningHint = isTurnRunning ? `<div style="font-size:11px;color:#f59e0b;margin-top:2px;font-weight:500;">${escapeHtml(tr("运行中 · 切换下轮生效"))}</div>` : "";
@@ -522,6 +557,16 @@
         const bottom = Math.max(12, window.innerHeight - anchorRect.top + 8);
         const left = Math.min(Math.max(12, anchorRect.left), Math.max(12, window.innerWidth - menuWidth - 12));
         menu.style.bottom = `${bottom}px`;
+        menu.style.left = `${left}px`;
+      } else if (preferredPlacement === "below-left" && anchorRect) {
+        menu.style.bottom = "auto";
+        menu.style.right = "auto";
+        const menuWidth = menu.offsetWidth || Math.min(296, window.innerWidth - 24);
+        const top = Math.min((anchorRect.bottom || 56) + 6, Math.max(56, window.innerHeight - 310));
+        const isRtl = document.documentElement?.dir === "rtl";
+        const idealLeft = isRtl ? ((anchorRect.right ?? anchorRect.left) - menuWidth) : anchorRect.left;
+        const left = Math.min(Math.max(12, idealLeft), Math.max(12, window.innerWidth - menuWidth - 12));
+        menu.style.top = `${top}px`;
         menu.style.left = `${left}px`;
       } else {
         menu.style.bottom = "auto";
@@ -631,7 +676,8 @@
           !menu.classList.contains("hidden") &&
           !e.target.closest("#phase3-perm-menu") &&
           !e.target.closest("#btn-chat-tools") &&
-          !e.target.closest("#btn-perm-chip")
+          !e.target.closest("#btn-perm-chip") &&
+          !e.target.closest('[data-share-act="mode-collaborate"]')
         ) {
           menu.classList.add("hidden");
         }
@@ -675,7 +721,11 @@
         document.getElementById("btn-tools-refresh")?.addEventListener("click", () => this.renderToolsTab(true));
         sheet.querySelectorAll("#tools-tab-bar .p3-tab").forEach((t) => {
           t.addEventListener("click", () => {
-            this.toolsTab = t.getAttribute("data-tab") || "mcp";
+            const nextTab = t.getAttribute("data-tab") || "mcp";
+            if (this.toolsTab === "tasks" && nextTab !== "tasks") {
+              this._closeActiveTerminalStream();
+            }
+            this.toolsTab = nextTab;
             sheet.querySelectorAll("#tools-tab-bar .p3-tab").forEach((x) => x.classList.toggle("active", x === t));
             this.renderToolsTab(false);
           });
@@ -716,6 +766,9 @@
                 <button id="btn-dev-preview-pick" class="sheet-header-btn p3-el-pick-btn hidden" type="button" title="${escapeHtml(typeof t === "function" ? t("选择网页元素") : "选择网页元素")}" aria-label="${escapeHtml(typeof t === "function" ? t("选择网页元素") : "选择网页元素")}">
                   <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="7"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>
                 </button>
+                <button id="btn-sidecar-web-expand" class="sheet-header-btn p3-el-pick-btn mgy-desktop-expand-btn" type="button" title="${escapeHtml(typeof t === "function" ? t("全屏查看") : "全屏查看")}" aria-label="${escapeHtml(typeof t === "function" ? t("全屏查看") : "全屏查看")}" aria-pressed="false">
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"></path></svg>
+                </button>
               </div>
               <h2 class="sheet-title" id="sidecar-web-title">Sidecar 界面</h2>
               <button id="btn-sidecar-web-close" class="sheet-header-btn primary" type="button">关闭</button>
@@ -731,7 +784,34 @@
         });
         document.getElementById("btn-sidecar-web-close")?.addEventListener("click", () => this.closeSidecarSheet());
         document.getElementById("btn-dev-preview-pick")?.addEventListener("click", () => this.toggleDevPreviewElementPicker());
-        document.getElementById("sidecar-web-frame")?.addEventListener("load", () => {
+        const toggleSidecarExpand = () => {
+          const card = sc.querySelector(".p3-sidecar-card");
+          const expBtn = document.getElementById("btn-sidecar-web-expand");
+          const next = !card?.classList.contains("is-expanded");
+          card?.classList.toggle("is-expanded", next);
+          if (expBtn) {
+            expBtn.classList.toggle("active", next);
+            expBtn.setAttribute("aria-pressed", next ? "true" : "false");
+          }
+        };
+        document.getElementById("btn-sidecar-web-expand")?.addEventListener("click", toggleSidecarExpand);
+        sc.querySelector(".sheet-header")?.addEventListener("dblclick", (e) => {
+          if (e.target.closest("button")) return;
+          toggleSidecarExpand();
+        });
+        const scFrame = document.getElementById("sidecar-web-frame");
+        const scWrap = sc.querySelector(".p3-sidecar-frame-wrap");
+        if (scFrame && scWrap && typeof window.MgyPreviewZoom?.attachIframeZoom === "function") {
+          this._sidecarZoom = window.MgyPreviewZoom.attachIframeZoom({
+            name: "sidecar-web",
+            overlayEl: sc,
+            wrapEl: scWrap,
+            frameEl: scFrame,
+            isActiveFn: () => !sc.classList.contains("hidden"),
+            bindSameOrigin: true,
+          });
+        }
+        scFrame?.addEventListener("load", () => {
           if (this._elPicker?.active && this._elPicker?.isDevPreview) {
             this._attachDevPreviewPickerToFrame();
           }
@@ -777,27 +857,46 @@
       this.openToolsBoard("automations");
     },
 
-    closeToolsBoard() {
-      document.getElementById("sheet-tools")?.classList.add("hidden");
+    _closeActiveTerminalStream() {
+      this._termStreamSeq = (this._termStreamSeq || 0) + 1;
+      this.activeTerminalId = null;
       if (this.activeTerminalWs) {
-        try { this.activeTerminalWs.close(); } catch (_) {}
+        const oldWs = this.activeTerminalWs;
         this.activeTerminalWs = null;
+        oldWs.onmessage = null;
+        oldWs.onerror = null;
+        oldWs.onclose = null;
+        try { oldWs.close(); } catch (_) {}
       }
+    },
+
+    closeToolsBoard() {
+      this._toolsTabSeq = (this._toolsTabSeq || 0) + 1;
+      document.getElementById("sheet-tools")?.classList.add("hidden");
+      this._closeActiveTerminalStream();
     },
 
     async renderToolsTab(forceRefresh) {
       const body = document.getElementById("tools-tab-body");
       if (!body) return;
+      const tabSeq = (this._toolsTabSeq = (this._toolsTabSeq || 0) + 1);
+      const requestedTab = this.toolsTab;
+      const isStaleTabRender = () =>
+        this._toolsTabSeq !== tabSeq ||
+        this.toolsTab !== requestedTab ||
+        Boolean(document.getElementById("sheet-tools")?.classList.contains("hidden"));
       body.innerHTML = `<div class="sheet-state"><div class="ios-spinner"></div><p>加载中…</p></div>`;
 
       try {
-        if (this.toolsTab === "mcp") {
+        if (requestedTab === "mcp") {
           const tr = (s) => (typeof t === "function" ? t(s) : s);
           if (forceRefresh) {
             await fetch("/gateway/mcp/refresh", { method: "POST" }).catch(() => {});
+            if (isStaleTabRender()) return;
           }
           const res = await fetch("/gateway/mcp/states");
           const data = await res.json().catch(() => ({}));
+          if (isStaleTabRender()) return;
           if (!res.ok) {
             body.innerHTML = `<div class="sheet-state"><p>${escapeHtml(data.error || tr("加载失败"))}</p></div>`;
             return;
@@ -978,7 +1077,7 @@
           return;
         }
 
-        if (this.toolsTab === "skills") {
+        if (requestedTab === "skills") {
           const wsUri = (typeof currentTrajectories === "object" && activeCascadeId && currentTrajectories[activeCascadeId]?.workspaceUris?.[0]) || "";
           const slashParams = [];
           if (typeof activeCascadeId !== "undefined" && activeCascadeId) slashParams.push(`cascadeId=${encodeURIComponent(activeCascadeId)}`);
@@ -990,6 +1089,7 @@
           ]);
           const scData = await scRes.json().catch(() => ({}));
           const memData = await memRes.json().catch(() => ({}));
+          if (isStaleTabRender()) return;
           const commands = Array.isArray(scData.commands) ? scData.commands : [];
           this.memories = Array.isArray(memData.items) ? memData.items : [];
 
@@ -1111,9 +1211,10 @@
           return;
         }
 
-        if (this.toolsTab === "plugins") {
+        if (requestedTab === "plugins") {
           const res = await fetch("/gateway/plugins");
           const data = await res.json();
+          if (isStaleTabRender()) return;
           const list = Array.isArray(data.plugins) ? data.plugins : (Array.isArray(data) ? data : []);
           const providers = Array.isArray(data.providers) ? data.providers : [];
           const grants = Array.isArray(data.permissionGrants) ? data.permissionGrants : [];
@@ -1416,9 +1517,10 @@
           return;
         }
 
-        if (this.toolsTab === "automations") {
+        if (requestedTab === "automations") {
           const res = await fetch("/gateway/automations");
           const data = await res.json();
+          if (isStaleTabRender()) return;
           const list = Array.isArray(data.schedules) ? data.schedules : (Array.isArray(data.automations) ? data.automations : []);
           const events = Array.isArray(data.events) ? data.events : [];
           this._automationsCache = list;
@@ -1630,7 +1732,7 @@
           return;
         }
 
-        if (this.toolsTab === "tasks") {
+        if (requestedTab === "tasks") {
           const tr = (s) => (typeof t === "function" ? t(s) : s);
           const [bgRes, termRes] = await Promise.all([
             fetch("/gateway/tasks/background").catch(() => null),
@@ -1638,6 +1740,7 @@
           ]);
           const bgData = bgRes ? await bgRes.json().catch(() => ({})) : {};
           const termData = termRes ? await termRes.json().catch(() => ({})) : {};
+          if (isStaleTabRender()) return;
           const bgTasks = Array.isArray(bgData.tasks) ? bgData.tasks : [];
           this.terminals = Array.isArray(termData.terminals) ? termData.terminals : [];
 
@@ -1649,6 +1752,7 @@
             : `/gateway/dev-preview/ports${forceRefresh ? "?refresh=1" : ""}`;
           const devPortsRes = await fetch(devPortsQuery).catch(() => null);
           const devPortsData = devPortsRes ? await devPortsRes.json().catch(() => ({})) : {};
+          if (isStaleTabRender()) return;
           const devPorts = Array.isArray(devPortsData.ports) ? devPortsData.ports : [];
 
           body.innerHTML = `
@@ -1757,9 +1861,13 @@
           });
 
           document.getElementById("btn-term-create")?.addEventListener("click", async () => {
-            const r = await fetch("/gateway/terminal/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
-            const d = await r.json().catch(() => ({}));
-            if (d.terminalId) this.openTerminalStream(d.terminalId);
+            try {
+              const r = await fetch("/gateway/terminal/create", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+              const d = await r.json().catch(() => ({}));
+              if (d.terminalId) this.openTerminalStream(d.terminalId);
+            } catch (err) {
+              showToast?.(err?.message || tr("创建终端失败"), 2400);
+            }
             this.renderToolsTab(false);
           });
           body.querySelectorAll("[data-term-open]").forEach((b) => {
@@ -1767,11 +1875,23 @@
           });
           body.querySelectorAll("[data-term-close]").forEach((b) => {
             b.addEventListener("click", async () => {
-              await fetch("/gateway/terminal/close", {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ terminalId: b.getAttribute("data-term-close") }),
-              });
+              const tid = b.getAttribute("data-term-close");
+              try {
+                await fetch("/gateway/terminal/close", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ terminalId: tid }),
+                });
+                if (tid && this.activeTerminalId === tid) {
+                  this._closeActiveTerminalStream();
+                }
+                if (tid) {
+                  delete this.terminalLogs[tid];
+                  if (this.terminalTitles) delete this.terminalTitles[tid];
+                }
+              } catch (err) {
+                showToast?.(err?.message || tr("关闭终端失败"), 2400);
+              }
               this.renderToolsTab(false);
             });
           });
@@ -1831,6 +1951,7 @@
           });
         }
       } catch (err) {
+        if (isStaleTabRender()) return;
         body.innerHTML = `<div class="sheet-state warn"><p>加载失败: ${escapeHtml(err.message)}</p></div>`;
       }
     },
@@ -1872,6 +1993,12 @@
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const ws = new WebSocket(`${proto}//${location.host}/gateway/terminal/stream?terminalId=${encodeURIComponent(terminalId)}${ticketParam}`);
       this.activeTerminalWs = ws;
+      ws.onclose = () => {
+        if (this.activeTerminalWs === ws) this.activeTerminalWs = null;
+      };
+      ws.onerror = () => {
+        if (this.activeTerminalWs === ws) this.activeTerminalWs = null;
+      };
       ws.onmessage = (ev) => {
         if (this.activeTerminalWs !== ws) return;
         try {
@@ -1880,6 +2007,10 @@
           const liveTitle = msg.type === "title" ? msg.title : (msg.displayTitle || msg.windowTitle || "");
           if (liveTitle && typeof liveTitle === "string") {
             this.terminalTitles = this.terminalTitles || {};
+            const titleKeys = Object.keys(this.terminalTitles);
+            if (!(terminalId in this.terminalTitles) && titleKeys.length >= 32) {
+              delete this.terminalTitles[titleKeys[0]];
+            }
             this.terminalTitles[terminalId] = liveTitle;
             const lbl = document.getElementById("p3-term-active-label");
             if (lbl && this.activeTerminalId === terminalId) {
@@ -1889,6 +2020,10 @@
           }
           const chunk = msg.output || msg.data || msg.chunk || "";
           if (chunk) {
+            const logKeys = Object.keys(this.terminalLogs);
+            if (!(terminalId in this.terminalLogs) && logKeys.length >= 32) {
+              delete this.terminalLogs[logKeys[0]];
+            }
             this.terminalLogs[terminalId] = ((this.terminalLogs[terminalId] || "") + chunk).slice(-8000);
             if (this.activeTerminalId === terminalId) {
               const pre = document.getElementById("p3-term-log");

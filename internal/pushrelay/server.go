@@ -3,6 +3,7 @@ package pushrelay
 import (
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -147,6 +148,7 @@ type Server struct {
 	fcm               *fcmDispatcher
 	throttle          *throttleStore
 	trustedProxyCIDRs []*net.IPNet
+	ownedTransport    *http.Transport
 	nowFunc           func() time.Time
 	logger            *slog.Logger
 	stats             *pushStatsCollector
@@ -161,26 +163,31 @@ func NewServer(cfg Config) (*Server, error) {
 	if nowFunc == nil {
 		nowFunc = time.Now
 	}
+	var ownedTransport *http.Transport
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
+		ownedTransport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			TLSClientConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+			},
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          64,
+			MaxIdleConnsPerHost:   32,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 8 * time.Second,
+		}
 		httpClient = &http.Client{
 			Timeout: 10 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
-			Transport: &http.Transport{
-				Proxy: http.ProxyFromEnvironment,
-				DialContext: (&net.Dialer{
-					Timeout:   5 * time.Second,
-					KeepAlive: 30 * time.Second,
-				}).DialContext,
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          64,
-				MaxIdleConnsPerHost:   32,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   5 * time.Second,
-				ResponseHeaderTimeout: 8 * time.Second,
-			},
+			Transport: ownedTransport,
 		}
 	}
 
@@ -204,6 +211,7 @@ func NewServer(cfg Config) (*Server, error) {
 		fcm:               fcmDisp,
 		throttle:          newThrottleStore(nowFunc),
 		trustedProxyCIDRs: append(append([]*net.IPNet(nil), defaultCloudflareCIDRs...), cfg.TrustedProxyCIDRs...),
+		ownedTransport:    ownedTransport,
 		nowFunc:           nowFunc,
 		logger:            logger,
 		stats:             newPushStatsCollector(nowFunc()),
@@ -342,9 +350,11 @@ func (s *Server) isTrustedProxyPeer(remoteAddr string) bool {
 
 func (s *Server) extractClientIP(r *http.Request) string {
 	if s.isTrustedProxyPeer(r.RemoteAddr) && strings.TrimSpace(r.Header.Get("CF-Ray")) != "" {
-		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-			if parsed := net.ParseIP(strings.Trim(cf, "[]")); parsed != nil {
-				return parsed.String()
+		if vals := r.Header.Values("CF-Connecting-IP"); len(vals) == 1 {
+			if cf := strings.TrimSpace(vals[0]); cf != "" {
+				if parsed := net.ParseIP(strings.Trim(cf, "[]")); parsed != nil {
+					return parsed.String()
+				}
 			}
 		}
 	}
@@ -356,11 +366,14 @@ func (s *Server) extractClientIP(r *http.Request) string {
 }
 
 func isSafePushTargetURL(raw string) bool {
+	if hasControlChar(raw) {
+		return false
+	}
 	u := strings.TrimSpace(raw)
 	if u == "" || len(u) > 512 {
 		return false
 	}
-	if strings.ContainsAny(u, "\r\n\t\\") || strings.Contains(u, "..") {
+	if strings.ContainsRune(u, '\\') || strings.Contains(u, "..") {
 		return false
 	}
 	if strings.HasPrefix(u, "/") {

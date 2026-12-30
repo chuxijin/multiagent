@@ -36,6 +36,8 @@ var (
 	ErrElevationRequired = errors.New("administrator privileges required")
 	// ErrUnsupportedPlatform indicates the host OS has no native service manager implementation.
 	ErrUnsupportedPlatform = errors.New("unsupported platform")
+
+	followLogsPollInterval = 400 * time.Millisecond
 )
 
 // InstallConfig defines how mgy should be registered with the OS service manager.
@@ -51,7 +53,8 @@ type InstallConfig struct {
 	Name             string // Hub/Node mode: passes -name
 	HubURL           string // Node mode: passes -hub
 	NoDiscovery      bool   // Passes -no-discovery
-	WindowsLogonOnly bool   // Windows only: InteractiveToken + AtLogOn instead of S4U + AtStartup
+	WindowsLogonOnly bool   // Windows only: force InteractiveToken + AtLogOn (Session 1, default for desktop modes)
+	WindowsBootS4U   bool   // Windows only: opt in to pre-logon S4U + AtStartup (Session 0, requires Admin)
 	NoStart          bool   // Register auto-start without starting immediately
 	ExplicitDataDir  bool   // Persist --data-dir in generated service args when non-default data dir was selected
 }
@@ -70,16 +73,17 @@ type InstallResult struct {
 
 // Status summarizes the state of the OS-managed background service.
 type Status struct {
-	Backend    string
-	Name       string
-	ConfigPath string
-	LogPath    string
-	BinaryPath string
-	Installed  bool
-	Running    bool
-	PID        int
-	State      string
-	Detail     string
+	Backend                string
+	Name                   string
+	ConfigPath             string
+	LogPath                string
+	BinaryPath             string
+	Installed              bool
+	Running                bool
+	PID                    int
+	State                  string
+	Detail                 string
+	Session0DesktopBlocked bool // Windows only: non-headless service is registered as S4U (Session 0)
 }
 
 // Manager manages the native auto-start background service for the current OS.
@@ -137,6 +141,9 @@ func NormalizeInstallConfig(cfg InstallConfig) (InstallConfig, error) {
 
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return cfg, fmt.Errorf("invalid port %d (must be 0..65535)", cfg.Port)
+	}
+	if cfg.WindowsLogonOnly && cfg.WindowsBootS4U {
+		return cfg, fmt.Errorf("cannot combine -logon-only and -s4u")
 	}
 
 	if strings.TrimSpace(cfg.DataDir) == "" {
@@ -289,18 +296,27 @@ func ProbeHealth(port int) (healthy bool, version string) {
 
 // TailLogs reads up to the last n lines from path (bounded to the trailing 512 KiB).
 func TailLogs(path string, n int) ([]string, error) {
+	lines, _, _, err := tailLogsWithInfo(path, n)
+	return lines, err
+}
+
+// tailLogsWithInfo reads up to the last n lines from path and returns the
+// opened handle's os.FileInfo and end offset. Calling f.Stat() on the opened
+// handle eagerly resolves OS file identity (vol/idx on Windows, dev/ino on Unix)
+// so a subsequent rotation cannot fool Windows' lazy os.Stat/os.SameFile lookup.
+func tailLogsWithInfo(path string, n int) ([]string, os.FileInfo, int64, error) {
 	if n <= 0 {
 		n = 80
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
 	defer f.Close()
 
 	fi, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
 	const maxRead int64 = 512 * 1024
 	start := int64(0)
@@ -308,12 +324,13 @@ func TailLogs(path string, n int) ([]string, error) {
 		start = fi.Size() - maxRead
 	}
 	if _, err := f.Seek(start, io.SeekStart); err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
-	raw, err := io.ReadAll(f)
+	raw, err := io.ReadAll(io.LimitReader(f, 2*maxRead))
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, err
 	}
+	endOffset := start + int64(len(raw))
 	if start > 0 {
 		// Drop the partial first line when seeking into the middle of the file.
 		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
@@ -330,12 +347,12 @@ func TailLogs(path string, n int) ([]string, error) {
 	if len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
-	return lines, nil
+	return lines, fi, endOffset, nil
 }
 
 // FollowLogs writes the last initialLines from path and streams subsequent appends until ctx is cancelled.
 func FollowLogs(ctx context.Context, path string, initialLines int, out io.Writer) error {
-	lines, err := TailLogs(path, initialLines)
+	lines, lastInfo, offset, err := tailLogsWithInfo(path, initialLines)
 	if err != nil {
 		return err
 	}
@@ -345,12 +362,11 @@ func FollowLogs(ctx context.Context, path string, initialLines int, out io.Write
 		}
 	}
 
-	var offset int64
-	if fi, err := os.Stat(path); err == nil {
-		offset = fi.Size()
+	pollInterval := followLogsPollInterval
+	if pollInterval <= 0 {
+		pollInterval = 400 * time.Millisecond
 	}
-
-	ticker := time.NewTicker(400 * time.Millisecond)
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -362,16 +378,27 @@ func FollowLogs(ctx context.Context, path string, initialLines int, out io.Write
 			if err != nil {
 				continue
 			}
-			if fi.Size() < offset {
-				// File was truncated or rotated.
+			// Eagerly resolve file identity before caching lastInfo: on Windows
+			// os.Stat defers GetFileInformationByHandle until os.SameFile, which
+			// re-opens path and would miss a rotation between ticks.
+			_ = os.SameFile(fi, fi)
+			if (lastInfo != nil && !os.SameFile(lastInfo, fi)) || fi.Size() < offset {
+				// File was rotated (new file identity) or truncated.
 				offset = 0
 			}
+			lastInfo = fi
 			if fi.Size() == offset {
 				continue
 			}
 			f, err := os.Open(path)
 			if err != nil {
 				continue
+			}
+			if openedInfo, sErr := f.Stat(); sErr == nil {
+				if !os.SameFile(lastInfo, openedInfo) {
+					offset = 0
+				}
+				lastInfo = openedInfo
 			}
 			if _, err := f.Seek(offset, io.SeekStart); err == nil {
 				chunk, rErr := io.ReadAll(io.LimitReader(f, 1024*1024))

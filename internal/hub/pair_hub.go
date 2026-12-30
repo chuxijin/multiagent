@@ -166,6 +166,18 @@ func (h *Hub) ResolvePairTarget(target string) (baseURL, name, nodeID string, er
 	return baseURL, name, nodeID, nil
 }
 
+func isLoopbackHost(host string) bool {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "" {
+		return false
+	}
+	lower := strings.TrimRight(strings.ToLower(h), ".")
+	if lower == "localhost" || strings.HasSuffix(lower, ".localhost") {
+		return true
+	}
+	return auth.IsLoopbackAddr(h)
+}
+
 func validateLANTargetURL(rawURL string) error {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Hostname() == "" {
@@ -175,13 +187,36 @@ func validateLANTargetURL(rawURL string) error {
 		return fmt.Errorf("unsupported scheme %q (expected http or https)", u.Scheme)
 	}
 	host := u.Hostname()
-	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".local") {
+	if isLoopbackHost(host) || strings.HasSuffix(strings.TrimRight(strings.ToLower(host), "."), ".local") {
 		return nil
 	}
-	if auth.IsLoopbackAddr(host) || auth.IsPrivateLANAddr(host) {
+	if auth.IsPrivateLANAddr(host) {
 		return nil
 	}
 	return fmt.Errorf("hub pairing target %q must be a private LAN or loopback address", host)
+}
+
+// validatePeerSuppliedLANURL validates a URL provided by an HTTP peer against remoteAddr.
+// Non-loopback LAN callers must provide a literal private LAN IP (never loopback/localhost
+// or an mDNS *.local hostname that could rebind to loopback, metadata, or public IPs).
+func validatePeerSuppliedLANURL(rawURL, remoteAddr string) error {
+	if err := validateLANTargetURL(rawURL); err != nil {
+		return err
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Hostname() == "" {
+		return fmt.Errorf("invalid target url: %q", rawURL)
+	}
+	host := u.Hostname()
+	if !auth.IsLoopbackAddr(remoteAddr) {
+		if isLoopbackHost(host) {
+			return fmt.Errorf("forbidden: non-loopback caller cannot supply loopback url")
+		}
+		if !auth.IsPrivateLANAddr(host) {
+			return fmt.Errorf("forbidden: non-loopback caller must supply a literal private LAN IP")
+		}
+	}
+	return nil
 }
 
 // StartPairWithTarget sends POST /api/v1/hub/pair-request to a target LAN mgy host,
@@ -300,8 +335,16 @@ func (h *Hub) ConfirmPairWithTarget(ctx context.Context, in HubPairConfirmInput)
 		displayName = discName
 	}
 
+	nodeID := SanitizeNodeID(parsed.NodeID)
+	if isReservedBuiltInNodeID(nodeID) || h.isVirtualNode(nodeID) {
+		nodeID = SanitizeNodeID(displayName)
+		if isReservedBuiltInNodeID(nodeID) || h.isVirtualNode(nodeID) {
+			nodeID = "node-" + randomHex(4)
+		}
+	}
+
 	cfg, err := h.store.UpsertNode(NodeConfig{
-		ID:      parsed.NodeID,
+		ID:      nodeID,
 		Name:    displayName,
 		BaseURL: baseURL,
 		Token:   parsed.NodeToken,
@@ -478,14 +521,14 @@ func (h *Hub) verifyAndMigrateNodeIP(existing NodeConfig, newBaseURL, newName st
 		return false
 	}
 
-	updated := existing
-	updated.BaseURL = newBaseURL
-	if strings.TrimSpace(updated.Name) == "" && strings.TrimSpace(newName) != "" {
-		updated.Name = strings.TrimSpace(newName)
-	}
-	saved, err := h.store.UpsertNode(updated)
+	saved, migrated, err := h.store.UpdateVerifiedNodeBaseURL(existing.ID, existing.Token, existing.BaseURL, newBaseURL, newName)
 	if err != nil {
 		slog.Warn("[Hub] Failed to save verified IP update for node", "node_id", existing.ID, "err", err)
+		return false
+	}
+	if !migrated {
+		slog.Info("[Hub] Skipped verified IP update because node state changed during verification",
+			"node_id", existing.ID, "old_url", existing.BaseURL, "new_url", newBaseURL)
 		return false
 	}
 	slog.Info("[Hub] Verified & updated LAN IP for paired node",

@@ -566,9 +566,10 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	knownEpoch := strings.TrimSpace(r.URL.Query().Get("knownEpoch"))
+	lastMessageID := strings.TrimSpace(r.URL.Query().Get("lastMessageId"))
 
 	if verboseRPC {
-		slog.Info("[Proxy] CascadeMessages", "cascadeId", cascadeID, "limit", limit, "offset", offset, "fromOffset", fromOffset, "afterOffset", afterOffset)
+		slog.Info("[Proxy] CascadeMessages", "cascadeId", cascadeID, "limit", limit, "offset", offset, "fromOffset", fromOffset, "afterOffset", afterOffset, "lastMessageId", lastMessageID)
 	}
 
 	port, token, _ := p.ensureActiveUpstream(r.Context())
@@ -617,17 +618,15 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	subFrame := p.newSubagentFrameView()
-	details.Subagents = p.enrichSubagentsWithView(details.Subagents, subFrame)
+	details.Subagents = p.enrichSubagentsForCascadeWithView(cascadeID, details.Subagents, subFrame)
 	for _, sa := range details.Subagents {
 		if sa.Status == subagentStatusRunning {
-			details.Status = "CASCADE_RUN_STATUS_RUNNING"
-			details.HasRunningSubagents = true
+			promoteDetailsForActiveSubagents(&details)
 			break
 		}
 	}
 	if !details.HasRunningSubagents && subFrame.hasRunningDescendant(cascadeID) {
-		details.Status = "CASCADE_RUN_STATUS_RUNNING"
-		details.HasRunningSubagents = true
+		promoteDetailsForActiveSubagents(&details)
 	}
 	if !isMetaOnly && details.PendingInteraction == nil {
 		p.attachWaitingSubagentPendingInteraction(r.Context(), cascadeID, &details, subFrame, port, token)
@@ -664,6 +663,7 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		details.QueuedMessages = p.FilterQueuedMessagesAgainstTrajectory(cascadeID, details.QueuedMessages, rawResp.Trajectory.Steps, details.AllMessages)
 		details.AllMessages = p.AppendPendingImmediateUserMessages(cascadeID, rawResp, rawResp.Trajectory.Steps, details.AllMessages)
 		p.TryDispatchManagedQueueAsync(cascadeID, &details)
+		details.ScheduledMessages = p.GetScheduledPrompts(cascadeID)
 	}
 	details.ContextMeter = applyTrajectoryContextEnrichmentForLang(
 		withActivityTimestamps(
@@ -677,6 +677,7 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 	)
 
 	if isMetaOnly {
+		p.ApplyLiveTextTranslations(cascadeID, &details, extractRequestLangHint(r), false)
 		sugResponses, sugSource := p.ResolveOrScheduleNextPrompt(cascadeID, &details, rawResp, false)
 		lastMod := lastActivityAt
 		if lastMod == "" {
@@ -742,8 +743,13 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 	const maxRangeMessages = 500
 	if afterOffset >= 0 {
 		// Incremental tail catch-up: client already holds [0 .. afterOffset) cached on disk.
-		// Verify epoch & message count so reverts cleanly trigger a fresh tail reset.
-		if (knownEpoch != "" && knownEpoch != historyEpoch) || afterOffset > totalMsgs {
+		// Verify epoch, message count, and optional tail anchor ID so reverts, shifted stage IDs,
+		// or gapped client caches cleanly trigger a fresh tail reset.
+		anchorMismatch := false
+		if lastMessageID != "" && afterOffset > 0 && afterOffset <= totalMsgs {
+			anchorMismatch = details.AllMessages[afterOffset-1].ID != lastMessageID
+		}
+		if (knownEpoch != "" && knownEpoch != historyEpoch) || afterOffset > totalMsgs || anchorMismatch {
 			isTruncated = true
 			start := totalMsgs - limit
 			if start < 0 {
@@ -823,6 +829,7 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		sliced = []CascadeMessageItem{}
 	}
 	sliced = localizeTrajectoryMessagesForLang(sliced, uiLang)
+	sliced = compactMessagesForMobileWire(sliced, defaultMobileWireBudgetBytes)
 	pendingInteraction := LocalizePendingInteractionForLang(details.PendingInteraction, uiLang)
 	turnOutline := localizeTurnOutlineForLang(details.TurnOutline, uiLang)
 	duration := localizeDurationTextForLang(details.Duration, uiLang)
@@ -849,6 +856,7 @@ func (p *Proxy) handleCascadeMessages(w http.ResponseWriter, r *http.Request) {
 		Messages:                sliced,
 		TurnOutline:             turnOutline,
 		QueuedMessages:          details.QueuedMessages,
+		ScheduledMessages:       details.ScheduledMessages,
 		QueueMode:               p.GetQueueMode(cascadeID),
 		ManagedQueueEnabled:     p.GetManagedQueueEnabled(),
 		DeliveryStrategy:        p.GetMessageDeliveryStrategy(),
@@ -1075,10 +1083,16 @@ func SetCascadeModel(cascadeID, modelName string, cfg json.RawMessage) {
 	if cascadeID == "" {
 		return
 	}
+	var cleanedCfg json.RawMessage
+	if len(cfg) > 0 && string(cfg) != "null" && string(cfg) != "{}" {
+		cleanedCfg = stripPermissionFieldsFromCascadeConfigBytes(cfg)
+	}
+	// Hold cascadeModelsMu across both map updates (consistent order: cascadeModelsMu -> cascadeConfigsMu)
+	// so concurrent refreshes always observe a matching model + cascadeConfig pair.
+	defaultTrajCache.cascadeModelsMu.Lock()
 	if modelName != "" {
-		defaultTrajCache.cascadeModelsMu.Lock()
 		if defaultTrajCache.cascadeModels == nil {
-			defaultTrajCache.cascadeModels = make(map[string]string)
+			defaultTrajCache.cascadeModels = make(map[string]cascadeModelSelection)
 		}
 		if len(defaultTrajCache.cascadeModels) > maxMetadataMapSize {
 			// Trim half of entries when bound is reached
@@ -1091,11 +1105,12 @@ func SetCascadeModel(cascadeID, modelName string, cfg json.RawMessage) {
 				}
 			}
 		}
-		defaultTrajCache.cascadeModels[cascadeID] = modelName
-		defaultTrajCache.cascadeModelsMu.Unlock()
+		defaultTrajCache.cascadeModels[cascadeID] = cascadeModelSelection{
+			model: modelName,
+			at:    time.Now(),
+		}
 	}
-	if len(cfg) > 0 && string(cfg) != "null" && string(cfg) != "{}" {
-		cleanedCfg := stripPermissionFieldsFromCascadeConfigBytes(cfg)
+	if len(cleanedCfg) != 0 {
 		defaultTrajCache.cascadeConfigsMu.Lock()
 		if defaultTrajCache.cascadeConfigs == nil {
 			defaultTrajCache.cascadeConfigs = make(map[string]json.RawMessage)
@@ -1112,6 +1127,9 @@ func SetCascadeModel(cascadeID, modelName string, cfg json.RawMessage) {
 		}
 		defaultTrajCache.cascadeConfigs[cascadeID] = cleanedCfg
 		defaultTrajCache.cascadeConfigsMu.Unlock()
+	}
+	defaultTrajCache.cascadeModelsMu.Unlock()
+	if len(cleanedCfg) != 0 {
 		SetLastKnownCascadeConfig(cleanedCfg)
 	}
 }
@@ -1122,11 +1140,8 @@ func GetCascadeModel(cascadeID string) (string, json.RawMessage) {
 		return "", nil
 	}
 	defaultTrajCache.cascadeModelsMu.RLock()
-	model := ""
-	if defaultTrajCache.cascadeModels != nil {
-		model = defaultTrajCache.cascadeModels[cascadeID]
-	}
-	defaultTrajCache.cascadeModelsMu.RUnlock()
+	defer defaultTrajCache.cascadeModelsMu.RUnlock()
+	model := defaultTrajCache.cascadeModels[cascadeID].model
 
 	defaultTrajCache.cascadeConfigsMu.RLock()
 	var cfg json.RawMessage

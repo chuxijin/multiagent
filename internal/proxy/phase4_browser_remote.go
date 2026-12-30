@@ -12,6 +12,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"antigravity-mobile/internal/i18n"
+	"antigravity-mobile/internal/logx"
 )
 
 // Phase 4: Sibling ConnectRPC services exposed by Antigravity 2.33-2.35 language_server:
@@ -87,12 +89,14 @@ func (p *Proxy) callServiceRPC(ctx context.Context, client *http.Client, service
 		resp, err = doOnce()
 	}
 	if err != nil {
-		return nil, http.StatusBadGateway, err
+		slog.Warn("[Phase4] upstream service RPC failed", "service", service, "method", method, "err", logx.SanitizeDiagnosticLine(err.Error()))
+		return nil, http.StatusBadGateway, fmt.Errorf("upstream %s request failed", method)
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
-		return nil, http.StatusBadGateway, err
+		slog.Warn("[Phase4] upstream service RPC read failed", "service", service, "method", method, "err", logx.SanitizeDiagnosticLine(err.Error()))
+		return nil, http.StatusBadGateway, fmt.Errorf("failed to read upstream %s response", method)
 	}
 	return respBody, resp.StatusCode, nil
 }
@@ -249,6 +253,55 @@ func normalizeBrowserInputEvent(raw map[string]interface{}) map[string]interface
 		out["button"] = "MOUSE_BUTTON_LEFT"
 	}
 	return out
+}
+
+// validateBrowserNavigateURL prevents host-browser SSRF and local file exfiltration via
+// /gateway/browser/control (blocking file://, chrome://, javascript:, data:, cloud metadata
+// hosts/IPs, non-canonical numeric IPv4 variants, and gateway/language_server internal ports,
+// while still allowing legitimate public websites and local dev servers such as localhost:3000).
+func (p *Proxy) validateBrowserNavigateURL(rawURL string, r *http.Request) (string, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || len(trimmed) > 8192 || strings.ContainsAny(trimmed, "\r\n\x00") {
+		return "", fmt.Errorf("invalid navigation URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", fmt.Errorf("invalid navigation URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("navigation URL must use http or https")
+	}
+	if u.User != nil {
+		return "", fmt.Errorf("credentials are not allowed in navigation URL")
+	}
+	host := normalizeAIAssistHost(u.Hostname())
+	if host == "" {
+		return "", fmt.Errorf("navigation URL is missing a host")
+	}
+	if isBlockedMetadataHost(host) || isReservedInvalidHost(host) {
+		return "", fmt.Errorf("access to cloud metadata or reserved host is forbidden")
+	}
+	if isNonCanonicalNumericIPv4Host(host) {
+		return "", fmt.Errorf("non-canonical numeric IP hosts are not allowed")
+	}
+	if ip, ok := parseAIAssistIP(host); ok && isBlockedAIAssistIP(ip) {
+		return "", fmt.Errorf("access to link-local, metadata, or reserved IP is forbidden")
+	}
+	portNum := defaultPortForScheme(scheme)
+	if portStr := u.Port(); portStr != "" {
+		pn, pErr := strconv.Atoi(portStr)
+		if pErr != nil || pn <= 0 || pn > 65535 {
+			return "", fmt.Errorf("invalid port in navigation URL")
+		}
+		portNum = pn
+	}
+	if isLoopbackAIAssistHost(host) {
+		if devPreviewBlockedPorts[portNum] || (p != nil && p.isProtectedLocalPortForRequest(portNum, r)) {
+			return "", fmt.Errorf("navigation to protected internal service port is forbidden")
+		}
+	}
+	return trimmed, nil
 }
 
 // HandleBrowserViewer handles /gateway/browser/{tabs,open,frame,takeover,control,release,renew,close}.
@@ -527,7 +580,12 @@ func (p *Proxy) HandleBrowserViewer(w http.ResponseWriter, r *http.Request) {
 			payload["controlToken"] = tok
 		}
 		if u := strings.TrimSpace(req.URL); u != "" {
-			payload["url"] = u
+			validURL, vErr := p.validateBrowserNavigateURL(u, r)
+			if vErr != nil {
+				writeRPCError(w, http.StatusBadRequest, vErr.Error())
+				return
+			}
+			payload["url"] = validURL
 		}
 		if req.InputEvent != nil {
 			payload["inputEvent"] = normalizeBrowserInputEvent(req.InputEvent)
@@ -822,7 +880,7 @@ type remoteConnectJob struct {
 	mu       sync.Mutex
 	snapshot RemoteConnectJobSnapshot
 	msgKind  string // "connecting" | "auth_submitted" | ""
-	errKind  string // "ssh_failed" | ""
+	errKind  string // "ssh_failed" | "remoting_unsupported" | ""
 	cancel   context.CancelFunc
 	created  time.Time
 }
@@ -841,8 +899,11 @@ func (j *remoteConnectJob) getSnapshotForLang(lang string) RemoteConnectJobSnaps
 	case "auth_submitted":
 		cp.Message = i18n.CatFor(lang, "proxy.phase4_browser_remote.authentication_submitted_continuing")
 	}
-	if j.errKind == "ssh_failed" {
+	switch j.errKind {
+	case "ssh_failed":
 		cp.Error = i18n.CatFor(lang, "proxy.phase4_browser_remote.ssh_connection_failed")
+	case "remoting_unsupported":
+		cp.Error = i18n.CatFor(lang, "proxy.phase4_browser_remote.remoting_service_unsupported")
 	}
 	if j.snapshot.Prompt != nil {
 		p := *j.snapshot.Prompt
@@ -1520,6 +1581,27 @@ func isUnimplementedRPCResponse(status int, body []byte) bool {
 	return strings.Contains(strings.ToLower(string(body)), "unimplemented")
 }
 
+// isRemoteServiceUnavailableResponse reports whether an upstream response indicates that
+// exa.remoting.RemotingService is absent or unimplemented on this language_server (such as
+// Antigravity 2.43+ where SSH remoting moved to Electron main process, or agy CLI), while
+// distinguishing domain-level ConnectRPC `not_found` errors (e.g. unknown remoteId on an
+// older server that still implements RemotingService).
+func isRemoteServiceUnavailableResponse(status int, body []byte) bool {
+	if isUnimplementedRPCResponse(status, body) {
+		return true
+	}
+	if status != http.StatusNotFound {
+		return false
+	}
+	var ce struct {
+		Code string `json:"code"`
+	}
+	if json.Unmarshal(body, &ce) == nil && strings.EqualFold(strings.TrimSpace(ce.Code), "not_found") {
+		return false
+	}
+	return true
+}
+
 func (p *Proxy) runRemoteConnectStream(ctx context.Context, job *remoteConnectJob, multiHopStr string, legacyMultiHop map[string]interface{}) {
 	connectedNow := false
 	streamEndedCleanly := false
@@ -1604,9 +1686,11 @@ func (p *Proxy) runRemoteConnectStream(ctx context.Context, job *remoteConnectJo
 
 	resp, err := openStream(multiHopStr)
 	if err != nil {
+		slog.Warn("[Remotes] ConnectRemote stream failed", "err", logx.SanitizeDiagnosticLine(err.Error()))
 		job.mu.Lock()
 		job.snapshot.Status = "error"
-		job.snapshot.Error = err.Error()
+		job.errKind = "ssh_failed"
+		job.snapshot.Error = "upstream ConnectRemote request failed"
 		job.snapshot.Done = true
 		job.snapshot.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		job.mu.Unlock()
@@ -1618,9 +1702,11 @@ func (p *Proxy) runRemoteConnectStream(ctx context.Context, job *remoteConnectJo
 		if isRemoteMultiHopExpectsObjectError(resp.StatusCode, raw) {
 			resp, err = openStream(legacyMultiHop)
 			if err != nil {
+				slog.Warn("[Remotes] ConnectRemote legacy retry failed", "err", logx.SanitizeDiagnosticLine(err.Error()))
 				job.mu.Lock()
 				job.snapshot.Status = "error"
-				job.snapshot.Error = err.Error()
+				job.errKind = "ssh_failed"
+				job.snapshot.Error = "upstream ConnectRemote request failed"
 				job.snapshot.Done = true
 				job.snapshot.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 				job.mu.Unlock()
@@ -1643,7 +1729,13 @@ func (p *Proxy) runRemoteConnectStream(ctx context.Context, job *remoteConnectJo
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 		job.mu.Lock()
 		job.snapshot.Status = "error"
-		job.snapshot.Error = extractConnectErrorMessage(raw, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		if isRemoteServiceUnavailableResponse(resp.StatusCode, raw) {
+			p.markRemotesUnavailable()
+			job.errKind = "remoting_unsupported"
+			job.snapshot.Error = i18n.CatFor(i18n.LangEn, "proxy.phase4_browser_remote.remoting_service_unsupported")
+		} else {
+			job.snapshot.Error = extractConnectErrorMessage(raw, fmt.Sprintf("HTTP %d", resp.StatusCode))
+		}
 		job.snapshot.Done = true
 		job.snapshot.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 		job.mu.Unlock()
@@ -1870,6 +1962,18 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		if p.isRemotesUnavailable() {
+			writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+				"ok":           true,
+				"supported":    false,
+				"unsupported":  true,
+				"remotes":      []interface{}{},
+				"connected":    []interface{}{},
+				"environments": []interface{}{},
+				"jobs":         []interface{}{},
+			})
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 
@@ -1936,7 +2040,23 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 		}
 		p.remoteJobsMu.Unlock()
 
-		// Propagate ListRemotes failures instead of silently returning an empty list.
+		// Gracefully degrade when upstream language_server no longer exposes RemotingService
+		// (Antigravity 2.43+ moved SSH remote hosting to Electron main process; agy CLI omits it).
+		if remErr == nil && isRemoteServiceUnavailableResponse(remStatus, remBody) {
+			p.markRemotesUnavailable()
+			writeJSONStatus(w, http.StatusOK, map[string]interface{}{
+				"ok":           true,
+				"supported":    false,
+				"unsupported":  true,
+				"remotes":      []interface{}{},
+				"connected":    []interface{}{},
+				"environments": environments,
+				"jobs":         jobs,
+			})
+			return
+		}
+
+		// Propagate other ListRemotes failures instead of silently returning an empty list.
 		if remErr != nil || remStatus != http.StatusOK {
 			errStatus := remStatus
 			var remErrMsg string
@@ -1966,6 +2086,7 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		p.markRemotesAvailable()
 
 		remotes := parseNormalizedRemoteList(remBody, sshHosts)
 		seenID := make(map[string]map[string]interface{}, len(remotes))
@@ -2032,6 +2153,7 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 
 		resp := map[string]interface{}{
 			"ok":           true,
+			"supported":    true,
 			"remotes":      remotes,
 			"connected":    connected,
 			"environments": environments,
@@ -2064,6 +2186,10 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 		multiHopStr := buildRemoteMultiHopString(req.RemoteMultiHop, req.Name, req.Host, req.User, req.Port, sshHosts)
 		if multiHopStr == "" {
 			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.missing_remote_host_configuration"))
+			return
+		}
+		if p.isRemotesUnavailable() {
+			writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
 			return
 		}
 		legacyMultiHop := buildLegacyRemoteMultiHopObj(multiHopStr, req.RemoteMultiHop, req.Name, req.Host, req.User, req.Port)
@@ -2143,6 +2269,10 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.missing_remoteid"))
 			return
 		}
+		if p.isRemotesUnavailable() {
+			writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		body, status, err := p.callServiceRPC(ctx, p.upstreamClient(), svcRemoting, "RespondToPrompt", map[string]interface{}{
@@ -2154,6 +2284,11 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status != http.StatusOK {
+			if isRemoteServiceUnavailableResponse(status, body) {
+				p.markRemotesUnavailable()
+				writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
+				return
+			}
 			writeRPCError(w, status, extractConnectErrorMessage(body, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.failed_to_submit_authentication_resp")))
 			return
 		}
@@ -2201,6 +2336,10 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.missing_remoteid"))
 			return
 		}
+		if p.isRemotesUnavailable() {
+			writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		body, status, err := p.callServiceRPC(ctx, p.upstreamClient(), svcRemoting, "DisconnectRemote", map[string]interface{}{
@@ -2211,6 +2350,11 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status != http.StatusOK {
+			if isRemoteServiceUnavailableResponse(status, body) {
+				p.markRemotesUnavailable()
+				writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
+				return
+			}
 			writeRPCError(w, status, extractConnectErrorMessage(body, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.failed_to_disconnect_remote_host")))
 			return
 		}
@@ -2239,6 +2383,10 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 		multiHopStr := buildRemoteMultiHopString(req.RemoteMultiHop, req.Name, req.Host, req.User, req.Port, sshHosts)
 		if multiHopStr == "" {
 			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.missing_host_name_or_address"))
+			return
+		}
+		if p.isRemotesUnavailable() {
+			writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
 			return
 		}
 		// Antigravity 2.38+ RemoteDescriptorStore.ListRemotes filters strictly on descriptor.type == "saved" or "autodetected".
@@ -2270,6 +2418,11 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status != http.StatusOK {
+			if isRemoteServiceUnavailableResponse(status, body) {
+				p.markRemotesUnavailable()
+				writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
+				return
+			}
 			writeRPCError(w, status, extractConnectErrorMessage(body, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.failed_to_save_remote_host")))
 			return
 		}
@@ -2306,6 +2459,10 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			writeRPCError(w, http.StatusBadRequest, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.missing_remoteid"))
 			return
 		}
+		if p.isRemotesUnavailable() {
+			writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 		defer cancel()
 		body, status, err := p.callServiceRPC(ctx, p.upstreamClient(), svcRemoting, "DeleteRemote", map[string]interface{}{
@@ -2316,6 +2473,11 @@ func (p *Proxy) HandleRemotes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if status != http.StatusOK {
+			if isRemoteServiceUnavailableResponse(status, body) {
+				p.markRemotesUnavailable()
+				writeRPCError(w, http.StatusNotImplemented, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.remoting_service_unsupported"))
+				return
+			}
 			writeRPCError(w, status, extractConnectErrorMessage(body, i18n.CatFor(uiLang, "proxy.phase4_browser_remote.failed_to_delete_remote_host")))
 			return
 		}

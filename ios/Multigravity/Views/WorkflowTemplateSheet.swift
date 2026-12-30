@@ -277,6 +277,7 @@ public final class WorkflowTemplateStore {
     public private(set) var templates: [WorkflowTemplateRecord]
     public private(set) var isSyncing = false
     public var syncError: String?
+    private var mutationGeneration: Int = 0
 
     private init() {
         let cached = Self.loadCache() ?? WorkflowTemplateDefaults.canonicalAll
@@ -296,8 +297,10 @@ public final class WorkflowTemplateStore {
 
     public func refresh() async {
         guard let baseURL = AppSettings.shared.serverURL else { return }
+        let startGen = mutationGeneration
         do {
             let resp = try await APIClient.shared.fetchWorkflowTemplates(baseURL: baseURL)
+            guard mutationGeneration == startGen else { return }
             let partitioned = WorkflowTemplateRecord.partitioned(resp.templates)
             if partitioned != templates {
                 templates = partitioned
@@ -310,6 +313,8 @@ public final class WorkflowTemplateStore {
     }
 
     public func applyAndSync(_ next: [WorkflowTemplateRecord]) {
+        mutationGeneration &+= 1
+        let gen = mutationGeneration
         let partitioned = WorkflowTemplateRecord.partitioned(next)
         templates = partitioned
         Self.saveCache(partitioned)
@@ -318,27 +323,33 @@ public final class WorkflowTemplateStore {
         guard let baseURL = AppSettings.shared.serverURL else { return }
         isSyncing = true
         Task {
-            defer { isSyncing = false }
+            defer {
+                if mutationGeneration == gen {
+                    isSyncing = false
+                }
+            }
             do {
                 let resp = try await APIClient.shared.saveWorkflowTemplates(partitioned, baseURL: baseURL)
+                guard mutationGeneration == gen else { return }
                 let serverPartitioned = WorkflowTemplateRecord.partitioned(resp.templates)
                 if serverPartitioned != templates {
                     templates = serverPartitioned
                     Self.saveCache(serverPartitioned)
                 }
             } catch {
+                guard mutationGeneration == gen else { return }
                 syncError = String(localized: "已保存本机缓存，网关同步失败：\(error.localizedDescription)")
             }
         }
     }
 
     public func upsert(_ item: WorkflowTemplateRecord) {
-        var next = templates
-        if let idx = next.firstIndex(where: { $0.id == item.id }) {
-            next[idx] = item
-        } else {
-            next.append(item)
-        }
+        let next = WorkflowSwipePolicy.upserted(
+            templates,
+            item: item,
+            id: \.id,
+            inQuickMenu: \.inQuickMenu
+        )
         applyAndSync(next)
     }
 
@@ -348,6 +359,8 @@ public final class WorkflowTemplateStore {
     }
 
     public func resetToDefaults() {
+        mutationGeneration &+= 1
+        let gen = mutationGeneration
         let defaults = WorkflowTemplateRecord.partitioned(WorkflowTemplateDefaults.canonicalAll)
         templates = defaults
         Self.saveCache(defaults)
@@ -356,15 +369,21 @@ public final class WorkflowTemplateStore {
         guard let baseURL = AppSettings.shared.serverURL else { return }
         isSyncing = true
         Task {
-            defer { isSyncing = false }
+            defer {
+                if mutationGeneration == gen {
+                    isSyncing = false
+                }
+            }
             do {
                 let resp = try await APIClient.shared.resetWorkflowTemplates(baseURL: baseURL)
+                guard mutationGeneration == gen else { return }
                 let serverPartitioned = WorkflowTemplateRecord.partitioned(resp.templates)
                 if serverPartitioned != templates {
                     templates = serverPartitioned
                     Self.saveCache(serverPartitioned)
                 }
             } catch {
+                guard mutationGeneration == gen else { return }
                 syncError = String(localized: "已重置本机列表，网关同步失败：\(error.localizedDescription)")
             }
         }
@@ -397,32 +416,40 @@ private struct WorkflowDragLayout {
     var footerOffset: CGFloat = 0
 }
 
+private final class WorkflowFrameCache {
+    var rowFrames: [String: CGRect] = [:]
+    var moreHeaderFrame: CGRect = .zero
+}
+
 /// 动态多智能体工作流模板选择与管理抽屉（直接满屏、双分区配置、编辑模式点击整卡编辑）。
 public struct WorkflowTemplateSheet: View {
     private static let guideDismissedKey = "agy_wf_quick_guide_dismissed_v1"
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.layoutDirection) private var layoutDirection
     @State private var store = WorkflowTemplateStore.shared
     @State private var isEditing: Bool
     @State private var editorDraft: EditorDraft?
+    @State private var pendingScrollToNewId: String?
     @State private var showResetConfirm = false
-    @State private var swipedId: String?
-    @State private var horizontalSwipingId: String?
     @State private var guideDismissed: Bool = UserDefaults.standard.bool(forKey: guideDismissedKey)
     @State private var availableSlashCommands: [SlashCommandOption]
     @State private var isLoadingSlashCommands = false
 
-    // Cross-section drag-and-drop state
+    // Cross-section drag-and-drop state (edit mode only)
     @State private var draggingId: String?
     @State private var dragStartIndex: Int?
     @State private var dragStartGlobalY: CGFloat?
     @State private var dragTargetInQuickMenu: Bool?
     @State private var dragInsertInTargetSection: Int = 0
     @State private var dragOffsetY: CGFloat = 0
-    @State private var rowFrames: [String: CGRect] = [:]
-    @State private var moreHeaderFrame: CGRect = .zero
     @State private var dragBaseFrames: [String: CGRect] = [:]
     @State private var dragBaseMoreHeaderFrame: CGRect = .zero
+    // Non-observable reference caches so frame & per-row swipe updates never invalidate the whole sheet.
+    @State private var frameCache = WorkflowFrameCache()
+    @State private var swipeController = WorkflowSwipeController()
+    // Automatically resets to false if UIKit cancels an active reorder DragGesture without calling onEnded.
+    @GestureState private var isReorderGestureActive = false
 
     private let cardSpacing: CGFloat = 10
     private let sectionSpacing: CGFloat = 14
@@ -456,6 +483,7 @@ public struct WorkflowTemplateSheet: View {
         let dragLayout = computeDragLayout()
 
         NavigationStack {
+            ScrollViewReader { scrollProxy in
             ScrollView {
                 VStack(alignment: .leading, spacing: sectionSpacing) {
                     if !guideDismissed {
@@ -539,14 +567,16 @@ public struct WorkflowTemplateSheet: View {
                             count: moreItems.count
                         )
                         .padding(.top, 4)
-                        .background(
-                            GeometryReader { geo in
-                                Color.clear.preference(
-                                    key: MoreHeaderFrameKey.self,
-                                    value: geo.frame(in: .named("wfScrollContent"))
-                                )
+                        .background {
+                            if isEditing {
+                                GeometryReader { geo in
+                                    Color.clear.preference(
+                                        key: MoreHeaderFrameKey.self,
+                                        value: geo.frame(in: .named("wfScrollContent"))
+                                    )
+                                }
                             }
-                        )
+                        }
                         .offset(y: dragLayout.moreSectionOffset)
                         .animation(draggingId == nil ? nil : .snappy(duration: 0.18), value: dragLayout.moreSectionOffset)
                         .zIndex(0)
@@ -597,25 +627,53 @@ public struct WorkflowTemplateSheet: View {
                 .padding(16)
                 .padding(.bottom, max(0, dragLayout.footerOffset))
                 .coordinateSpace(name: "wfScrollContent")
+                .background {
+                    WorkflowScrollSwipeBridge(
+                        frameCache: frameCache,
+                        swipeController: swipeController,
+                        isEnabled: { draggingId == nil },
+                        isEditing: { isEditing },
+                        isRTL: layoutDirection == .rightToLeft
+                    )
+                }
                 .onPreferenceChange(RowFramePreferenceKey.self) { frames in
                     if draggingId == nil {
-                        rowFrames.merge(frames, uniquingKeysWith: { _, new in new })
+                        frameCache.rowFrames = frames
                     }
                 }
                 .onPreferenceChange(MoreHeaderFrameKey.self) { frame in
                     if draggingId == nil, let frame {
-                        moreHeaderFrame = frame
+                        frameCache.moreHeaderFrame = frame
                     }
                 }
             }
-            .scrollDisabled(draggingId != nil || horizontalSwipingId != nil)
+            .scrollDisabled(WorkflowSwipePolicy.shouldScrollBeDisabled(draggingId: draggingId))
+            .onChange(of: isReorderGestureActive) { _, active in
+                if !active && draggingId != nil {
+                    cancelActiveReorderDrag()
+                }
+            }
+            .onChange(of: isEditing) { _, editing in
+                if !editing && draggingId != nil {
+                    cancelActiveReorderDrag()
+                }
+            }
+            .onChange(of: store.templates.map(\.id)) { _, ids in
+                swipeController.prune(keeping: Set(ids))
+            }
+            .onDisappear {
+                swipeController.closeOpenRow(animated: false)
+                if draggingId != nil {
+                    cancelActiveReorderDrag()
+                }
+            }
             .navigationTitle("Workflow 模板")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        swipedId = nil
+                        swipeController.closeOpenRow()
                         withAnimation(.easeInOut(duration: 0.2)) {
                             isEditing.toggle()
                         }
@@ -628,7 +686,7 @@ public struct WorkflowTemplateSheet: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        swipedId = nil
+                        swipeController.closeOpenRow()
                         openNewEditor(inQuickMenu: false)
                     } label: {
                         Image(systemName: "plus")
@@ -637,15 +695,27 @@ public struct WorkflowTemplateSheet: View {
                     .accessibilityLabel("新增 Workflow 模板")
                 }
             }
-            .sheet(item: $editorDraft) { draft in
+            .sheet(item: $editorDraft, onDismiss: {
+                if let targetId = pendingScrollToNewId {
+                    pendingScrollToNewId = nil
+                    withAnimation(.snappy(duration: 0.28)) {
+                        scrollProxy.scrollTo(targetId, anchor: .center)
+                    }
+                }
+            }) { draft in
                 WorkflowTemplateEditorSheet(
                     isNew: draft.isNew,
                     initial: draft.record,
                     slashCommands: availableSlashCommands,
                     isLoadingSlashCommands: isLoadingSlashCommands
                 ) { saved in
+                    let wasNew = draft.isNew
                     store.upsert(saved)
+                    if wasNew {
+                        pendingScrollToNewId = saved.id
+                    }
                 }
+            }
             }
             .alert("恢复默认模板", isPresented: $showResetConfirm) {
                 Button("取消", role: .cancel) {}
@@ -765,53 +835,36 @@ public struct WorkflowTemplateSheet: View {
             item: item,
             isEditing: isEditing,
             isDragging: isDragging,
-            isSwiped: Binding(
-                get: { swipedId == item.id },
-                set: { open in
-                    if open {
-                        swipedId = item.id
-                    } else if swipedId == item.id {
-                        swipedId = nil
-                    }
-                }
-            ),
-            onHorizontalSwipeChanged: { active in
-                if active {
-                    horizontalSwipingId = item.id
-                } else if horizontalSwipingId == item.id {
-                    horizontalSwipingId = nil
-                }
-            },
+            swipeState: swipeController.offsetState(for: item.id),
+            swipeController: swipeController,
             onSelect: {
-                swipedId = nil
+                swipeController.closeOpenRow()
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 onSelectTemplate(item.localizedTemplatePrompt)
                 dismiss()
             },
             onEdit: {
-                swipedId = nil
+                swipeController.closeOpenRow()
                 editorDraft = EditorDraft(id: item.id, isNew: false, record: item)
             },
             onDelete: {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                swipeController.closeRow(item.id, animated: false)
                 withAnimation(.snappy(duration: 0.2)) {
                     store.delete(id: item.id)
-                }
-                swipedId = nil
-                if horizontalSwipingId == item.id {
-                    horizontalSwipingId = nil
                 }
             },
             dragHandleGesture: dragGesture(for: item, index: index)
         )
-        .background(
+        .id(item.id)
+        .background {
             GeometryReader { geo in
                 Color.clear.preference(
                     key: RowFramePreferenceKey.self,
                     value: [item.id: geo.frame(in: .named("wfScrollContent"))]
                 )
             }
-        )
+        }
         .offset(y: isDragging ? dragOffsetY : displacement)
         .zIndex(isDragging ? 50 : 0)
         .animation((isDragging || draggingId == nil) ? nil : .snappy(duration: 0.18), value: displacement)
@@ -963,16 +1016,34 @@ public struct WorkflowTemplateSheet: View {
         }
     }
 
+    private func cancelActiveReorderDrag() {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            draggingId = nil
+            dragStartIndex = nil
+            dragStartGlobalY = nil
+            dragBaseFrames = [:]
+            dragBaseMoreHeaderFrame = .zero
+            dragTargetInQuickMenu = nil
+            dragInsertInTargetSection = 0
+            dragOffsetY = 0
+        }
+    }
+
     private func dragGesture(for item: WorkflowTemplateRecord, index: Int) -> some Gesture {
         DragGesture(minimumDistance: 1, coordinateSpace: .global)
+            .updating($isReorderGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 if draggingId == nil {
-                    swipedId = nil
+                    swipeController.closeOpenRow(animated: false)
                     draggingId = item.id
                     dragStartIndex = index
                     dragStartGlobalY = value.startLocation.y
-                    dragBaseFrames = rowFrames
-                    dragBaseMoreHeaderFrame = moreHeaderFrame
+                    dragBaseFrames = frameCache.rowFrames
+                    dragBaseMoreHeaderFrame = frameCache.moreHeaderFrame
                     dragTargetInQuickMenu = item.inQuickMenu
                     let posInSection = store.templates[..<index].filter { $0.inQuickMenu == item.inQuickMenu }.count
                     dragInsertInTargetSection = posInSection
@@ -1125,56 +1196,485 @@ private struct WorkflowQuickGuideBanner: View {
     }
 }
 
-/// 支持左滑删除与编辑模式短按直接编辑的单行卡片。
-private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
+/// Per-row `@Observable` horizontal swipe offset box so 120Hz swipe frames invalidate
+/// only the single swiping card rather than the enclosing `WorkflowTemplateSheet`.
+@MainActor
+@Observable
+private final class WorkflowRowSwipeOffset {
+    var offsetX: CGFloat = 0
+}
+
+/// Non-observable coordinator holding per-row swipe boxes and swipe lifecycle state.
+@MainActor
+private final class WorkflowSwipeController {
+    private var offsets: [String: WorkflowRowSwipeOffset] = [:]
+    private(set) var openRowId: String?
+    private(set) var activeSwipeRowId: String?
+    private var lastSwipeEndUptime: TimeInterval = 0
+
+    func offsetState(for id: String) -> WorkflowRowSwipeOffset {
+        if let existing = offsets[id] {
+            return existing
+        }
+        let created = WorkflowRowSwipeOffset()
+        offsets[id] = created
+        return created
+    }
+
+    func currentOffset(for id: String) -> CGFloat {
+        offsets[id]?.offsetX ?? 0
+    }
+
+    func canSwipeToClose(rowId: String) -> Bool {
+        currentOffset(for: rowId) < -0.5
+    }
+
+    func isRecentlySwiping(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        activeSwipeRowId != nil || (now - lastSwipeEndUptime) < WorkflowSwipePolicy.postSwipeTapSuppressionWindow
+    }
+
+    func beginSwipe(rowId: String) -> CGFloat {
+        if let prev = openRowId, prev != rowId {
+            closeRow(prev, animated: true)
+        }
+        activeSwipeRowId = rowId
+        return offsetState(for: rowId).offsetX
+    }
+
+    func updateSwipe(rowId: String, dragStartOffset: CGFloat, effectiveTranslationX: CGFloat) {
+        offsetState(for: rowId).offsetX = WorkflowSwipePolicy.clampedOffset(
+            dragStartOffset: dragStartOffset,
+            effectiveTranslationX: effectiveTranslationX
+        )
+    }
+
+    func endSwipe(rowId: String, dragStartOffset: CGFloat, effectiveVelocityX: CGFloat) {
+        let state = offsetState(for: rowId)
+        let target = WorkflowSwipePolicy.resolvedTargetOffset(
+            currentOffsetX: state.offsetX,
+            effectiveVelocityX: effectiveVelocityX
+        )
+        if target != 0 && dragStartOffset == 0 {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        }
+        withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
+            state.offsetX = target
+        }
+        if target != 0 {
+            openRowId = rowId
+        } else if openRowId == rowId {
+            openRowId = nil
+        }
+        if activeSwipeRowId == rowId {
+            activeSwipeRowId = nil
+        }
+        lastSwipeEndUptime = ProcessInfo.processInfo.systemUptime
+    }
+
+    func closeRow(_ rowId: String, animated: Bool = true) {
+        if let state = offsets[rowId], state.offsetX != 0 {
+            if animated {
+                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                    state.offsetX = 0
+                }
+            } else {
+                state.offsetX = 0
+            }
+        }
+        if openRowId == rowId {
+            openRowId = nil
+        }
+    }
+
+    func closeOpenRow(animated: Bool = true) {
+        if let prev = openRowId {
+            closeRow(prev, animated: animated)
+        }
+        for (id, state) in offsets where state.offsetX != 0 {
+            closeRow(id, animated: animated)
+        }
+        openRowId = nil
+    }
+
+    func prune(keeping validIds: Set<String>) {
+        offsets = offsets.filter { validIds.contains($0.key) }
+        if let open = openRowId, !validIds.contains(open) {
+            openRowId = nil
+        }
+        if let active = activeSwipeRowId, !validIds.contains(active) {
+            activeSwipeRowId = nil
+        }
+    }
+}
+
+/// Attaches ONE native `UIPanGestureRecognizer` directly to the enclosing `UIScrollView`
+/// (identical to `ChatScrollPreferenceKeys`'s `timestampRevealPan`).
+/// Intentionally does NOT implement `shouldBeRequiredToFailBy` so `UIScrollView.panGestureRecognizer`
+/// and sheet pull-to-dismiss NEVER wait on row swipe recognizers and can never deadlock vertical scroll.
+private struct WorkflowScrollSwipeBridge: UIViewRepresentable {
+    let frameCache: WorkflowFrameCache
+    let swipeController: WorkflowSwipeController
+    let isEnabled: () -> Bool
+    let isEditing: () -> Bool
+    let isRTL: Bool
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            frameCache: frameCache,
+            swipeController: swipeController,
+            isEnabled: isEnabled,
+            isEditing: isEditing,
+            isRTL: isRTL
+        )
+    }
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.backgroundColor = .clear
+        view.isUserInteractionEnabled = false
+        view.coordinator = context.coordinator
+        context.coordinator.anchorView = view
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        let coordinator = context.coordinator
+        coordinator.frameCache = frameCache
+        coordinator.swipeController = swipeController
+        coordinator.isEnabled = isEnabled
+        coordinator.isEditing = isEditing
+        coordinator.isRTL = isRTL
+        coordinator.anchorView = uiView
+
+        if coordinator.scrollView == nil {
+            uiView.attachIfNeeded()
+        }
+        if !isEnabled() {
+            coordinator.cancelActiveSwipe()
+        }
+    }
+
+    static func dismantleUIView(_ uiView: AnchorView, coordinator: Coordinator) {
+        coordinator.detach()
+    }
+
+    final class AnchorView: UIView {
+        weak var coordinator: Coordinator?
+
+        override func didMoveToSuperview() {
+            super.didMoveToSuperview()
+            attachIfNeeded()
+        }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            attachIfNeeded()
+        }
+
+        func attachIfNeeded() {
+            guard window != nil else { return }
+            var cursor = superview
+            while let current = cursor {
+                if let sv = current as? UIScrollView {
+                    coordinator?.attach(to: sv, anchorView: self)
+                    return
+                }
+                cursor = current.superview
+            }
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var frameCache: WorkflowFrameCache
+        var swipeController: WorkflowSwipeController
+        var isEnabled: () -> Bool
+        var isEditing: () -> Bool
+        var isRTL: Bool
+
+        weak var scrollView: UIScrollView?
+        weak var anchorView: UIView?
+        private var swipePan: UIPanGestureRecognizer?
+
+        private var pendingRowId: String?
+        private var pendingRowFrame: CGRect = .zero
+        private var activeRowId: String?
+        private var dragStartOffset: CGFloat = 0
+
+        init(
+            frameCache: WorkflowFrameCache,
+            swipeController: WorkflowSwipeController,
+            isEnabled: @escaping () -> Bool,
+            isEditing: @escaping () -> Bool,
+            isRTL: Bool
+        ) {
+            self.frameCache = frameCache
+            self.swipeController = swipeController
+            self.isEnabled = isEnabled
+            self.isEditing = isEditing
+            self.isRTL = isRTL
+        }
+
+        func attach(to sv: UIScrollView, anchorView: UIView) {
+            self.anchorView = anchorView
+            guard scrollView !== sv else { return }
+            detach()
+            scrollView = sv
+            sv.panGestureRecognizer.addTarget(self, action: #selector(handleScrollViewPan(_:)))
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(handleSwipePan(_:)))
+            pan.maximumNumberOfTouches = 1
+            pan.cancelsTouchesInView = true
+            pan.delegate = self
+            sv.addGestureRecognizer(pan)
+            swipePan = pan
+        }
+
+        func detach() {
+            cancelActiveSwipe()
+            if let sv = scrollView {
+                sv.panGestureRecognizer.removeTarget(self, action: #selector(handleScrollViewPan(_:)))
+                if let pan = swipePan {
+                    sv.removeGestureRecognizer(pan)
+                }
+            }
+            swipePan?.delegate = nil
+            swipePan = nil
+            scrollView = nil
+            anchorView = nil
+        }
+
+        func cancelActiveSwipe() {
+            pendingRowId = nil
+            pendingRowFrame = .zero
+            if let rowId = activeRowId {
+                activeRowId = nil
+                swipeController.endSwipe(rowId: rowId, dragStartOffset: dragStartOffset, effectiveVelocityX: 0)
+                if let pan = swipePan, pan.isEnabled {
+                    pan.isEnabled = false
+                    pan.isEnabled = true
+                }
+            }
+        }
+
+        @objc private func handleScrollViewPan(_ pan: UIPanGestureRecognizer) {
+            if pan.state == .began {
+                swipeController.closeOpenRow(animated: true)
+            }
+        }
+
+        // MARK: - UIGestureRecognizerDelegate
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard gestureRecognizer === swipePan,
+                  let sv = scrollView,
+                  let anchor = anchorView else {
+                return true
+            }
+            let point = touch.location(in: anchor)
+            guard let hit = WorkflowSwipePolicy.shouldReceiveTouch(
+                point: point,
+                rowFrames: frameCache.rowFrames,
+                isRTL: isRTL,
+                isEditing: isEditing(),
+                isDraggingReorder: !isEnabled(),
+                isScrollViewDragging: sv.isDragging,
+                isScrollViewDecelerating: sv.isDecelerating
+            ) else {
+                pendingRowId = nil
+                pendingRowFrame = .zero
+                return false
+            }
+            pendingRowId = hit.id
+            pendingRowFrame = hit.frame
+            return true
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === swipePan,
+                  let pan = swipePan,
+                  let sv = scrollView,
+                  let anchor = anchorView else {
+                return true
+            }
+            let referenceView = sv.window ?? sv
+            let velocity = pan.velocity(in: referenceView)
+            let translation = pan.translation(in: referenceView)
+
+            let resolvedHit: (id: String, frame: CGRect)?
+            if let pendingId = pendingRowId, pendingRowFrame != .zero {
+                resolvedHit = (pendingId, pendingRowFrame)
+            } else {
+                let current = pan.location(in: anchor)
+                let start = CGPoint(x: current.x - translation.x, y: current.y - translation.y)
+                resolvedHit = WorkflowSwipePolicy.hitTestRow(at: start, in: frameCache.rowFrames)
+            }
+            guard let hit = resolvedHit else {
+                pendingRowId = nil
+                pendingRowFrame = .zero
+                return false
+            }
+
+            let editing = isEditing()
+            let currentInAnchor = pan.location(in: anchor)
+            let startX = currentInAnchor.x - translation.x
+            let inHandleZone = editing && WorkflowSwipePolicy.isInEditHandleZone(
+                pointX: startX,
+                rowFrame: hit.frame,
+                isRTL: isRTL
+            )
+
+            let allowed = WorkflowSwipePolicy.shouldBeginHorizontalPan(
+                velocity: velocity,
+                translation: translation,
+                isRTL: isRTL,
+                isEditing: editing,
+                isInEditHandleZone: inHandleZone,
+                isDragging: !isEnabled(),
+                canSwipeToClose: swipeController.canSwipeToClose(rowId: hit.id),
+                isScrollViewDragging: sv.isDragging,
+                isScrollViewDecelerating: sv.isDecelerating
+            )
+            if allowed {
+                activeRowId = hit.id
+            } else {
+                pendingRowId = nil
+                pendingRowFrame = .zero
+            }
+            return allowed
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            guard gestureRecognizer === swipePan else { return false }
+            return WorkflowSwipePolicy.shouldRecognizeSimultaneously(
+                isOtherPanGesture: otherGestureRecognizer is UIPanGestureRecognizer,
+                isOtherTapGesture: otherGestureRecognizer is UITapGestureRecognizer
+            )
+        }
+
+        // MARK: - Pan Handling
+
+        @objc private func handleSwipePan(_ pan: UIPanGestureRecognizer) {
+            guard let sv = scrollView else { return }
+            let referenceView = sv.window ?? sv
+            let rawTX = pan.translation(in: referenceView).x
+            let rawVX = pan.velocity(in: referenceView).x
+            let effectiveTX = WorkflowSwipePolicy.effectiveHorizontalDelta(rawTX, isRTL: isRTL)
+            let effectiveVX = WorkflowSwipePolicy.effectiveHorizontalDelta(rawVX, isRTL: isRTL)
+
+            switch pan.state {
+            case .began:
+                guard let rowId = activeRowId else { return }
+                pan.setTranslation(.zero, in: referenceView)
+                dragStartOffset = swipeController.beginSwipe(rowId: rowId)
+            case .changed:
+                guard let rowId = activeRowId else { return }
+                swipeController.updateSwipe(
+                    rowId: rowId,
+                    dragStartOffset: dragStartOffset,
+                    effectiveTranslationX: effectiveTX
+                )
+            case .ended, .cancelled, .failed:
+                if let rowId = activeRowId {
+                    activeRowId = nil
+                    swipeController.endSwipe(
+                        rowId: rowId,
+                        dragStartOffset: dragStartOffset,
+                        effectiveVelocityX: effectiveVX
+                    )
+                }
+                pendingRowId = nil
+                pendingRowFrame = .zero
+            default:
+                break
+            }
+        }
+    }
+}
+
+/// Equatable leaf card body so 120Hz horizontal `offsetX` frames completely skip text layout,
+/// localization lookup, and vector icon path evaluation.
+private struct WorkflowTemplateCardContent: View, Equatable {
     let item: WorkflowTemplateRecord
     let isEditing: Bool
-    let isDragging: Bool
-    @Binding var isSwiped: Bool
-    let onHorizontalSwipeChanged: (Bool) -> Void
-    let onSelect: () -> Void
-    let onEdit: () -> Void
-    let onDelete: () -> Void
-    let dragHandleGesture: DragHandleGesture
-
-    @State private var swipeDragX: CGFloat = 0
-    @State private var swipeActivationDx: CGFloat = 0
-    @State private var isHorizontalSwiping = false
-
-    private let maxRevealWidth: CGFloat = 68
-
-    private var currentOffsetX: CGFloat {
-        let base: CGFloat = isSwiped ? -maxRevealWidth : 0
-        return min(0, max(-maxRevealWidth, base + swipeDragX))
-    }
-
-    private var deleteRevealProgress: CGFloat {
-        min(1, max(0, (-currentOffsetX - 6) / 36))
-    }
 
     var body: some View {
         let iconColor = WorkflowTemplateStyle.color(for: item.color)
         let displayTitle = item.localizedTitle
         let displaySubtitle = item.localizedSubtitle.isEmpty ? item.localizedTemplatePrompt : item.localizedSubtitle
 
-        ZStack(alignment: .trailing) {
-            Button(action: onDelete) {
-                ZStack {
-                    Circle()
-                        .fill(Color.red)
-                        .frame(width: 38, height: 38)
-                    Image(systemName: "trash")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(.white)
-                }
-                .frame(width: maxRevealWidth)
-                .contentShape(Rectangle())
+        HStack(spacing: 12) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(iconColor.opacity(0.15))
+                    .frame(width: 40, height: 40)
+                WorkflowVectorIconView(iconKey: item.icon, size: 20, color: iconColor)
             }
-            .buttonStyle(.plain)
-            .opacity(deleteRevealProgress)
-            .scaleEffect(0.72 + 0.28 * deleteRevealProgress)
-            .allowsHitTesting(isSwiped)
-            .accessibilityLabel("删除 \(displayTitle)")
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(displayTitle)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundColor(.primary)
+                    .lineLimit(1)
+                Text(displaySubtitle)
+                    .font(.system(size: 11.5))
+                    .foregroundColor(.secondary)
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            Spacer(minLength: 4)
+
+            if !isEditing {
+                Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(Color(uiColor: .tertiaryLabel))
+            }
+        }
+    }
+}
+
+/// 支持左滑删除与编辑模式短按直接编辑的单行卡片。
+private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
+    let item: WorkflowTemplateRecord
+    let isEditing: Bool
+    let isDragging: Bool
+    let swipeState: WorkflowRowSwipeOffset
+    let swipeController: WorkflowSwipeController
+    let onSelect: () -> Void
+    let onEdit: () -> Void
+    let onDelete: () -> Void
+    let dragHandleGesture: DragHandleGesture
+
+    private let maxRevealWidth: CGFloat = WorkflowSwipePolicy.maxRevealWidth
+
+    var body: some View {
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let offsetX = swipeState.offsetX
+        let revealProgress = WorkflowSwipePolicy.deleteRevealProgress(offsetX: offsetX)
+
+        ZStack(alignment: .trailing) {
+            if offsetX < -0.5 {
+                Button(action: onDelete) {
+                    ZStack {
+                        Circle()
+                            .fill(Color.red)
+                            .frame(width: 38, height: 38)
+                        Image(systemName: "trash")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundColor(.white)
+                    }
+                    .frame(width: maxRevealWidth)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .opacity(revealProgress)
+                .scaleEffect(0.72 + 0.28 * revealProgress)
+                .allowsHitTesting(offsetX <= -maxRevealWidth * 0.5)
+                .accessibilityLabel(String(localized: "删除"))
+            }
 
             HStack(spacing: 12) {
                 if isEditing {
@@ -1186,50 +1686,26 @@ private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
                         .highPriorityGesture(dragHandleGesture)
                 }
 
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(iconColor.opacity(0.15))
-                        .frame(width: 40, height: 40)
-                    WorkflowVectorIconView(iconKey: item.icon, size: 20, color: iconColor)
-                }
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayTitle)
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundColor(.primary)
-                        .lineLimit(1)
-                    Text(displaySubtitle)
-                        .font(.system(size: 11.5))
-                        .foregroundColor(.secondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                Spacer(minLength: 4)
-
-                if !isEditing {
-                    Image(systemName: "chevron.right").flipsForRightToLeftLayoutDirection(true)
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundColor(Color(uiColor: .tertiaryLabel))
-                }
+                WorkflowTemplateCardContent(item: item, isEditing: isEditing)
+                    .equatable()
             }
             .padding(12)
             .background(Color(uiColor: .secondarySystemBackground))
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .clipShape(cardShape)
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        isDragging ? Color.indigo.opacity(0.85) : Color(uiColor: .separator).opacity(0.4),
-                        lineWidth: isDragging ? 1.5 : 0.5
-                    )
+                cardShape.strokeBorder(
+                    isDragging ? Color.indigo.opacity(0.85) : Color(uiColor: .separator).opacity(0.4),
+                    lineWidth: isDragging ? 1.5 : 0.5
+                )
             )
-            .contentShape(Rectangle())
-            .offset(x: currentOffsetX)
+            .contentShape(cardShape)
+            .offset(x: offsetX)
             .onTapGesture {
-                if isSwiped {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        isSwiped = false
-                    }
+                guard !swipeController.isRecentlySwiping() else { return }
+                if abs(offsetX) > 1 {
+                    swipeController.closeRow(item.id)
+                } else if swipeController.openRowId != nil {
+                    swipeController.closeOpenRow()
                 } else if isEditing {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     onEdit()
@@ -1238,37 +1714,21 @@ private struct WorkflowSwipeableRow<DragHandleGesture: Gesture>: View {
                 }
             }
         }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 12, coordinateSpace: .global)
-                .onChanged { value in
-                    guard !isDragging else { return }
-                    let dx = value.translation.width
-                    let dy = value.translation.height
-                    if !isHorizontalSwiping {
-                        guard abs(dx) > 12, abs(dx) > abs(dy) * 1.4 else { return }
-                        isHorizontalSwiping = true
-                        swipeActivationDx = dx
-                        onHorizontalSwipeChanged(true)
-                    }
-                    swipeDragX = dx - swipeActivationDx
-                }
-                .onEnded { _ in
-                    let finalDelta = swipeDragX
-                    let wasSwiping = isHorizontalSwiping
-                    swipeDragX = 0
-                    swipeActivationDx = 0
-                    isHorizontalSwiping = false
-                    onHorizontalSwipeChanged(false)
-                    guard wasSwiping else { return }
-                    let projected = (isSwiped ? -maxRevealWidth : 0) + finalDelta
-                    withAnimation(.snappy(duration: 0.2)) {
-                        isSwiped = projected < -maxRevealWidth * 0.45
-                    }
-                }
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(cardShape)
         .scaleEffect(isDragging ? 1.015 : 1.0)
-        .shadow(color: isDragging ? Color.black.opacity(0.12) : .clear, radius: 8, y: 4)
+        .shadow(
+            color: isDragging ? Color.black.opacity(0.12) : .clear,
+            radius: isDragging ? 8 : 0,
+            y: isDragging ? 4 : 0
+        )
+        .accessibilityAction(named: String(localized: "删除")) {
+            onDelete()
+        }
+        .onChange(of: isDragging) { _, dragging in
+            if dragging && swipeState.offsetX != 0 {
+                swipeController.closeRow(item.id, animated: false)
+            }
+        }
     }
 }
 

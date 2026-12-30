@@ -117,6 +117,7 @@ public nonisolated struct TrajectorySummary: Codable, Sendable {
     public let stepCount: Int?
     public let createdTime: String?
     public let lastModifiedTime: String?
+    public let lastUserInputTime: String?
     public let trajectoryId: String?
     public let status: String?
     public let workspaces: [WorkspaceItem]?
@@ -160,6 +161,11 @@ public nonisolated struct TrajectorySummary: Codable, Sendable {
     public let triageBucket: String?
     public let activeTier: Int?
     public let queuedCount: Int?
+    public let scheduledCount: Int?
+    public let scheduledNextAtMs: Int64?
+    public let scheduledErrorCount: Int?
+    public let scheduledErrorKind: String?
+    public let scheduledErrorMessage: String?
     
     public var isSubagent: Bool {
         if isSideQuestion == true {
@@ -289,6 +295,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
     public let isCloud: Bool
     public private(set) var createdAt: Date?
     public let lastModified: Date?
+    public private(set) var lastUserInputAt: Date?
+    public let lastUserViewDate: Date?
     public let isSubagent: Bool
     public let isUnread: Bool
     public let draftProject: ProjectItem?
@@ -315,6 +323,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
     public let proceedDismissed: Bool
     public let actionKind: String?
     public let queuedCount: Int
+    public let scheduledCount: Int
+    public let scheduledNextAtMs: Int64?
+    public let scheduledErrorCount: Int
+    public let scheduledErrorKind: String?
+    public let scheduledErrorMessage: String?
     public let activeTier: Int
     
     public var isDraft: Bool {
@@ -359,6 +372,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         case isCloud
         case createdAt
         case lastModified
+        case lastUserInputAt
+        case lastUserViewDate
         case isSubagent
         case isUnread
         case draftProject
@@ -385,6 +400,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         case proceedDismissed
         case actionKind
         case queuedCount
+        case scheduledCount
+        case scheduledNextAtMs
+        case scheduledErrorCount
+        case scheduledErrorKind
+        case scheduledErrorMessage
         case activeTier
     }
     
@@ -405,6 +425,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         self.isCloud = try container.decodeIfPresent(Bool.self, forKey: .isCloud) ?? false
         self.createdAt = try container.decodeIfPresent(Date.self, forKey: .createdAt)
         self.lastModified = try container.decodeIfPresent(Date.self, forKey: .lastModified)
+        self.lastUserInputAt = try container.decodeIfPresent(Date.self, forKey: .lastUserInputAt)
+        self.lastUserViewDate = try container.decodeIfPresent(Date.self, forKey: .lastUserViewDate)
         let decodedSideQuestion = try container.decodeIfPresent(Bool.self, forKey: .isSideQuestion) ?? false
         self.isSubagent = try container.decodeIfPresent(Bool.self, forKey: .isSubagent) ?? false
         self.isUnread = decodedSideQuestion ? false : (try container.decodeIfPresent(Bool.self, forKey: .isUnread) ?? false)
@@ -433,6 +455,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         self.actionKind = try container.decodeIfPresent(String.self, forKey: .actionKind)
         let decodedQueuedCount = try container.decodeIfPresent(Int.self, forKey: .queuedCount) ?? 0
         self.queuedCount = decodedQueuedCount
+        self.scheduledCount = try container.decodeIfPresent(Int.self, forKey: .scheduledCount) ?? 0
+        self.scheduledNextAtMs = try container.decodeIfPresent(Int64.self, forKey: .scheduledNextAtMs)
+        self.scheduledErrorCount = try container.decodeIfPresent(Int.self, forKey: .scheduledErrorCount) ?? 0
+        self.scheduledErrorKind = try container.decodeIfPresent(String.self, forKey: .scheduledErrorKind)
+        self.scheduledErrorMessage = try container.decodeIfPresent(String.self, forKey: .scheduledErrorMessage)
         let decodedActiveTier = try container.decodeIfPresent(Int.self, forKey: .activeTier) ?? -1
         self.activeTier = (decodedSideQuestion && decodedActiveTier == 3)
             ? (decodedQueuedCount > 0 ? 4 : -1)
@@ -456,6 +483,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         if isCloud { try container.encode(isCloud, forKey: .isCloud) }
         try container.encodeIfPresent(createdAt, forKey: .createdAt)
         try container.encodeIfPresent(lastModified, forKey: .lastModified)
+        try container.encodeIfPresent(lastUserInputAt, forKey: .lastUserInputAt)
+        try container.encodeIfPresent(lastUserViewDate, forKey: .lastUserViewDate)
         try container.encode(isSubagent, forKey: .isSubagent)
         try container.encode(isUnread, forKey: .isUnread)
         try container.encodeIfPresent(draftProject, forKey: .draftProject)
@@ -482,6 +511,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         if proceedDismissed { try container.encode(proceedDismissed, forKey: .proceedDismissed) }
         try container.encodeIfPresent(actionKind, forKey: .actionKind)
         if queuedCount > 0 { try container.encode(queuedCount, forKey: .queuedCount) }
+        if scheduledCount > 0 { try container.encode(scheduledCount, forKey: .scheduledCount) }
+        try container.encodeIfPresent(scheduledNextAtMs, forKey: .scheduledNextAtMs)
+        if scheduledErrorCount > 0 { try container.encode(scheduledErrorCount, forKey: .scheduledErrorCount) }
+        try container.encodeIfPresent(scheduledErrorKind, forKey: .scheduledErrorKind)
+        try container.encodeIfPresent(scheduledErrorMessage, forKey: .scheduledErrorMessage)
         if activeTier >= 0 { try container.encode(activeTier, forKey: .activeTier) }
     }
     
@@ -523,6 +557,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             isCloud: self.isCloud,
             createdAt: self.createdAt,
             lastModified: self.lastModified,
+            lastUserInputAt: self.lastUserInputAt,
+            lastUserViewDate: self.lastUserViewDate,
             isSubagent: self.isSubagent,
             isUnread: self.isUnread,
             draftProject: self.draftProject,
@@ -549,6 +585,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             proceedDismissed: self.proceedDismissed,
             actionKind: self.actionKind,
             queuedCount: self.queuedCount,
+            scheduledCount: self.scheduledCount,
+            scheduledNextAtMs: self.scheduledNextAtMs,
+            scheduledErrorCount: self.scheduledErrorCount,
+            scheduledErrorKind: self.scheduledErrorKind,
+            scheduledErrorMessage: self.scheduledErrorMessage,
             activeTier: self.activeTier,
             repoName: self.repoName,
             environmentKind: self.environmentKind,
@@ -570,6 +611,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             isCloud: self.isCloud,
             createdAt: self.createdAt,
             lastModified: self.lastModified,
+            lastUserInputAt: self.lastUserInputAt,
+            lastUserViewDate: self.lastUserViewDate,
             isSubagent: self.isSubagent,
             isUnread: self.isUnread,
             draftProject: self.draftProject,
@@ -596,6 +639,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             proceedDismissed: self.proceedDismissed,
             actionKind: self.actionKind,
             queuedCount: self.queuedCount,
+            scheduledCount: self.scheduledCount,
+            scheduledNextAtMs: self.scheduledNextAtMs,
+            scheduledErrorCount: self.scheduledErrorCount,
+            scheduledErrorKind: self.scheduledErrorKind,
+            scheduledErrorMessage: self.scheduledErrorMessage,
             activeTier: self.activeTier,
             repoName: self.repoName,
             environmentKind: self.environmentKind,
@@ -618,6 +666,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             isCloud: self.isCloud,
             createdAt: self.createdAt,
             lastModified: self.lastModified,
+            lastUserInputAt: self.lastUserInputAt,
+            lastUserViewDate: self.lastUserViewDate,
             isSubagent: self.isSubagent,
             isUnread: effectiveArchived ? false : self.isUnread,
             draftProject: self.draftProject,
@@ -644,6 +694,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             proceedDismissed: self.proceedDismissed,
             actionKind: self.actionKind,
             queuedCount: self.queuedCount,
+            scheduledCount: self.scheduledCount,
+            scheduledNextAtMs: self.scheduledNextAtMs,
+            scheduledErrorCount: self.scheduledErrorCount,
+            scheduledErrorKind: self.scheduledErrorKind,
+            scheduledErrorMessage: self.scheduledErrorMessage,
             activeTier: self.activeTier,
             repoName: self.repoName,
             environmentKind: self.environmentKind,
@@ -665,6 +720,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             isCloud: self.isCloud,
             createdAt: self.createdAt,
             lastModified: self.lastModified,
+            lastUserInputAt: self.lastUserInputAt,
+            lastUserViewDate: self.lastUserViewDate,
             isSubagent: self.isSubagent,
             isUnread: (self.isSideQuestion || self.isArchived || self.isWorking || self.status.needsAction || self.status.isError) ? false : unread,
             draftProject: self.draftProject,
@@ -691,6 +748,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             proceedDismissed: self.proceedDismissed,
             actionKind: self.actionKind,
             queuedCount: self.queuedCount,
+            scheduledCount: self.scheduledCount,
+            scheduledNextAtMs: self.scheduledNextAtMs,
+            scheduledErrorCount: self.scheduledErrorCount,
+            scheduledErrorKind: self.scheduledErrorKind,
+            scheduledErrorMessage: self.scheduledErrorMessage,
             activeTier: self.activeTier,
             repoName: self.repoName,
             environmentKind: self.environmentKind,
@@ -712,6 +774,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             isCloud: self.isCloud,
             createdAt: self.createdAt,
             lastModified: self.lastModified,
+            lastUserInputAt: self.lastUserInputAt,
+            lastUserViewDate: self.lastUserViewDate,
             isSubagent: self.isSubagent,
             isUnread: self.isUnread,
             draftProject: self.draftProject,
@@ -738,6 +802,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             proceedDismissed: self.proceedDismissed,
             actionKind: self.actionKind,
             queuedCount: self.queuedCount,
+            scheduledCount: self.scheduledCount,
+            scheduledNextAtMs: self.scheduledNextAtMs,
+            scheduledErrorCount: self.scheduledErrorCount,
+            scheduledErrorKind: self.scheduledErrorKind,
+            scheduledErrorMessage: self.scheduledErrorMessage,
             activeTier: self.activeTier,
             repoName: self.repoName,
             environmentKind: self.environmentKind,
@@ -759,6 +828,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             isCloud: self.isCloud,
             createdAt: self.createdAt,
             lastModified: self.lastModified,
+            lastUserInputAt: self.lastUserInputAt,
+            lastUserViewDate: self.lastUserViewDate,
             isSubagent: self.isSubagent,
             isUnread: self.isUnread,
             draftProject: self.draftProject,
@@ -785,6 +856,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
             proceedDismissed: self.proceedDismissed,
             actionKind: self.actionKind,
             queuedCount: self.queuedCount,
+            scheduledCount: self.scheduledCount,
+            scheduledNextAtMs: self.scheduledNextAtMs,
+            scheduledErrorCount: self.scheduledErrorCount,
+            scheduledErrorKind: self.scheduledErrorKind,
+            scheduledErrorMessage: self.scheduledErrorMessage,
             activeTier: self.activeTier,
             repoName: self.repoName,
             environmentKind: self.environmentKind,
@@ -967,6 +1043,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         }
         self.actionKind = (self.status == .action) ? summary.actionKind : nil
         self.queuedCount = max(0, summary.queuedCount ?? 0)
+        self.scheduledCount = max(0, summary.scheduledCount ?? 0)
+        self.scheduledNextAtMs = summary.scheduledNextAtMs
+        self.scheduledErrorCount = max(0, summary.scheduledErrorCount ?? 0)
+        self.scheduledErrorKind = summary.scheduledErrorKind
+        self.scheduledErrorMessage = summary.scheduledErrorMessage
         
         self.stepCount = summary.stepCount ?? 0
         
@@ -998,6 +1079,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         } else {
             self.lastModified = nil
         }
+        if let promptStr = summary.lastUserInputTime, !promptStr.isEmpty {
+            self.lastUserInputAt = Self.ISO8601Parser.shared.parse(promptStr)
+        } else {
+            self.lastUserInputAt = nil
+        }
         let rawCreated = summary.createdTime ?? summary.trajectoryMetadata?.createdAt
         if let createdStr = rawCreated, !createdStr.isEmpty {
             self.createdAt = Self.ISO8601Parser.shared.parse(createdStr)
@@ -1010,6 +1096,12 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         let isSideQ = summary.isSideQuestion == true
         let effectiveArchived = isSideQ ? false : (summary.annotations?.archived == true)
         
+        let parsedServerViewDate: Date? = {
+            guard let uvStr = summary.annotations?.lastUserViewTime, !uvStr.isEmpty else { return nil }
+            return Self.ISO8601Parser.shared.parse(uvStr)
+        }()
+        self.lastUserViewDate = parsedServerViewDate
+
         // Canonical unread calculation (aligned with Go gateway + 14-day cold-start window):
         // Side questions never display unread state (aligned with Antigravity Desktop semantics).
         let isWorkingNow = self.status.isRunning || self.hasRunningTasks || self.hasRunningSubagents || self.swarmWorkingCount > 0
@@ -1031,11 +1123,7 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
                     unread = serverUnread
                 }
             } else if let modDate = self.lastModified {
-                var serverViewDate: Date? = nil
-                if let uvStr = summary.annotations?.lastUserViewTime {
-                    serverViewDate = Self.ISO8601Parser.shared.parse(uvStr)
-                }
-                let effectiveDate = [serverViewDate, localViewDate].compactMap { $0 }.max()
+                let effectiveDate = [parsedServerViewDate, localViewDate].compactMap { $0 }.max()
                 if let eff = effectiveDate {
                     unread = modDate > eff
                 } else if self.stepCount > 0 {
@@ -1093,6 +1181,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         isCloud: Bool = false,
         createdAt: Date? = nil,
         lastModified: Date? = Date(),
+        lastUserInputAt: Date? = nil,
+        lastUserViewDate: Date? = nil,
         isSubagent: Bool = false,
         isUnread: Bool = false,
         draftProject: ProjectItem? = nil,
@@ -1119,6 +1209,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         proceedDismissed: Bool = false,
         actionKind: String? = nil,
         queuedCount: Int = 0,
+        scheduledCount: Int = 0,
+        scheduledNextAtMs: Int64? = nil,
+        scheduledErrorCount: Int = 0,
+        scheduledErrorKind: String? = nil,
+        scheduledErrorMessage: String? = nil,
         activeTier: Int = -1,
         repoName: String? = nil,
         environmentKind: String? = nil,
@@ -1136,6 +1231,8 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         self.isCloud = isCloud || (draftProject?.isCloud == true)
         self.createdAt = createdAt
         self.lastModified = lastModified
+        self.lastUserInputAt = lastUserInputAt
+        self.lastUserViewDate = lastUserViewDate
         self.isSubagent = isSubagent
         self.isUnread = isSideQuestion ? false : isUnread
         self.draftProject = draftProject
@@ -1162,6 +1259,11 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         self.proceedDismissed = proceedDismissed
         self.actionKind = actionKind
         self.queuedCount = queuedCount
+        self.scheduledCount = scheduledCount
+        self.scheduledNextAtMs = scheduledNextAtMs
+        self.scheduledErrorCount = scheduledErrorCount
+        self.scheduledErrorKind = scheduledErrorKind
+        self.scheduledErrorMessage = scheduledErrorMessage
         self.activeTier = (isSideQuestion && activeTier == 3)
             ? (queuedCount > 0 ? 4 : -1)
             : activeTier
@@ -1181,6 +1283,12 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         return lastModified ?? createdAt ?? .distantPast
     }
 
+    /// Authoritative server-side last user prompt timestamp matching Desktop/Web `Last Prompt` (`lastUserInputTime ?? lastModifiedTime ?? createdTime`).
+    public var serverLastUserInputAt: Date {
+        if isDraft { return effectiveLastModified }
+        return lastUserInputAt ?? lastModified ?? createdAt ?? .distantPast
+    }
+
     /// Authoritative server-side creation timestamp matching Desktop/Web `creationTime(summary)`.
     public var serverCreatedAt: Date {
         if isDraft { return effectiveCreatedAt }
@@ -1191,6 +1299,7 @@ public struct ConversationItem: Identifiable, Hashable, Sendable, Codable {
         guard let previous else { return self }
         var updated = self
         updated.createdAt = createdAt ?? previous.createdAt
+        updated.lastUserInputAt = lastUserInputAt ?? previous.lastUserInputAt
         updated.projectID = projectID ?? previous.projectID
         updated.workspaceURI = workspaceURI ?? previous.workspaceURI
         updated.repoName = repoName ?? previous.repoName

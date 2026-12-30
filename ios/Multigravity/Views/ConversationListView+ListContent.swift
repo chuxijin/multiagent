@@ -5,6 +5,78 @@ import SwiftUI
 
 
 extension ConversationListView {
+    var demoModeRibbonRow: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "play.circle.fill")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.indigo)
+
+            Text(String(localized: "离线演示模式 · 本地示例数据"))
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundColor(.primary.opacity(0.88))
+                .lineLimit(1)
+                .minimumScaleFactor(0.82)
+
+            Spacer(minLength: 4)
+
+            Menu {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showQRScanner = true
+                } label: {
+                    Label(String(localized: "扫描电脑端配对二维码"), systemImage: "qrcode.viewfinder")
+                }
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showDemoDesktopSetupSheet = true
+                } label: {
+                    Label(String(localized: "查看电脑端安装指引"), systemImage: "desktopcomputer")
+                }
+
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showManualInput = true
+                } label: {
+                    Label(String(localized: "粘贴配对链接或手动输入"), systemImage: "link")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showExitDemoAlert = true
+                } label: {
+                    Label(String(localized: "退出演示模式"), systemImage: "rectangle.portrait.and.arrow.right")
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text(String(localized: "连接电脑"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.right")
+                        .flipsForRightToLeftLayoutDirection(true)
+                        .font(.system(size: 9.5, weight: .bold))
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .foregroundColor(.indigo)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(Capsule().fill(Color.indigo.opacity(0.14)))
+            }
+            .buttonStyle(.borderless)
+            .layoutPriority(1)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(Color(uiColor: .secondarySystemBackground))
+        .clipShape(Capsule())
+        .overlay(
+            Capsule()
+                .stroke(Color.indigo.opacity(0.28), lineWidth: 0.8)
+        )
+    }
+
     var globalBackgroundTasksCapsule: some View {
         let count = viewModel.globalBackgroundTasks.count
         let daemonCount = viewModel.globalBackgroundTasks.filter(\.isDaemon).count
@@ -134,21 +206,15 @@ extension ConversationListView {
 
                 Divider()
                 Section(String(localized: "会话排序")) {
-                    Button {
-                        selectConversationSortOrder(.recent)
-                    } label: {
-                        Label(
-                            String(localized: "最近活跃"),
-                            systemImage: settings.conversationSortOrder == .recent ? "checkmark" : "clock"
-                        )
-                    }
-                    Button {
-                        selectConversationSortOrder(.created)
-                    } label: {
-                        Label(
-                            String(localized: "创建时间"),
-                            systemImage: settings.conversationSortOrder == .created ? "checkmark" : "calendar"
-                        )
+                    ForEach(AppSettings.ConversationSortOrder.allCases) { sortMode in
+                        Button {
+                            selectConversationSortOrder(sortMode)
+                        } label: {
+                            Label(
+                                sortMode.displayName,
+                                systemImage: settings.conversationSortOrder == sortMode ? "checkmark" : sortMode.iconName
+                            )
+                        }
                     }
                 }
             } label: {
@@ -212,7 +278,7 @@ extension ConversationListView {
     }
 
     var resolvedHomeLargeTitle: String {
-        guard settings.showActiveHostAsHomeTitle, shouldUseCollapsedHostHeader else {
+        guard settings.showActiveHostAsHomeTitle, settings.isPaired, !settings.isDemoMode else {
             return "Multigravity"
         }
         let hostName = gatewayStore.activeProfile?.resolvedDisplayName
@@ -224,7 +290,7 @@ extension ConversationListView {
         let isMultiHost = shouldUseCollapsedHostHeader
         let titleText = isMultiHost
             ? (gatewayStore.activeProfile?.resolvedDisplayName ?? "Multigravity")
-            : "Multigravity"
+            : resolvedHomeLargeTitle
         let hasPendingAction = isMultiHost && gatewayStore.hasInactivePendingAction
         return CollapsedNavigationTitleView(
             navTitleState: navTitleState,
@@ -320,6 +386,7 @@ extension ConversationListView {
         let showStatusFilter = settings.showHomeStatusFilterBar
         let showPinnedWorkbenchChrome = isQueryEmpty && (!viewModel.conversations.isEmpty || viewModel.selectedWorkspaceFilter == .archived) && (showWorkbenchToolbar || showStatusFilter)
         let embedsBackgroundTasksInToolbar = showPinnedWorkbenchChrome && showWorkbenchToolbar
+        let hasDemoRibbon = settings.isDemoMode
         let hasQuotaBar = viewModel.quotaResponse?.currentAccount?.resolvedQuotaDisplay(preferred: settings.selectedQuotaBucket) != nil
         let hasSyncWarning = !(viewModel.syncWarningMessage ?? "").isEmpty
         let activeWorkspaceFilter = viewModel.selectedWorkspaceFilter
@@ -328,7 +395,8 @@ extension ConversationListView {
         // triggers at the exact edge where the workbench chrome reaches the collapsed nav bar
         // (after the Quota bar and any top notices above it have scrolled smoothly out of view).
         let workbenchChromeRowIndex: Int? = showPinnedWorkbenchChrome
-            ? (hasQuotaBar ? 1 : 0)
+            ? (hasDemoRibbon ? 1 : 0)
+                + (hasQuotaBar ? 1 : 0)
                 + (hasSyncWarning ? 1 : 0)
                 + (activeWorkspaceFilter != nil ? 1 : 0)
                 + (hasHiddenPendingApproval ? 1 : 0)
@@ -344,6 +412,13 @@ extension ConversationListView {
             // during pull-to-refresh, so any top `safeAreaInset` / `safeAreaBar` stays fixed while the
             // large title slides behind/below it and slices the vertical scroll indicator in half.
             Section {
+                if hasDemoRibbon {
+                    demoModeRibbonRow
+                        .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
+
                 if hasQuotaBar {
                     QuotaStatusBarView(account: viewModel.quotaResponse?.currentAccount, linkMonitor: viewModel.linkMonitor) {
                         showAccountQuota = true
@@ -351,7 +426,7 @@ extension ConversationListView {
                     .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .contextMenu {
-                        quotaBarQuickFilterContextMenu()
+                        quotaBarQuickSettingsContextMenu()
                     }
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
                     .listRowSeparator(.hidden)
@@ -751,7 +826,11 @@ extension ConversationListView {
                         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                             Button {
                                 UserDefaults.standard.set(true, forKey: "has_seen_swipe_gesture_hint")
-                                presentRowConfirmation(.delete(item), delay: 0.12)
+                                let impact = viewModel.deleteCascadeImpact(for: item)
+                                presentRowConfirmation(
+                                    .delete(item, sideBranchCount: impact.totalCount, runningSideBranchCount: impact.runningCount),
+                                    delay: 0.12
+                                )
                             } label: {
                                 Image(uiImage: Self.trashActionImage)
                             }
@@ -978,8 +1057,50 @@ extension ConversationListView {
         }
     }
 
+    var hasActiveHomeQuickViewOption: Bool {
+        settings.conversationGroupBy != .none
+            || settings.showHomeStatusFilterBar
+            || settings.showConversationBranchBadge
+            || settings.showFloatingQuickNewChatButton
+    }
+
+    var homeQuickViewMenuToolbarButton: some View {
+        // Use a semantic `Label` so iOS 26/27 bridges the bottom-bar `Menu` to a native
+        // `_UIButtonBarButton` covering the full 48×48 Liquid Glass circle (a styled bare `Image`
+        // falls back to a custom `HostingUIButton` at ~28.7×36pt, leaving dead rings around edges).
+        // `.menuOrder(.fixed)` keeps top-to-bottom order even when opening upward from `.bottomBar`.
+        Menu {
+            homeQuickViewMenuContent()
+        } label: {
+            Label(String(localized: "列表展示"), systemImage: "line.3.horizontal.decrease")
+                .labelStyle(.iconOnly)
+        }
+        .tint(hasActiveHomeQuickViewOption ? Color.indigo : Color.primary)
+        .menuOrder(.fixed)
+        .accessibilityLabel(String(localized: "列表展示"))
+        .accessibilityIdentifier("mgy.homeQuickViewMenuButton")
+    }
+
+    var homeQuickViewMenuSplitCircleButton: some View {
+        Menu {
+            homeQuickViewMenuContent()
+        } label: {
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(hasActiveHomeQuickViewOption ? Color.indigo : Color.primary)
+                .frame(width: 48, height: 48)
+                .contentShape(Circle())
+        }
+        .menuOrder(.fixed)
+        .buttonStyle(.plain)
+        .contentShape(Circle())
+        .mgyGlassCircle()
+        .accessibilityLabel(String(localized: "列表展示"))
+        .accessibilityIdentifier("mgy.homeQuickViewMenuButton")
+    }
+
     @ViewBuilder
-    func quotaBarQuickFilterContextMenu() -> some View {
+    func homeQuickViewMenuContent() -> some View {
         let currentGroupBy = settings.conversationGroupBy
         let isGrouped = currentGroupBy != .none
         let preferredGroupBy = isGrouped ? currentGroupBy : settings.lastActiveConversationGroupBy
@@ -987,6 +1108,7 @@ extension ConversationListView {
         Toggle(isOn: Binding(
             get: { settings.conversationGroupBy != .none },
             set: { newValue in
+                dismissHomeDiscoveryTooltips()
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 conversationDragState.reset()
                 if newValue, let active = viewModel.selectedWorkspaceFilter, !active.isArchived {
@@ -1006,6 +1128,7 @@ extension ConversationListView {
         Toggle(isOn: Binding(
             get: { settings.showHomeStatusFilterBar },
             set: { newValue in
+                dismissHomeDiscoveryTooltips()
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.snappy(duration: 0.24, extraBounce: 0)) {
                     settings.showHomeStatusFilterBar = newValue
@@ -1021,6 +1144,7 @@ extension ConversationListView {
         Toggle(isOn: Binding(
             get: { settings.showConversationBranchBadge },
             set: { newValue in
+                dismissHomeDiscoveryTooltips()
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
                     settings.showConversationBranchBadge = newValue
@@ -1030,6 +1154,89 @@ extension ConversationListView {
             Label(
                 String(localized: "分支标签"),
                 systemImage: "arrow.triangle.branch"
+            )
+        }
+
+        Toggle(isOn: Binding(
+            get: { settings.cardIconWorkspaceFilterEnabled },
+            set: { newValue in
+                dismissHomeDiscoveryTooltips()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                    settings.cardIconWorkspaceFilterEnabled = newValue
+                }
+            }
+        )) {
+            Label(
+                String(localized: "项目聚合"),
+                systemImage: "folder.badge.gearshape"
+            )
+        }
+
+        Divider()
+
+        Toggle(isOn: Binding(
+            get: { settings.showFloatingQuickNewChatButton },
+            set: { newValue in
+                dismissHomeDiscoveryTooltips()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    settings.showFloatingQuickNewChatButton = newValue
+                }
+            }
+        )) {
+            Label(
+                String(localized: "快捷新建按钮"),
+                systemImage: "plus.circle"
+            )
+        }
+
+        Divider()
+
+        Button {
+            dismissHomeDiscoveryTooltips()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showArchivedModalSheet = true
+        } label: {
+            let archivedCount = viewModel.archivedCount
+            let archivedTitle = archivedCount > 0
+                ? "\(String(localized: "已归档")) (\(archivedCount))"
+                : String(localized: "已归档")
+            Label(archivedTitle, systemImage: "archivebox")
+        }
+    }
+
+    @ViewBuilder
+    func quotaBarQuickSettingsContextMenu() -> some View {
+        Toggle(isOn: Binding(
+            get: { settings.showActiveHostAsHomeTitle },
+            set: { newValue in
+                dismissHomeDiscoveryTooltips()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                    settings.showActiveHostAsHomeTitle = newValue
+                }
+            }
+        )) {
+            Label(
+                String(localized: "首页大标题显示当前主机名"),
+                systemImage: "rectangle.topthird.inset.filled"
+            )
+        }
+
+        Toggle(isOn: Binding(
+            get: { settings.weeklyPaceCursorEnabled },
+            set: { newValue in
+                dismissHomeDiscoveryTooltips()
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                withAnimation(.snappy(duration: 0.22, extraBounce: 0)) {
+                    settings.weeklyPaceCursorEnabled = newValue
+                }
+            }
+        )) {
+            Label(
+                String(localized: "配额条匀速刻度针"),
+                systemImage: "gauge.with.needle"
             )
         }
     }
@@ -1098,8 +1305,11 @@ extension ConversationListView {
                 viewModel.toggleArchive(item: target)
             },
             onDelete: { target in
-                if lastReturnedConversationID == target.id { lastReturnedConversationID = nil }
-                if navigationPath.last?.id == target.id {
+                let removedIds = Set([target.id] + viewModel.deleteCascadeImpact(for: target).descendantIds)
+                if let returnedId = lastReturnedConversationID, removedIds.contains(returnedId) {
+                    lastReturnedConversationID = nil
+                }
+                if let activeId = navigationPath.last?.id, removedIds.contains(activeId) {
                     suppressNextReturnedHighlight = true
                     clearNavigationPathSafely()
                 }
@@ -1268,6 +1478,7 @@ extension ConversationListView {
     @ViewBuilder
     func groupingDisplayMenuContent() -> some View {
         let currentGroupBy = settings.conversationGroupBy
+        let currentSortOrder = settings.conversationSortOrder
         let isCreation = settings.conversationListOrder == .creationTime
         let isArchivedOnly = viewModel.selectedWorkspaceFilter == .archived
 
@@ -1298,39 +1509,32 @@ extension ConversationListView {
         }
 
         Menu {
-            Button {
-                guard settings.conversationListOrder != .creationTime else { return }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.snappy(duration: 0.26, extraBounce: 0)) {
-                    settings.conversationListOrder = .creationTime
+            ForEach(AppSettings.ConversationSortOrder.allCases) { sortMode in
+                Button {
+                    guard settings.conversationSortOrder != sortMode else { return }
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    withAnimation(.snappy(duration: 0.26, extraBounce: 0)) {
+                        settings.conversationSortOrder = sortMode
+                    }
+                    viewModel.handleLocalOrderModeChanged()
+                } label: {
+                    Label(
+                        sortMode.displayName,
+                        systemImage: currentSortOrder == sortMode ? "checkmark" : sortMode.iconName
+                    )
                 }
-                viewModel.handleLocalOrderModeChanged()
-            } label: {
-                Label(
-                    String(localized: "手动排序（创建时间）"),
-                    systemImage: isCreation ? "checkmark" : "arrow.up.arrow.down"
-                )
-            }
-
-            Button {
-                guard settings.conversationListOrder != .recentActivity else { return }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                withAnimation(.snappy(duration: 0.26, extraBounce: 0)) {
-                    settings.conversationListOrder = .recentActivity
-                }
-                viewModel.handleLocalOrderModeChanged()
-            } label: {
-                Label(
-                    String(localized: "最近活动"),
-                    systemImage: !isCreation ? "checkmark" : "clock.arrow.circlepath"
-                )
             }
         } label: {
+            let sortLabel: String = {
+                switch currentSortOrder {
+                case .recent: return String(localized: "排序方式：最近更新")
+                case .lastPrompt: return String(localized: "排序方式：最近提问")
+                case .created: return String(localized: "排序方式：手动排序")
+                }
+            }()
             Label(
-                isCreation
-                    ? String(localized: "排序方式：手动排序")
-                    : String(localized: "排序方式：最近活动"),
-                systemImage: isCreation ? "arrow.up.arrow.down" : "clock.arrow.circlepath"
+                sortLabel,
+                systemImage: currentSortOrder.iconName
             )
         }
 
@@ -1383,6 +1587,9 @@ extension ConversationListView {
     }
 
     func sectionHeaderIconName(for section: ConversationListViewModel.WorkspaceSection) -> String {
+        if section.isPinnedSection {
+            return "pin.fill"
+        }
         if section.groupBy == .project {
             return section.isPureChat ? "bubble.left.and.bubble.right.fill" : "folder.fill"
         }
@@ -1390,6 +1597,9 @@ extension ConversationListView {
     }
 
     func sectionHeaderIconColor(for section: ConversationListViewModel.WorkspaceSection) -> Color {
+        if section.isPinnedSection {
+            return .orange
+        }
         switch section.groupBy {
         case .project:
             return section.isPinned ? .orange : .indigo
@@ -1417,8 +1627,13 @@ extension ConversationListView {
         let isGrouped = viewModel.isGroupedByWorkspace
         let groupBy = settings.conversationGroupBy
         let allCollapsed = isGrouped && viewModel.areAllFoldersCollapsed(in: sections)
-        let isCreation = settings.conversationListOrder == .creationTime
-        let countSummary = groupCountSummaryText(count: sections.count, groupBy: groupBy)
+        let sortShortLabel = settings.conversationSortOrder.shortDisplayName
+        let projectDisplayCount = groupBy == .project
+            ? sections.filter { !$0.isPinnedSection }.count
+            : sections.count
+        let countSummary: String = (groupBy == .project && projectDisplayCount == 0 && sections.first?.isPinnedSection == true)
+            ? String(localized: "已固定")
+            : groupCountSummaryText(count: projectDisplayCount, groupBy: groupBy)
 
         let leadingControl = Group {
             if isGrouped && sections.count > 1 {
@@ -1503,7 +1718,7 @@ extension ConversationListView {
                 HStack(spacing: compact ? 3.5 : 4) {
                     Image(systemName: groupBy.iconName)
                         .font(.system(size: 10, weight: .semibold))
-                    Text("\(groupBy.displayName) · \(isCreation ? String(localized: "手动") : String(localized: "最近"))")
+                    Text("\(groupBy.displayName) · \(sortShortLabel)")
                         .font(.system(size: compact ? 11 : 11.5, weight: .semibold))
                         .lineLimit(1)
                     Image(systemName: "chevron.down")

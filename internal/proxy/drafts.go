@@ -3,6 +3,7 @@ package proxy
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -873,105 +874,579 @@ func utf8Prefix(s string, maxBytes int) string {
 	return s[:cut]
 }
 
-func extractTextAndIDsFromJSONPayload(payload []byte) (string, bool) {
-	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return "", false
+func normalizeDraftMatchSpaces(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(s, "\r\n", "\n")), " ")
+}
+
+func extractSendItemFragment(im map[string]interface{}) (token string, plainText string, slashName string) {
+	if im == nil {
+		return "", "", ""
 	}
-	var m map[string]interface{}
-	if err := json.Unmarshal(trimmed, &m); err != nil {
-		return "", false
+	if t, ok := im["text"].(string); ok && t != "" {
+		plainText = t
 	}
-	// Support both direct ConnectRPC JSON body and Desktop /connect-websocket JSON envelope {"payload": {...}}.
-	target := m
-	if nested, ok := m["payload"].(map[string]interface{}); ok {
-		target = nested
+	itemObj, ok := im["item"].(map[string]interface{})
+	if !ok || itemObj == nil {
+		return "", plainText, ""
 	}
-	hasStructured := false
-	for _, k := range []string{"text", "items", "attachments", "mediaAttachmentIds", "media"} {
-		if _, exists := target[k]; exists {
-			hasStructured = true
+	if sc := pickChildMap(itemObj, "slashCommand", "slash_command"); sc != nil {
+		info := pickChildMap(sc, "info")
+		name := firstNonEmptyString(info, "name")
+		if name == "" {
+			name = firstNonEmptyString(sc, "name")
+		}
+		if name != "" {
+			name = strings.TrimLeft(name, "/")
+			slashName = strings.ToLower(name)
+			token = "/" + name
+			return token, plainText, slashName
+		}
+	}
+	lbl, trig := extractContextScopeItemLabel(itemObj)
+	lbl = strings.Join(strings.Fields(strings.ReplaceAll(lbl, "\r", " ")), " ")
+	if lbl != "" {
+		if trig == "" {
+			trig = "@"
+		}
+		if strings.HasPrefix(lbl, trig) || strings.HasPrefix(lbl, "@") || strings.HasPrefix(lbl, "/") {
+			token = lbl
+		} else {
+			token = trig + lbl
+		}
+	}
+	return token, plainText, slashName
+}
+
+func joinOrderedItemFragments(parts []string) string {
+	var b strings.Builder
+	for _, raw := range parts {
+		if raw == "" {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString(raw)
+			continue
+		}
+		prev := b.String()
+		prevLast := prev[len(prev)-1]
+		curFirst := raw[0]
+		prevIsSpace := prevLast == ' ' || prevLast == '\t' || prevLast == '\n' || prevLast == '\r'
+		curIsSpace := curFirst == ' ' || curFirst == '\t' || curFirst == '\n' || curFirst == '\r'
+		if !prevIsSpace && !curIsSpace {
+			b.WriteByte(' ')
+		}
+		b.WriteString(raw)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+type sendPayloadFragments struct {
+	isJSON            bool
+	combinedText      string
+	reconstructedText string
+	normReconstructed string
+	normPlainText     string
+	slashNames        map[string]struct{}
+	rawScannedSlash   map[string]struct{}
+	rawScannedText    string
+}
+
+func (f *sendPayloadFragments) hasSlash(cmd string) bool {
+	low := strings.ToLower(strings.TrimSpace(cmd))
+	if low == "" {
+		return false
+	}
+	if _, ok := f.slashNames[low]; ok {
+		return true
+	}
+	if _, ok := f.rawScannedSlash[low]; ok {
+		return true
+	}
+	return false
+}
+
+// extractRawSlashAndTextHints provides truncated-JSON / binary-tolerant extraction for
+// oversized SendUserCascadeMessage frames (e.g. >256 KB with inline images or huge skill prompts).
+func extractRawSlashAndTextHints(payload []byte) (slashNames map[string]struct{}, normText string) {
+	slashNames = make(map[string]struct{})
+	for _, marker := range [][]byte{[]byte(`"slashCommand"`), []byte(`"slash_command"`)} {
+		offset := 0
+		for offset < len(payload) {
+			rel := bytes.Index(payload[offset:], marker)
+			if rel < 0 {
+				break
+			}
+			pos := offset + rel + len(marker)
+			winEnd := pos + 2048
+			if winEnd > len(payload) {
+				winEnd = len(payload)
+			}
+			if name := extractJSONStringField(payload[pos:winEnd], "name"); name != "" {
+				slashNames[strings.ToLower(strings.TrimLeft(name, "/"))] = struct{}{}
+			}
+			offset = pos
+		}
+	}
+	// Scan standalone "text":"..." fields (avoiding keys like "modelFacingText") after "items" if present.
+	scan := payload
+	if idx := bytes.Index(payload, []byte(`"items"`)); idx >= 0 {
+		scan = payload[idx:]
+	}
+	var textParts []string
+	needle := []byte(`"text"`)
+	offset := 0
+	for offset < len(scan) && len(textParts) < 32 {
+		rel := bytes.Index(scan[offset:], needle)
+		if rel < 0 {
 			break
 		}
+		keyStart := offset + rel
+		// Ensure keyStart is not inside a longer identifier.
+		if keyStart > 0 && isWordASCII(scan[keyStart-1]) {
+			offset = keyStart + len(needle)
+			continue
+		}
+		pos := keyStart + len(needle)
+		for pos < len(scan) && (scan[pos] == ' ' || scan[pos] == '\t' || scan[pos] == '\r' || scan[pos] == '\n') {
+			pos++
+		}
+		if pos >= len(scan) || scan[pos] != ':' {
+			offset = keyStart + len(needle)
+			continue
+		}
+		pos++
+		for pos < len(scan) && (scan[pos] == ' ' || scan[pos] == '\t' || scan[pos] == '\r' || scan[pos] == '\n') {
+			pos++
+		}
+		if pos >= len(scan) || scan[pos] != '"' {
+			offset = pos
+			continue
+		}
+		// Decode JSON string literal cleanly up to 512 bytes.
+		end := pos + 1
+		escaped := false
+		maxEnd := pos + 512
+		if maxEnd > len(scan) {
+			maxEnd = len(scan)
+		}
+		for end < maxEnd {
+			ch := scan[end]
+			if escaped {
+				escaped = false
+				end++
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				end++
+				continue
+			}
+			if ch == '"' {
+				var decoded string
+				if err := json.Unmarshal(scan[pos:end+1], &decoded); err == nil {
+					if strings.TrimSpace(decoded) != "" {
+						textParts = append(textParts, decoded)
+					}
+				}
+				break
+			}
+			end++
+		}
+		offset = end + 1
 	}
-	if !hasStructured {
+	return slashNames, normalizeDraftMatchSpaces(strings.Join(textParts, " "))
+}
+
+func extractSendPayloadFragments(payload []byte) sendPayloadFragments {
+	out := sendPayloadFragments{
+		slashNames: make(map[string]struct{}),
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 {
+		return out
+	}
+	if trimmed[0] == '{' {
+		var m map[string]interface{}
+		if err := json.Unmarshal(trimmed, &m); err == nil && m != nil {
+			// Support both direct ConnectRPC JSON body and Desktop /connect-websocket JSON envelope {"payload": {...}}.
+			target := m
+			if nested, ok := m["payload"].(map[string]interface{}); ok && len(nested) > 0 {
+				target = nested
+			} else if inner, ok := m["request"].(map[string]interface{}); ok && len(inner) > 0 {
+				target = inner
+			}
+			hasStructured := false
+			for _, k := range []string{"text", "items", "attachments", "mediaAttachmentIds", "media", "slashCommands", "contextItems"} {
+				if _, exists := target[k]; exists {
+					hasStructured = true
+					break
+				}
+			}
+			if hasStructured {
+				out.isJSON = true
+				var b strings.Builder
+				var orderedParts []string
+				var plainParts []string
+
+				if scList, ok := target["slashCommands"].([]interface{}); ok {
+					for _, rawSC := range scList {
+						if name, ok := rawSC.(string); ok {
+							clean := strings.TrimLeft(strings.TrimSpace(name), "/")
+							if clean != "" {
+								out.slashNames[strings.ToLower(clean)] = struct{}{}
+								orderedParts = append(orderedParts, "/"+clean)
+								b.WriteString("/" + clean)
+								b.WriteByte('\n')
+							}
+						}
+					}
+				}
+				topText, hasTopText := target["text"].(string)
+				if hasTopText && topText != "" {
+					b.WriteString(topText)
+					b.WriteByte('\n')
+				}
+				items, hasItems := target["items"].([]interface{})
+				if hasItems && len(items) > 0 {
+					for _, it := range items {
+						im, ok := it.(map[string]interface{})
+						if !ok {
+							continue
+						}
+						tok, txt, scName := extractSendItemFragment(im)
+						if scName != "" {
+							out.slashNames[scName] = struct{}{}
+						}
+						if tok != "" {
+							orderedParts = append(orderedParts, tok)
+							b.WriteString(tok)
+							b.WriteByte('\n')
+						}
+						if txt != "" {
+							orderedParts = append(orderedParts, txt)
+							plainParts = append(plainParts, txt)
+							b.WriteString(txt)
+							b.WriteByte('\n')
+						}
+					}
+				} else if hasTopText && topText != "" {
+					orderedParts = append(orderedParts, topText)
+					plainParts = append(plainParts, topText)
+				}
+				if atts, ok := target["attachments"].([]interface{}); ok {
+					for _, it := range atts {
+						switch v := it.(type) {
+						case string:
+							b.WriteString(v)
+							b.WriteByte('\n')
+						case map[string]interface{}:
+							if id, ok := v["id"].(string); ok {
+								b.WriteString(id)
+								b.WriteByte('\n')
+							}
+						}
+					}
+				}
+				if mids, ok := target["mediaAttachmentIds"].([]interface{}); ok {
+					for _, it := range mids {
+						if id, ok := it.(string); ok {
+							b.WriteString(id)
+							b.WriteByte('\n')
+						}
+					}
+				}
+				if media, ok := target["media"].([]interface{}); ok {
+					for _, it := range media {
+						if mm, ok := it.(map[string]interface{}); ok {
+							if id, ok := mm["attachmentId"].(string); ok && id != "" {
+								b.WriteString(id)
+								b.WriteByte('\n')
+							}
+						}
+					}
+				}
+				out.reconstructedText = joinOrderedItemFragments(orderedParts)
+				if out.reconstructedText != "" {
+					b.WriteString(out.reconstructedText)
+					b.WriteByte('\n')
+				}
+				out.combinedText = b.String()
+				out.normReconstructed = normalizeDraftMatchSpaces(out.reconstructedText)
+				out.normPlainText = normalizeDraftMatchSpaces(strings.Join(plainParts, " "))
+				return out
+			}
+		}
+	}
+	// Truncated JSON or binary fallback
+	out.rawScannedSlash, out.rawScannedText = extractRawSlashAndTextHints(payload)
+	return out
+}
+
+func extractTextAndIDsFromJSONPayload(payload []byte) (string, bool) {
+	frag := extractSendPayloadFragments(payload)
+	if !frag.isJSON {
 		return "", false
 	}
-	var b strings.Builder
-	if t, ok := target["text"].(string); ok && t != "" {
-		b.WriteString(t)
-		b.WriteByte('\n')
+	return frag.combinedText, true
+}
+
+func stripMentionTokensForMatch(text string) (labels []string, normRest string) {
+	fields := strings.Fields(strings.ReplaceAll(text, "\r\n", "\n"))
+	var rest []string
+	for _, f := range fields {
+		if strings.HasPrefix(f, "@") && len(f) > 1 {
+			lbl := strings.TrimLeft(f, "@")
+			if hashIdx := strings.IndexByte(lbl, '#'); hashIdx > 0 {
+				lbl = lbl[:hashIdx]
+			}
+			lbl = strings.TrimRight(lbl, ",.:;!?)]}")
+			if len(lbl) >= 2 {
+				labels = append(labels, lbl)
+			}
+			continue
+		}
+		rest = append(rest, f)
 	}
-	if items, ok := target["items"].([]interface{}); ok {
-		for _, it := range items {
-			if im, ok := it.(map[string]interface{}); ok {
-				if t, ok := im["text"].(string); ok && t != "" {
-					b.WriteString(t)
-					b.WriteByte('\n')
+	return labels, strings.Join(rest, " ")
+}
+
+func hashInlineBase64MediaSHA256(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if strings.HasPrefix(strings.ToLower(s), "data:") {
+		if comma := strings.IndexByte(s, ','); comma >= 0 {
+			s = strings.TrimSpace(s[comma+1:])
+		}
+	}
+	if s == "" {
+		return "", false
+	}
+	// Strip ASCII whitespace only when present so clean single-line base64 stays zero-copy.
+	if strings.ContainsAny(s, "\r\n \t") {
+		var b strings.Builder
+		b.Grow(len(s))
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case '\r', '\n', ' ', '\t':
+				continue
+			default:
+				b.WriteByte(s[i])
+			}
+		}
+		s = b.String()
+	}
+	if s == "" {
+		return "", false
+	}
+	enc := base64.StdEncoding
+	if len(s)%4 != 0 && !strings.HasSuffix(s, "=") {
+		enc = base64.RawStdEncoding
+	}
+	h := sha256.New()
+	n, err := io.Copy(h, base64.NewDecoder(enc, strings.NewReader(s)))
+	if err != nil || n == 0 {
+		return "", false
+	}
+	return hex.EncodeToString(h.Sum(nil)), true
+}
+
+// extractInlineMediaFingerprintsFromJSONPayload hashes inline image payloads in
+// SendUserCascadeMessage (media[].inlineData / images[].base64Data) without materializing
+// decoded byte buffers, returning full SHA-256 hex digests and their canonical 16-hex attachment IDs.
+func extractInlineMediaFingerprintsFromJSONPayload(payload []byte) (shaSet map[string]struct{}, derivedAttIDs []string) {
+	if len(payload) == 0 {
+		return nil, nil
+	}
+	if !bytes.Contains(payload, []byte("inlineData")) && !bytes.Contains(payload, []byte("base64Data")) {
+		return nil, nil
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, nil
+	}
+	var raw map[string]interface{}
+	if err := json.Unmarshal(trimmed, &raw); err != nil || raw == nil {
+		return nil, nil
+	}
+	target := raw
+	if nested, ok := raw["payload"].(map[string]interface{}); ok && len(nested) > 0 {
+		target = nested
+	} else if inner, ok := raw["request"].(map[string]interface{}); ok && len(inner) > 0 {
+		target = inner
+	}
+
+	seenIDs := make(map[string]struct{})
+	scanField := func(listKey, dataKey string) {
+		items, ok := target[listKey].([]interface{})
+		if !ok || len(items) == 0 {
+			return
+		}
+		for _, item := range items {
+			m, ok := item.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			b64, _ := m[dataKey].(string)
+			if b64 == "" {
+				continue
+			}
+			shaHex, ok := hashInlineBase64MediaSHA256(b64)
+			if !ok {
+				continue
+			}
+			if shaSet == nil {
+				shaSet = make(map[string]struct{})
+			}
+			shaSet[shaHex] = struct{}{}
+			if len(shaHex) >= attachmentIDLen {
+				attID := shaHex[:attachmentIDLen]
+				if _, dup := seenIDs[attID]; !dup {
+					seenIDs[attID] = struct{}{}
+					derivedAttIDs = append(derivedAttIDs, attID)
 				}
 			}
 		}
 	}
-	if atts, ok := target["attachments"].([]interface{}); ok {
-		for _, it := range atts {
-			switch v := it.(type) {
-			case string:
-				b.WriteString(v)
-				b.WriteByte('\n')
-			case map[string]interface{}:
-				if id, ok := v["id"].(string); ok {
-					b.WriteString(id)
-					b.WriteByte('\n')
+	scanField("media", "inlineData")
+	scanField("images", "base64Data")
+	return shaSet, derivedAttIDs
+}
+
+func draftMatchesInlineMediaSHAs(d *RoamingDraft, shaSet map[string]struct{}) bool {
+	if d == nil || d.Deleted || len(shaSet) == 0 || len(d.Attachments) == 0 {
+		return false
+	}
+	for _, a := range d.Attachments {
+		if sha := strings.ToLower(strings.TrimSpace(a.SHA256)); sha != "" {
+			if _, ok := shaSet[sha]; ok {
+				return true
+			}
+		}
+		if id := strings.ToLower(strings.TrimSpace(a.AttachmentID)); len(id) == attachmentIDLen {
+			for sha := range shaSet {
+				if strings.HasPrefix(sha, id) {
+					return true
 				}
 			}
 		}
 	}
-	if mids, ok := target["mediaAttachmentIds"].([]interface{}); ok {
-		for _, it := range mids {
-			if id, ok := it.(string); ok {
-				b.WriteString(id)
-				b.WriteByte('\n')
-			}
-		}
-	}
-	if media, ok := target["media"].([]interface{}); ok {
-		for _, it := range media {
-			if mm, ok := it.(map[string]interface{}); ok {
-				if id, ok := mm["attachmentId"].(string); ok && id != "" {
-					b.WriteString(id)
-					b.WriteByte('\n')
-				}
-			}
-		}
-	}
-	return b.String(), true
+	return false
 }
 
 func draftMatchesBinaryPayload(d *RoamingDraft, payload []byte) bool {
+	return draftMatchesBinaryPayloadWithMediaSHAs(d, payload, nil)
+}
+
+func draftMatchesBinaryPayloadWithMediaSHAs(d *RoamingDraft, payload []byte, inlineMediaSHAs map[string]struct{}) bool {
 	if d == nil || d.Deleted || len(payload) == 0 {
 		return false
 	}
-	jsonText, isJSON := extractTextAndIDsFromJSONPayload(payload)
+	if draftMatchesInlineMediaSHAs(d, inlineMediaSHAs) {
+		return true
+	}
+	frag := extractSendPayloadFragments(payload)
 	trimmed := strings.TrimSpace(d.Text)
 	if trimmed != "" {
-		needle := utf8Prefix(trimmed, 128)
-		if len(needle) > 0 {
-			if bytes.Contains(payload, []byte(needle)) {
+		cmd, rawRest, isSlash := extractLeadingSlashCommand(trimmed)
+		rest := strings.TrimSpace(rawRest)
+		isBareSlash := isSlash && rest == ""
+
+		if isBareSlash {
+			// Pure slash-command draft (e.g. "/release"): require exact command match with NO extra
+			// argument prose (ignoring any gateway-appended attachment block) so "/release 6.3.1"
+			// never falsely clears a bare "/release" draft.
+			if frag.isJSON {
+				cleanPlain := frag.normPlainText
+				if idx := strings.Index(cleanPlain, attachmentHeader); idx >= 0 {
+					cleanPlain = strings.TrimSpace(cleanPlain[:idx])
+				}
+				cleanRecon := frag.normReconstructed
+				if idx := strings.Index(cleanRecon, attachmentHeader); idx >= 0 {
+					cleanRecon = strings.TrimSpace(cleanRecon[:idx])
+				}
+				if strings.EqualFold(cleanRecon, "/"+cmd) {
+					return true
+				}
+				if frag.hasSlash(cmd) && cleanPlain == "" && len(frag.slashNames) == 1 {
+					return true
+				}
+			} else if frag.hasSlash(cmd) && frag.rawScannedText == "" {
 				return true
 			}
-			if isJSON && strings.Contains(jsonText, needle) {
-				return true
+		} else {
+			needle := utf8Prefix(trimmed, 128)
+			if len(needle) > 0 {
+				if bytes.Contains(payload, []byte(needle)) {
+					return true
+				}
+				if frag.isJSON && strings.Contains(frag.combinedText, needle) {
+					return true
+				}
+				normNeedle := normalizeDraftMatchSpaces(needle)
+				if normNeedle != "" && frag.normReconstructed != "" && strings.Contains(frag.normReconstructed, normNeedle) {
+					return true
+				}
+			}
+
+			// Structured slash-command matching with arguments (e.g. draft "/release 6.3.1" vs payload
+			// items=[{item:{slashCommand:{info:{name:"release"}}}}, {text:" 6.3.1"}]),
+			// covering full JSON, truncated >256KB JSON, and binary protobuf frames.
+			if isSlash {
+				hasCmd := frag.hasSlash(cmd)
+				if !hasCmd && !frag.isJSON {
+					// Binary protobuf fallback: command name bytes appear in payload alongside rest text.
+					hasCmd = bytes.Contains(bytes.ToLower(payload), []byte(cmd))
+				}
+				if hasCmd {
+					restNeedle := utf8Prefix(rest, 128)
+					normRest := normalizeDraftMatchSpaces(restNeedle)
+					if normRest != "" {
+						if frag.normPlainText != "" && strings.Contains(frag.normPlainText, normRest) {
+							return true
+						}
+						if frag.normReconstructed != "" && strings.Contains(frag.normReconstructed, normRest) {
+							return true
+						}
+						if frag.rawScannedText != "" && strings.Contains(frag.rawScannedText, normRest) {
+							return true
+						}
+						if len(restNeedle) > 0 && bytes.Contains(payload, []byte(restNeedle)) {
+							return true
+						}
+					}
+				}
+			}
+
+			// Context mention fallback (e.g. "@file.swift#10-20 fix the race" on truncated JSON or minor label diffs):
+			// require BOTH at least one mention label present in payload AND matching non-mention prose (>=6 bytes).
+			if strings.Contains(trimmed, "@") {
+				labels, normRest := stripMentionTokensForMatch(trimmed)
+				if len(labels) > 0 && len(normRest) >= 6 {
+					restNeedle := utf8Prefix(normRest, 128)
+					restMatched := (frag.normPlainText != "" && strings.Contains(frag.normPlainText, restNeedle)) ||
+						(frag.rawScannedText != "" && strings.Contains(frag.rawScannedText, restNeedle)) ||
+						bytes.Contains(payload, []byte(restNeedle))
+					if restMatched {
+						for _, lbl := range labels {
+							if bytes.Contains(payload, []byte(lbl)) || (frag.normReconstructed != "" && strings.Contains(frag.normReconstructed, lbl)) {
+								return true
+							}
+						}
+					}
+				}
 			}
 		}
 	}
 	for _, a := range d.Attachments {
 		if id := strings.TrimSpace(a.AttachmentID); id != "" {
-			if bytes.Contains(payload, []byte(id)) || (isJSON && strings.Contains(jsonText, id)) {
+			if bytes.Contains(payload, []byte(id)) || (frag.isJSON && strings.Contains(frag.combinedText, id)) {
 				return true
 			}
 		}
 		if fn := strings.TrimSpace(a.Filename); len(fn) >= 4 {
-			if bytes.Contains(payload, []byte(fn)) || (isJSON && strings.Contains(jsonText, fn)) {
+			if bytes.Contains(payload, []byte(fn)) || (frag.isJSON && strings.Contains(frag.combinedText, fn)) {
 				return true
 			}
 		}
@@ -1041,19 +1516,50 @@ func extractSentFingerprintFromJSONPayload(payload []byte) (text string, attIDs 
 	} else if inner, okInner := raw["request"].(map[string]interface{}); okInner && len(inner) > 0 {
 		target = inner
 	}
-	var textParts []string
-	if t, okT := target["text"].(string); okT && strings.TrimSpace(t) != "" {
-		textParts = append(textParts, strings.TrimSpace(t))
-	}
-	if items, okI := target["items"].([]interface{}); okI {
-		for _, it := range items {
-			if im, okM := it.(map[string]interface{}); okM {
-				if t, okT := im["text"].(string); okT && strings.TrimSpace(t) != "" {
-					trimmedText := strings.TrimSpace(t)
-					if len(textParts) == 0 || textParts[0] != trimmedText {
-						textParts = append(textParts, trimmedText)
-					}
+	var itemOrderedParts []string
+	if scList, okSC := target["slashCommands"].([]interface{}); okSC {
+		for _, rawSC := range scList {
+			if name, okS := rawSC.(string); okS {
+				clean := strings.TrimLeft(strings.TrimSpace(name), "/")
+				if clean != "" {
+					itemOrderedParts = append(itemOrderedParts, "/"+clean)
 				}
+			}
+		}
+	}
+	hasStructuredItems := false
+	if items, okI := target["items"].([]interface{}); okI && len(items) > 0 {
+		for _, it := range items {
+			im, okM := it.(map[string]interface{})
+			if !okM {
+				continue
+			}
+			tok, txt, _ := extractSendItemFragment(im)
+			if tok != "" {
+				hasStructuredItems = true
+				itemOrderedParts = append(itemOrderedParts, tok)
+			}
+			if txt != "" {
+				itemOrderedParts = append(itemOrderedParts, txt)
+			}
+		}
+	}
+	var textParts []string
+	if hasStructuredItems {
+		if joinedItems := joinOrderedItemFragments(itemOrderedParts); joinedItems != "" {
+			textParts = append(textParts, joinedItems)
+		}
+	} else {
+		if t, okT := target["text"].(string); okT && strings.TrimSpace(t) != "" {
+			textParts = append(textParts, strings.TrimSpace(t))
+		}
+		for _, p := range itemOrderedParts {
+			trimmedText := strings.TrimSpace(p)
+			if trimmedText == "" {
+				continue
+			}
+			if len(textParts) == 0 || textParts[0] != trimmedText {
+				textParts = append(textParts, trimmedText)
 			}
 		}
 	}
@@ -1148,6 +1654,7 @@ func markDraftSentInternal(p *Proxy, cascadeID string, payload []byte, hydratedM
 	}
 	_, hasStructuredPayload := extractTextAndIDsFromJSONPayload(payload)
 	payloadSentText, payloadSentAttIDs, _ := extractSentFingerprintFromJSONPayload(payload)
+	inlineMediaSHAs, inlineDerivedAttIDs := extractInlineMediaFingerprintsFromJSONPayload(payload)
 
 	draftsMu.Lock()
 	ensureDraftsLoadedLocked()
@@ -1165,7 +1672,7 @@ func markDraftSentInternal(p *Proxy, cascadeID string, payload []byte, hydratedM
 			continue
 		}
 		matched := false
-		if len(payload) > 0 && draftMatchesBinaryPayload(d, payload) {
+		if len(payload) > 0 && draftMatchesBinaryPayloadWithMediaSHAs(d, payload, inlineMediaSHAs) {
 			matched = true
 		} else if cid != "" && (strings.TrimSpace(d.Title) == cid || strings.Contains(d.WorkspaceURI, cid)) {
 			matched = true
@@ -1189,7 +1696,7 @@ func markDraftSentInternal(p *Proxy, cascadeID string, payload []byte, hydratedM
 		// when a non-draft command (e.g. /compact or Proceed with empty text & attachments) completes;
 		// otherwise a user typing a fresh message right after /compact gets wiped by superseded_by_sent.
 		if strings.HasPrefix(key, "conv:") && !isExplicitScope && (existing == nil || existing.Deleted) {
-			if hasStructuredPayload && isNonDraftSystemCommandPayload(payloadSentText, payloadSentAttIDs, hydratedMediaIDs) {
+			if hasStructuredPayload && len(inlineMediaSHAs) == 0 && isNonDraftSystemCommandPayload(payloadSentText, payloadSentAttIDs, hydratedMediaIDs) {
 				continue
 			}
 		}
@@ -1201,7 +1708,7 @@ func markDraftSentInternal(p *Proxy, cascadeID string, payload []byte, hydratedM
 			strings.HasPrefix(key, "conv:") && existing != nil && !existing.Deleted {
 			hasExistingContent := strings.TrimSpace(existing.Text) != "" || len(existing.Attachments) > 0
 			matchedHydratedMedia := draftMatchesAttachmentIDList(existing, hydratedMediaIDs)
-			if hasExistingContent && !matchedHydratedMedia && !draftMatchesBinaryPayload(existing, payload) {
+			if hasExistingContent && !matchedHydratedMedia && !draftMatchesBinaryPayloadWithMediaSHAs(existing, payload, inlineMediaSHAs) {
 				slog.Info("[Drafts] preserving newer diverged draft on slow send completion", "scope", key, "rev", existing.Rev)
 				continue
 			}
@@ -1221,6 +1728,9 @@ func markDraftSentInternal(p *Proxy, cascadeID string, payload []byte, hydratedM
 		}
 		if len(hydratedMediaIDs) > 0 {
 			tombSentAttIDs = append(tombSentAttIDs, hydratedMediaIDs...)
+		}
+		if len(tombSentAttIDs) == 0 && len(inlineDerivedAttIDs) > 0 {
+			tombSentAttIDs = append(tombSentAttIDs, inlineDerivedAttIDs...)
 		}
 		tombSentAttIDs = normalizeSortedAttachmentIDs(tombSentAttIDs)
 		var tombSentHash string
@@ -1542,6 +2052,186 @@ func (p *Proxy) HandleDrafts(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func projectDisplayName(prj ProjectItem) string {
+	if alias := strings.TrimSpace(prj.Alias); alias != "" {
+		return alias
+	}
+	return strings.TrimSpace(prj.Name)
+}
+
+func isPlaceholderWorkspaceName(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return s == "" || strings.EqualFold(s, "chat") || strings.EqualFold(s, "outside-of-project")
+}
+
+func (p *Proxy) resolveDraftProjectMetadata(scopeKey string, allowUpstreamFetch bool) (uri string, name string) {
+	if p == nil || !strings.HasPrefix(scopeKey, "new:project:") {
+		return "", ""
+	}
+	pid := strings.TrimSpace(strings.TrimPrefix(scopeKey, "new:project:"))
+	if pid == "" || pid == "outside-of-project" {
+		return "", ""
+	}
+	matchProjects := func(list []ProjectItem) (string, string, bool) {
+		for _, prj := range list {
+			if prj.ID != "" && prj.ID == pid {
+				return strings.TrimSpace(prj.URI), projectDisplayName(prj), true
+			}
+		}
+		for _, prj := range list {
+			if (prj.URI != "" && prj.URI == pid) || (prj.Path != "" && prj.Path == pid) || (prj.Name != "" && prj.Name == pid) || (prj.Alias != "" && prj.Alias == pid) {
+				return strings.TrimSpace(prj.URI), projectDisplayName(prj), true
+			}
+		}
+		return "", "", false
+	}
+
+	p.projectsCacheMu.RLock()
+	cached := p.cachedProjectsList
+	p.projectsCacheMu.RUnlock()
+	if u, n, ok := matchProjects(cached); ok {
+		return u, n
+	}
+	if !allowUpstreamFetch {
+		return "", ""
+	}
+	p.mu.RLock()
+	hasUpstream := p.activePort > 0
+	p.mu.RUnlock()
+	if !hasUpstream {
+		return "", ""
+	}
+	if all, err := p.GetAllProjects(); err == nil && len(all) > 0 {
+		if u, n, ok := matchProjects(all); ok {
+			return u, n
+		}
+	}
+	return "", ""
+}
+
+func (p *Proxy) lookupCachedConversationDraftMeta(cascadeID string) (uri string, name string, title string) {
+	cid := strings.TrimSpace(cascadeID)
+	if p == nil || cid == "" {
+		return "", "", ""
+	}
+	var raw json.RawMessage
+	p.enrichedList.perIDMu.RLock()
+	if len(p.enrichedList.perIDEntries) > 0 {
+		for _, variant := range []string{"desktop", "api", "api-active"} {
+			if entry := p.enrichedList.perIDEntries[perIDCacheMapKey(variant, cid)]; entry != nil && len(entry.marshaled) > 0 {
+				raw = entry.marshaled
+				break
+			}
+		}
+	}
+	p.enrichedList.perIDMu.RUnlock()
+	if len(raw) == 0 {
+		return "", "", ""
+	}
+	var item struct {
+		Summary       string `json:"summary"`
+		WorkspaceName string `json:"workspaceName"`
+		Annotations   struct {
+			Title     string `json:"title"`
+			ProjectID string `json:"projectId"`
+		} `json:"annotations"`
+		TrajectoryMetadata struct {
+			ProjectID     string   `json:"projectId"`
+			WorkspaceUris []string `json:"workspaceUris"`
+		} `json:"trajectoryMetadata"`
+		Workspaces []struct {
+			WorkspaceFolderAbsoluteUri string `json:"workspaceFolderAbsoluteUri"`
+			GitRootAbsoluteUri         string `json:"gitRootAbsoluteUri"`
+		} `json:"workspaces"`
+	}
+	if err := json.Unmarshal(raw, &item); err != nil {
+		return "", "", ""
+	}
+	title = strings.TrimSpace(item.Annotations.Title)
+	if title == "" {
+		title = strings.TrimSpace(item.Summary)
+	}
+	annPID := strings.TrimSpace(item.Annotations.ProjectID)
+	if annPID == "outside-of-project" {
+		return "", "", title
+	}
+	pid := annPID
+	if pid == "" {
+		pid = strings.TrimSpace(item.TrajectoryMetadata.ProjectID)
+	}
+	if pid == "outside-of-project" {
+		return "", "", title
+	}
+	for _, u := range item.TrajectoryMetadata.WorkspaceUris {
+		if clean := strings.TrimSpace(u); clean != "" {
+			uri = clean
+			break
+		}
+	}
+	if uri == "" {
+		for _, ws := range item.Workspaces {
+			if clean := strings.TrimSpace(ws.WorkspaceFolderAbsoluteUri); clean != "" {
+				uri = clean
+				break
+			}
+			if clean := strings.TrimSpace(ws.GitRootAbsoluteUri); clean != "" {
+				uri = clean
+				break
+			}
+		}
+	}
+	if !isPlaceholderWorkspaceName(item.WorkspaceName) {
+		name = strings.TrimSpace(item.WorkspaceName)
+	}
+	if pid != "" && (name == "" || uri == "") {
+		resolvedURI, resolvedName := p.resolveDraftProjectMetadata("new:project:"+pid, false)
+		if uri == "" && resolvedURI != "" {
+			uri = resolvedURI
+		}
+		if name == "" && !isPlaceholderWorkspaceName(resolvedName) {
+			name = strings.TrimSpace(resolvedName)
+		}
+	}
+	return uri, name, title
+}
+
+func (p *Proxy) enrichDraftProjectMetadata(d *RoamingDraft, allowUpstreamFetch bool) {
+	if d == nil || d.Deleted {
+		return
+	}
+	if strings.HasPrefix(d.ScopeKey, "new:project:") {
+		if strings.TrimSpace(d.WorkspaceURI) != "" && !isPlaceholderWorkspaceName(d.WorkspaceName) {
+			return
+		}
+		uri, name := p.resolveDraftProjectMetadata(d.ScopeKey, allowUpstreamFetch)
+		if strings.TrimSpace(d.WorkspaceURI) == "" && uri != "" {
+			d.WorkspaceURI = uri
+		}
+		if isPlaceholderWorkspaceName(d.WorkspaceName) && !isPlaceholderWorkspaceName(name) {
+			d.WorkspaceName = name
+		}
+		return
+	}
+	if strings.HasPrefix(d.ScopeKey, "conv:") {
+		needURI := strings.TrimSpace(d.WorkspaceURI) == ""
+		needName := isPlaceholderWorkspaceName(d.WorkspaceName)
+		needTitle := strings.TrimSpace(d.Title) == ""
+		if !needURI && !needName && !needTitle {
+			return
+		}
+		uri, name, title := p.lookupCachedConversationDraftMeta(strings.TrimPrefix(d.ScopeKey, "conv:"))
+		if needURI && uri != "" {
+			d.WorkspaceURI = uri
+		}
+		if needName && !isPlaceholderWorkspaceName(name) {
+			d.WorkspaceName = name
+		}
+		if needTitle && title != "" {
+			d.Title = title
+		}
+	}
+}
+
 func (p *Proxy) handleDraftsGet(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	scopeParam := strings.TrimSpace(q.Get("scopeKey"))
@@ -1570,6 +2260,7 @@ func (p *Proxy) handleDraftsGet(w http.ResponseWriter, r *http.Request) {
 		}
 		d := cloneDraft(draftsStore[normKey])
 		draftsMu.Unlock()
+		p.enrichDraftProjectMetadata(d, true)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1601,6 +2292,9 @@ func (p *Proxy) handleDraftsGet(w http.ResponseWriter, r *http.Request) {
 		result[k] = cloneDraft(d)
 	}
 	draftsMu.Unlock()
+	for _, d := range result {
+		p.enrichDraftProjectMetadata(d, true)
+	}
 
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
@@ -1660,6 +2354,28 @@ func (p *Proxy) handleDraftsPut(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	isEmpty := req.Clear || (strings.TrimSpace(req.Text) == "" && len(cleanAtts) == 0)
+	if !isEmpty && strings.HasPrefix(scopeKey, "new:project:") &&
+		(strings.TrimSpace(req.WorkspaceURI) == "" || isPlaceholderWorkspaceName(req.WorkspaceName)) {
+		resolvedURI, resolvedName := p.resolveDraftProjectMetadata(scopeKey, true)
+		if strings.TrimSpace(req.WorkspaceURI) == "" && resolvedURI != "" {
+			req.WorkspaceURI = resolvedURI
+		}
+		if isPlaceholderWorkspaceName(req.WorkspaceName) && !isPlaceholderWorkspaceName(resolvedName) {
+			req.WorkspaceName = resolvedName
+		}
+	} else if !isEmpty && strings.HasPrefix(scopeKey, "conv:") &&
+		(strings.TrimSpace(req.WorkspaceURI) == "" || isPlaceholderWorkspaceName(req.WorkspaceName) || strings.TrimSpace(req.Title) == "") {
+		resolvedURI, resolvedName, resolvedTitle := p.lookupCachedConversationDraftMeta(strings.TrimPrefix(scopeKey, "conv:"))
+		if strings.TrimSpace(req.WorkspaceURI) == "" && resolvedURI != "" {
+			req.WorkspaceURI = resolvedURI
+		}
+		if isPlaceholderWorkspaceName(req.WorkspaceName) && !isPlaceholderWorkspaceName(resolvedName) {
+			req.WorkspaceName = resolvedName
+		}
+		if strings.TrimSpace(req.Title) == "" && resolvedTitle != "" {
+			req.Title = resolvedTitle
+		}
+	}
 	nowMs := time.Now().UnixMilli()
 
 	draftsMu.Lock()
@@ -1912,11 +2628,28 @@ func (p *Proxy) handleDraftsPut(w http.ResponseWriter, r *http.Request) {
 		resolvedRich = sanitizeRichText(existing.RichText, nextHash)
 	}
 
+	resolvedWSURI := strings.TrimSpace(req.WorkspaceURI)
+	resolvedWSName := strings.TrimSpace(req.WorkspaceName)
+	resolvedTitle := strings.TrimSpace(req.Title)
+	if existing != nil && !existing.Deleted &&
+		(strings.HasPrefix(scopeKey, "conv:") || strings.HasPrefix(scopeKey, "new:project:")) {
+		if resolvedWSURI == "" {
+			resolvedWSURI = existing.WorkspaceURI
+		}
+		if isPlaceholderWorkspaceName(resolvedWSName) && !isPlaceholderWorkspaceName(existing.WorkspaceName) {
+			resolvedWSName = existing.WorkspaceName
+		}
+		if resolvedTitle == "" {
+			resolvedTitle = existing.Title
+		}
+	}
+
 	// No-op write deduplication: if text, attachments, and metadata are identical to active draft, avoid rev churn.
 	if existing != nil && !existing.Deleted && existing.TextHash == nextHash &&
 		draftAttachmentsEqual(existing.Attachments, cleanAtts) &&
-		existing.WorkspaceURI == strings.TrimSpace(req.WorkspaceURI) &&
-		existing.Title == strings.TrimSpace(req.Title) &&
+		existing.WorkspaceURI == resolvedWSURI &&
+		existing.WorkspaceName == resolvedWSName &&
+		existing.Title == resolvedTitle &&
 		draftRichTextEqual(existing.RichText, resolvedRich) {
 		snap := cloneDraft(existing)
 		gRev := draftsGlobalRev
@@ -1973,9 +2706,9 @@ func (p *Proxy) handleDraftsPut(w http.ResponseWriter, r *http.Request) {
 		RichText:             resolvedRich,
 		Attachments:          cleanAtts,
 		RemovedAttachmentIDs: combinedRemoved,
-		WorkspaceURI:         strings.TrimSpace(req.WorkspaceURI),
-		WorkspaceName:        strings.TrimSpace(req.WorkspaceName),
-		Title:                strings.TrimSpace(req.Title),
+		WorkspaceURI:         resolvedWSURI,
+		WorkspaceName:        resolvedWSName,
+		Title:                resolvedTitle,
 		UpdatedAtMs:          nowMs,
 		UpdatedByDeviceID:    deviceID,
 		UpdatedByDeviceLabel: deviceLabel,
@@ -2192,8 +2925,19 @@ func (p *Proxy) HandleAttachmentRead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "attachment not found", http.StatusNotFound)
 		return
 	}
-	f, err := openRegularNoFollow(att.Path)
+	resolvedInbox, inboxOK := evalSymlinksExistingPrefixChecked(inbox)
+	f, err := openRegularNoFollowWithValidator(att.Path, func(p string) bool {
+		if !inboxOK {
+			return false
+		}
+		rp, rpOK := evalSymlinksExistingPrefixChecked(p)
+		return rpOK && isPathWithinHome(resolvedInbox, rp) && !isBlockedSensitiveResolvedPath(rp)
+	})
 	if err != nil {
+		if errors.Is(err, os.ErrPermission) {
+			http.Error(w, "access to file is restricted", http.StatusForbidden)
+			return
+		}
 		http.Error(w, "attachment not found", http.StatusNotFound)
 		return
 	}

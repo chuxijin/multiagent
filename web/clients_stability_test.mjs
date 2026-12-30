@@ -2002,6 +2002,24 @@ test("sw.js skips Accept: text/event-stream on /gateway/sidecar-ui/ so SSE never
     }),
     true
   );
+  assert.equal(
+    sandbox.shouldBridgeRelayE2EEPath("/gateway/dev-preview/5173/src/api/company.ts", "GET", {
+      headers: new Headers({ Accept: "*/*" }),
+    }),
+    true
+  );
+  assert.equal(
+    sandbox.shouldBridgeRelayE2EEPath("/gateway/dev-preview/5173/events", "GET", {
+      headers: new Headers({ Accept: "text/event-stream" }),
+    }),
+    false
+  );
+  assert.equal(
+    sandbox.shouldBridgeRelayE2EEPath("/gateway/dev-preview/ports", "GET", {
+      headers: new Headers({ Accept: "application/json" }),
+    }),
+    false
+  );
 });
 
 test("#11.6 actions.js clearWebCache preserves agy_e2ee_*/mgy_e2ee_* credentials and dirty offline drafts without calling localStorage.clear()", () => {
@@ -2767,7 +2785,7 @@ test("Issue #128: browser subagent screenshot uses /api/v1/files/raw instead of 
   assert.match(phase3Src, /\/api\/v1\/files\/raw\?uri=\$\{encodeURIComponent\(bData\.screenshotUri\)\}&cascade_id=\$\{encodeURIComponent\(cid\)\}/);
 });
 
-test("Quota status bar sits above sticky workbench/filter chrome and supports long-press/contextmenu quick toggles", () => {
+test("Quota status bar sits above sticky chrome with pace long-press menu, and bottom search bar leading button hosts quick display toggles + archived", () => {
   const indexHtml = fs.readFileSync(path.join(__dirname, "index.html"), "utf8");
   const cockpitSrc = readBundledAsset(path.join(__dirname, "js", "cockpit.js"));
   const initSrc = readBundledAsset(path.join(__dirname, "js", "init.js"));
@@ -2777,24 +2795,35 @@ test("Quota status bar sits above sticky workbench/filter chrome and supports lo
   const stickyIdx = indexHtml.indexOf('id="conversations-sticky-header"');
   assert.ok(quotaIdx > 0 && stickyIdx > quotaIdx, "quota-status-bar must precede conversations-sticky-header in web/index.html");
 
+  const searchBarIdx = indexHtml.indexOf('class="ios-search-bar"');
+  const quickMenuBtnIdx = indexHtml.indexOf('id="btn-home-quick-menu"', searchBarIdx);
+  const searchCapsuleIdx = indexHtml.indexOf('class="search-capsule"', searchBarIdx);
+  assert.ok(searchBarIdx > 0 && quickMenuBtnIdx > searchBarIdx && searchCapsuleIdx > quickMenuBtnIdx, "btn-home-quick-menu must sit on the left of search-capsule inside ios-search-bar");
+
   const homeSubIdx = indexHtml.indexOf('id="settings-sub-home-list"');
   const titleQuotaIdx = indexHtml.indexOf('data-i18n="标题与配额"', homeSubIdx);
   const listDisplayIdx = indexHtml.indexOf('data-i18n="列表展示"', homeSubIdx);
-  const quotaHintIdx = indexHtml.indexOf('data-i18n="在首页长按或右键配额条，也可快速开关「列表分组」「状态筛选」与「分支标签」。"', listDisplayIdx);
+  const quickMenuHintIdx = indexHtml.indexOf('data-i18n="在首页点击搜索框左侧按钮，也可快速开关「列表分组」「状态筛选」「分支标签」或查看「已归档」。"', listDisplayIdx);
   assert.ok(homeSubIdx > 0 && titleQuotaIdx > homeSubIdx && listDisplayIdx > titleQuotaIdx, "标题与配额 must precede 列表展示 inside settings-sub-home-list");
-  assert.ok(quotaHintIdx > listDisplayIdx, "quota bar long-press/right-click hint must appear beneath 列表展示 inside settings-sub-home-list");
+  assert.ok(quickMenuHintIdx > listDisplayIdx, "bottom search bar quick menu hint must appear beneath 列表展示 inside settings-sub-home-list");
   assert.match(indexHtml, /data-i18n="首页界面"/);
 
   assert.match(initSrc, /window\.WorkbenchPrefs\.setFilterOverflow\s*=/);
   assert.match(initSrc, /window\.WorkbenchPrefs\.setBranchBadge\s*=/);
+  assert.match(initSrc, /window\.CompactModePrefs\.setWeeklyPaceCursor\s*=/);
   assert.match(navSrc, /window\.WorkbenchPrefs\?\.branchBadge\?\.\(\)/);
-  assert.match(cockpitSrc, /function openQuotaQuickFilterMenu\(/);
+  assert.match(cockpitSrc, /function openQuotaQuickSettingsMenu\(/);
   assert.match(cockpitSrc, /statusBar\.addEventListener\("contextmenu"/);
   assert.match(cockpitSrc, /statusBar\.addEventListener\("touchstart"/);
-  assert.match(cockpitSrc, /window\.WorkbenchPrefs\?\.setFilterOverflow\?\./);
-  assert.match(cockpitSrc, /window\.WorkbenchPrefs\?\.setBranchBadge\?\./);
-  assert.match(cockpitSrc, /window\.setGroupByWorkspace\?\./);
-  assert.match(cockpitSrc, /tr\("列表分组"\)[\s\S]*tr\("状态筛选"\)[\s\S]*tr\("分支标签"\)/);
+  assert.match(cockpitSrc, /tr\("配额条匀速刻度针"\)/);
+  assert.match(cockpitSrc, /window\.CompactModePrefs\?\.setWeeklyPaceCursor/);
+  assert.match(initSrc, /function openHomeQuickViewMenu\(/);
+  assert.match(initSrc, /document\.getElementById\("btn-home-quick-menu"\)/);
+  assert.match(initSrc, /window\.WorkbenchPrefs\?\.setFilterOverflow\?\./);
+  assert.match(initSrc, /window\.WorkbenchPrefs\?\.setBranchBadge\?\./);
+  assert.match(initSrc, /window\.setGroupByWorkspace\?\./);
+  assert.match(initSrc, /tr\("列表分组"\)[\s\S]*tr\("状态筛选"\)[\s\S]*tr\("分支标签"\)[\s\S]*tr\("已归档"\)/);
+  assert.match(initSrc, /openArchivedConversationsModal\(\)/);
 });
 
 test("Translation storm prevention: Web negative backoff/in-flight coalescing, Swarm 12-item chunks, and Desktop zero-token local templates", () => {
@@ -3664,4 +3693,155 @@ test("models.js supports Gemini Helium display, compact name, orchestrator plann
     Array.from(sandbox.btwQuickLightModelOptions("gemini-helium-high", 3), (m) => m.id),
     ["gemini-helium-medium"]
   );
+});
+
+test("Model picker tap mode clears default hover frame and preserves active tier on active-family left click", () => {
+  const coreSource = fs.readFileSync(path.join(__dirname, "js", "core.js"), "utf8");
+  const modelsSource = fs.readFileSync(path.join(__dirname, "js", "models.js"), "utf8");
+  const cssSource = fs.readFileSync(path.join(__dirname, "css", "02-embed-and-composer.css"), "utf8");
+  const iosSource = fs.readFileSync(
+    path.join(__dirname, "..", "ios", "Multigravity", "Views", "ModelSlidePickerOverlay.swift"),
+    "utf8"
+  );
+  const androidSource = fs.readFileSync(
+    path.join(__dirname, "..", "android", "app", "src", "main", "java", "com", "antigravity", "mobile", "ui", "components", "ModelSlidePickerOverlay.kt"),
+    "utf8"
+  );
+
+  // Visual hierarchy parity across Web, iOS, and Android
+  assert.doesNotMatch(cssSource, /\.mp-row\.is-default\b/);
+  assert.match(cssSource, /\.model-picker-overlay\s+\.mp-row\.is-active\s*\{[^}]*border-color:\s*color-mix\(in srgb,\s*currentColor 42%,\s*transparent\)/);
+  assert.match(iosSource, /let isHovered = !state\.isInteractiveTapMode && state\.hoveredRowIndex == rowIndex && state\.hoveredVariantIndex == vIdx/);
+  assert.match(iosSource, /state\.hoveredRowIndex = index\s+state\.hoveredVariantIndex = nil/);
+  assert.match(androidSource, /val isHovered = !state\.isInteractiveTapMode && state\.hoveredRowIndex == hoveredIdx && state\.hoveredVariantIndex == vIdx/);
+  assert.match(androidSource, /state\.hoveredRowIndex = index\s+state\.hoveredVariantIndex = null/);
+
+  // Behavioral test for Web model picker left-column clicks
+  const elements = new Map();
+  let leftRowButtons = [];
+  const parseLeftRowButtons = (html) => {
+    const matches = [...html.matchAll(/<button[^>]*data-row-idx="(\d+)"[^>]*>/g)];
+    return matches.map((m) => {
+      const listeners = new Map();
+      return {
+        getAttribute(attr) { return attr === "data-row-idx" ? m[1] : null; },
+        addEventListener(type, fn) { listeners.set(type, fn); },
+        click() { listeners.get("click")?.({ stopPropagation() {} }); },
+      };
+    });
+  };
+  const makeEl = (id) => {
+    let htmlVal = "";
+    const el = {
+      id,
+      className: "",
+      textContent: "",
+      title: "",
+      value: "",
+      get innerHTML() { return htmlVal; },
+      set innerHTML(v) {
+        htmlVal = String(v);
+        if (id === "model-picker-overlay") {
+          leftRowButtons = parseLeftRowButtons(htmlVal);
+        }
+      },
+      classList: {
+        _set: new Set(["hidden"]),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        toggle(c, on) { if (on) this._set.add(c); else this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+      },
+      querySelector() { return null; },
+      querySelectorAll(sel) {
+        if (id === "model-picker-overlay" && sel === ".mp-left .mp-row") return leftRowButtons;
+        return [];
+      },
+      addEventListener() {},
+      getBoundingClientRect() { return { left: 24, top: 640, width: 120, height: 32 }; },
+    };
+    elements.set(id, el);
+    return el;
+  };
+  const modelBtn = makeEl("btn-model-switch");
+  makeEl("model-switch-text");
+  const overlay = makeEl("model-picker-overlay");
+  const selectedIds = [];
+
+  const sandbox = {
+    console,
+    Math,
+    Date,
+    Set,
+    Map,
+    JSON,
+    URL,
+    Promise,
+    setTimeout,
+    clearTimeout,
+    setInterval() { return 1; },
+    clearInterval() {},
+    addEventListener() {},
+    removeEventListener() {},
+    innerWidth: 390,
+    innerHeight: 844,
+    localStorage: {
+      _m: new Map(),
+      getItem(k) { return this._m.get(k) ?? null; },
+      setItem(k, v) { this._m.set(k, String(v)); },
+      removeItem(k) { this._m.delete(k); },
+    },
+    document: {
+      visibilityState: "visible",
+      getElementById(id) { return elements.get(id) || null; },
+      addEventListener() {},
+    },
+    navigator: { userAgent: "" },
+    escapeHtml(s) { return String(s || ""); },
+    t(s) { return s; },
+    activeModel: "gemini-4-neon-high",
+    activeCascadeId: "",
+    activeDraftSession: null,
+    hasUserManuallySelectedModel: false,
+    hasResolvedSessionModel: false,
+    fetch: async () => ({ ok: true, json: async () => ({}) }),
+  };
+  sandbox.window = sandbox;
+  sandbox.self = sandbox;
+  vm.createContext(sandbox);
+  vm.runInContext(coreSource, sandbox, { filename: "web/js/core.js" });
+  vm.runInContext(modelsSource, sandbox, { filename: "web/js/models.js" });
+  sandbox.selectModel = (id) => {
+    selectedIds.push(id);
+    vm.runInContext(`activeModel = ${JSON.stringify(id)};`, sandbox);
+  };
+
+  sandbox.applyModelCatalog({
+    live: true,
+    models: [
+      { id: "gemini-4-neon-low", name: "Gemini 4 Neon (Low)", provider: "gemini" },
+      { id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)", provider: "gemini" },
+      { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)", provider: "gemini" },
+      { id: "claude-opus-5-5-medium", name: "Claude Opus 5.5 (Medium)", provider: "claude" },
+      { id: "claude-opus-5-5-high", name: "Claude Opus 5.5 (High)", provider: "claude" },
+    ],
+    defaults: {},
+  }, { fromCache: false, adoptRemote: false });
+
+  // 1) Clicking already-expanded active family row must keep active High tier and dismiss
+  sandbox.openWebModelPicker(modelBtn);
+  assert.equal(overlay.classList.contains("hidden"), false);
+  assert.equal(leftRowButtons.length, 2);
+  leftRowButtons[0].click();
+  assert.deepEqual(selectedIds, [], "must not downgrade active High tier to default Medium");
+  assert.equal(overlay.classList.contains("hidden"), true);
+
+  // 2) Clicking an inactive family expands it first; clicking it a second time picks its default tier
+  sandbox.openWebModelPicker(modelBtn);
+  leftRowButtons[1].click();
+  assert.deepEqual(selectedIds, [], "first click on inactive family should only expand submenu");
+  assert.equal(overlay.classList.contains("hidden"), false);
+  leftRowButtons[1].click();
+  assert.deepEqual(selectedIds, ["claude-opus-5-5-medium"], "second click on inactive family should pick default tier");
+  assert.equal(overlay.classList.contains("hidden"), true);
 });

@@ -1,6 +1,7 @@
 package com.antigravity.mobile.ui.screen
 
 import com.antigravity.mobile.ui.util.loc
+import androidx.compose.ui.semantics.Role
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.runtime.snapshotFlow
@@ -43,6 +44,7 @@ import androidx.compose.material.icons.automirrored.filled.CallSplit
 import androidx.compose.material.icons.automirrored.filled.MenuOpen
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.ViewSidebar
+import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.AutoAwesome
@@ -501,6 +503,12 @@ internal fun ChatScreenUiHost.ChatScreenTopBar() {
                         else -> "打开会话概览".loc
                     }
                     Box {
+                        val openPermissionMenu: () -> Unit = {
+                            showToolsPermissionTip = false
+                            com.antigravity.mobile.data.service.DiscoveryTooltipManager.markChatToolsPermissionTipSeen(context)
+                            haptic.medium()
+                            showPermissionMenu = true
+                        }
                         Box(
                             modifier = Modifier
                                 .heightIn(min = 40.dp)
@@ -515,6 +523,8 @@ internal fun ChatScreenUiHost.ChatScreenTopBar() {
                                 }
                                 .clip(CircleShape)
                                 .combinedClickable(
+                                    role = Role.Button,
+                                    onLongClickLabel = "Agent 权限模式".loc,
                                     onClick = {
                                         showToolsPermissionTip = false
                                         haptic.light()
@@ -525,12 +535,7 @@ internal fun ChatScreenUiHost.ChatScreenTopBar() {
                                             showMcpSkillsSheet = true
                                         }
                                     },
-                                    onLongClick = {
-                                        showToolsPermissionTip = false
-                                        com.antigravity.mobile.data.service.DiscoveryTooltipManager.markChatToolsPermissionTipSeen(context)
-                                        haptic.medium()
-                                        showPermissionMenu = true
-                                    }
+                                    onLongClick = openPermissionMenu
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
@@ -540,7 +545,7 @@ internal fun ChatScreenUiHost.ChatScreenTopBar() {
                                     uiState.swarmBrief?.active == true
                                 if (showCompactTopBarBadge) {
                                     val pulseTransition = rememberInfiniteTransition(label = "topBarTaskBadgeDot")
-                                    val dotAlpha by pulseTransition.animateFloat(
+                                    val dotAlphaState = pulseTransition.animateFloat(
                                         initialValue = 0.42f,
                                         targetValue = 1.0f,
                                         animationSpec = infiniteRepeatable(
@@ -569,7 +574,7 @@ internal fun ChatScreenUiHost.ChatScreenTopBar() {
                                             Box(
                                                 modifier = Modifier
                                                     .size(6.5.dp)
-                                                    .alpha(dotAlpha)
+                                                    .graphicsLayer { alpha = dotAlphaState.value }
                                                     .clip(CircleShape)
                                                     .background(colors.accentGreen)
                                             )
@@ -701,6 +706,25 @@ internal fun ChatScreenUiHost.ChatScreenTopBar() {
                                     }
                                 )
                             }
+                            if (uiState.parentConversationId.isNullOrBlank()) {
+                                DropdownMenuItem(
+                                    text = { Text("在此工作区新开会话".loc) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Default.AddComment,
+                                            contentDescription = "在此工作区新开会话".loc,
+                                            tint = colors.accentIndigo,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        showPermissionMenu = false
+                                        pendingTurboModeConfirm = false
+                                        haptic.light()
+                                        onStartNewSession()
+                                    }
+                                )
+                            }
                             DropdownMenuItem(
                                 text = { Text("旁路提问".loc) },
                                 leadingIcon = {
@@ -809,10 +833,11 @@ internal fun ChatScreenUiHost.ChatScreenTopBar() {
                                 }
                             )
                             val normalizedSessionMode = if (curSessionMode == "default") "strict" else curSessionMode
+                            val showSandbox = uiState.permissionState.showSandboxLabels
                             listOf(
-                                "strict" to "请求审批 (沙箱)".loc,
-                                "auto" to "智能自动 (沙箱)".loc,
-                                "turbo" to "全自动 (无沙箱)".loc
+                                "strict" to com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("strict", showSandbox = showSandbox),
+                                "auto" to com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("auto", showSandbox = showSandbox),
+                                "turbo" to com.antigravity.mobile.data.model.PermissionStateResponse.localizedLabel("turbo", showSandbox = showSandbox)
                             ).forEach { (mode, label) ->
                                 val selected = hasSessionOverride && normalizedSessionMode == mode
                                 val selectedTint = when (mode) {

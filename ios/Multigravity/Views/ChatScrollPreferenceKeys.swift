@@ -188,12 +188,14 @@ final class ChatLayoutPlacementNotifier: Equatable, @unchecked Sendable {
     func notifyDidPlaceSubviews() {
         guard Thread.isMainThread else { return }
         MainActor.assumeIsolated {
-            guard let hud = scrollHUD,
-                  hud.readingAnchor != nil || hud.pendingRefillCompensation != nil else {
-                return
+            guard let hud = scrollHUD, !hud.isPoppingBack else { return }
+            if hud.layoutAnchor != nil || hud.pendingRefillCompensation != nil {
+                hud.bottomPinner?.alignReadingPosition(fromSyncLayoutOrKVO: true)
+                hud.bottomPinner?.scheduleReadingAlignment()
+            } else if hud.isAutoFollowing, let pinner = hud.bottomPinner, pinner.isImmediateBottomSnapArmed {
+                pinner.alignBottomPositionBeforeDisplayIfArmed()
+                pinner.scheduleEntryBottomPin()
             }
-            hud.bottomPinner?.alignReadingPosition()
-            hud.bottomPinner?.scheduleReadingAlignment()
         }
     }
 }
@@ -240,6 +242,16 @@ final class ChatScrollHUDState {
     @ObservationIgnored var hasAppliedEntryAnchorOnce: Bool = false
     /// 本次进场已成功落位的锚点消息 ID（用于区分“缓存里旧 Agent”与“网络新拉回的最新未读 Agent”）。
     @ObservationIgnored var lastAppliedEntryAnchorId: String? = nil
+    /// A short unread reply follows the bottom while its anchor is still settling.
+    /// Until the anchor is released it blocks the normal bottom snap, so keep its
+    /// measured top (clamped to the bottom) through the same layout pass as a refill.
+    var layoutAnchor: ChatPendingAnchor? {
+        if !isAutoFollowing { return readingAnchor }
+        guard entryPhase == .anchoringTarget, let pendingAnchor,
+              pendingAnchor.isUnreadReplyStart,
+              pendingAnchor.messageId == lastAppliedEntryAnchorId else { return nil }
+        return pendingAnchor
+    }
     /// 本次进入会话后，用户是否**亲手**触摸/拖动/滚轮/目录跳轮干预过滚动。
     @ObservationIgnored var hasUserManuallyScrolledThisVisit: Bool = false
     /// 各消息行挂载的轻量 UIKit 位置探针：按需直接用 `UIView.convert(_:to:)` 读取坐标，
@@ -254,6 +266,9 @@ final class ChatScrollHUDState {
     /// Non-observed flag set synchronously when leaving ChatView for a subpage (e.g. subagent)
     /// so returning within the pop-settle window still preserves scroll position without mutating `@State` mid-disappear.
     @ObservationIgnored var pendingPreserveScrollOnReturn: Bool = false
+    /// Non-observed flag mirrored from `ChatView.isPoppingBack` so UIKit scroll bridges
+    /// immediately stop synchronous layout/KVO `contentOffset` writes while popping out.
+    @ObservationIgnored var isPoppingBack: Bool = false
 
     func liveRowSpan(for messageId: String) -> RowVerticalSpan? {
         if let probe = rowProbeViews[messageId]?.view,
@@ -293,7 +308,12 @@ final class ChatScrollHUDState {
         }
         let minY = -sv.adjustedContentInset.top
         let maxY = max(minY, sv.contentSize.height - sv.bounds.height + sv.adjustedContentInset.bottom)
-        guard !includesTail || (maxY > minY + 1 && maxY - sv.contentOffset.y > 48) else {
+        let distFromBottom = max(0, maxY - sv.contentOffset.y)
+        guard ChatScrollBottomPolicy.shouldPreserveBookmark(
+            distanceFromBottom: distFromBottom,
+            includesTail: includesTail,
+            isContentFitting: maxY <= minY + 1
+        ) else {
             return nil
         }
         let originY = bottomPinner?.contentOriginYInScrollView() ?? 0
@@ -379,10 +399,12 @@ final class ChatScrollHUDState {
     func prepareForFreshVisit(
         bookmark: ChatScrollBookmark?,
         preferUnreadReplyStart: Bool = false,
-        hasInitialMessages: Bool = false
+        hasInitialMessages: Bool = false,
+        initialUnreadAgentId: String? = nil
     ) {
         readingAnchor = nil
         pendingRefillCompensation = nil
+        isPoppingBack = false
         frozenGestureWindow = nil
         didSuppressRenderDuringGesture = false
         gestureFreeze.setActive(false)
@@ -407,8 +429,17 @@ final class ChatScrollHUDState {
         lockedTurnIndex = nil
         if preferUnreadReplyStart {
             mode = .userBrowsing
-            entryPhase = .waitingData
-            pendingAnchor = nil
+            if let unreadId = initialUnreadAgentId, !unreadId.isEmpty {
+                entryPhase = .anchoringTarget
+                pendingAnchor = ChatPendingAnchor(
+                    messageId: unreadId,
+                    offsetFromTop: 8,
+                    isUnreadReplyStart: true
+                )
+            } else {
+                entryPhase = .waitingData
+                pendingAnchor = nil
+            }
             isNearBottom = false
         } else if let bm = bookmark {
             mode = .userBrowsing
@@ -436,6 +467,7 @@ final class ChatScrollHUDState {
     func enterUserBrowsing(userInitiated: Bool = true) {
         mode = .userBrowsing
         wasScrollingDownward = false
+        bottomPinner?.clearImmediateBottomSnap()
         bottomPinner?.stopAllAnimations()
         if userInitiated {
             markUserManualControl()
@@ -450,6 +482,7 @@ final class ChatScrollHUDState {
     func markUserManualControl() {
         readingAnchor = nil
         hasUserManuallyScrolledThisVisit = true
+        bottomPinner?.clearImmediateBottomSnap()
         finishEntryPhase()
         cancelScrollHealAndJumpTasks()
     }
@@ -518,6 +551,7 @@ final class ChatScrollHUDState {
     func finishEntryPhase() {
         entryPhase = .settled
         pendingAnchor = nil
+        bottomPinner?.clearImmediateBottomSnap()
         cancelEntryPhaseTask()
     }
 
@@ -709,7 +743,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         override func layoutSubviews() {
             super.layoutSubviews()
             coordinator?.handleSafeAreaOrLayoutSettling()
-            coordinator?.alignReadingPosition()
+            coordinator?.alignReadingPosition(fromSyncLayoutOrKVO: true)
             coordinator?.alignBottomPositionBeforeDisplayIfArmed()
         }
 
@@ -752,47 +786,126 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         private var displayLink: CADisplayLink?
         private var targetOffsetY: CGFloat = 0
         private var isApplyingOffset = false
+        private var isInSyncLayoutMutation = false
         private var lastTickTimestamp: CFTimeInterval = 0
         private var isEntryPinScheduled: Bool = false
         private var isAnchorApplyScheduled: Bool = false
         private var isBottomLayoutScheduled: Bool = false
-        private var immediateBottomSnapDeadline: CFTimeInterval = 0
+        private var bottomSnapGuard = ChatBottomSnapGuard()
+        private var syncOffsetCircuitBreaker = ChatSyncOffsetCircuitBreaker()
         private var lastObservedAdjustedInsets: UIEdgeInsets = .zero
 
-        func armImmediateBottomSnapForWindowExpansion(duration: CFTimeInterval = 0.4) {
-            immediateBottomSnapDeadline = CACurrentMediaTime() + duration
+        func armImmediateBottomSnapForWindowExpansion(
+            duration: CFTimeInterval = ChatScrollBottomPolicy.expansionSnapWindowDuration
+        ) {
+            bottomSnapGuard.arm(now: CACurrentMediaTime(), duration: duration)
         }
 
-        private var isImmediateBottomSnapArmed: Bool {
-            immediateBottomSnapDeadline > 0 && CACurrentMediaTime() <= immediateBottomSnapDeadline
+        var isImmediateBottomSnapArmed: Bool {
+            bottomSnapGuard.isArmed(now: CACurrentMediaTime())
         }
 
-        private func clearImmediateBottomSnap() {
-            immediateBottomSnapDeadline = 0
+        func clearImmediateBottomSnap() {
+            bottomSnapGuard.clear()
+        }
+
+        /// Returns `true` when this chat screen is actively popping / sliding off-screen or already
+        /// behind another view controller in its enclosing `UINavigationController`.
+        /// Incoming pushes (`toVC === myVC`, non-interactive) return `false` so frame-1 alignment still lands.
+        private func isLeavingInNavigationTransition(for sv: UIScrollView) -> Bool {
+            if scrollHUD.isPoppingBack {
+                return true
+            }
+            guard let myVC = sv.agy_nearestViewController,
+                  let nav = myVC.navigationController else {
+                return false
+            }
+            if let tc = nav.transitionCoordinator {
+                if tc.viewController(forKey: .from) === myVC || tc.isInteractive {
+                    return true
+                }
+            }
+            if nav.topViewController !== myVC {
+                return true
+            }
+            return false
+        }
+
+        /// Applies `contentOffset.y = y` synchronously from a `layoutSubviews` / `placeSubviews` / KVO
+        /// hook behind re-entrancy, pop-transition, and burst/oscillation circuit-breaker protection.
+        /// If UIKit/SwiftUI (`HostingScrollView`) fights the write in a tight loop, the breaker trips
+        /// after a few iterations and falls back to a single deferred async RunLoop turn, preventing
+        /// `CA::Layer::layout_if_needed` from ever spinning 100% CPU into a `0x8BADF00D` Watchdog kill.
+        @discardableResult
+        private func applyOffsetYFromSyncLayoutOrKVO(
+            _ y: CGFloat,
+            on sv: UIScrollView,
+            fallbackSchedule: () -> Void
+        ) -> Bool {
+            guard !isApplyingOffset,
+                  !isInSyncLayoutMutation,
+                  !isLeavingInNavigationTransition(for: sv) else {
+                return false
+            }
+            let currentY = sv.contentOffset.y
+            guard abs(currentY - y) >= 0.5 else {
+                return true
+            }
+            let decision = syncOffsetCircuitBreaker.evaluateSyncWrite(
+                now: CACurrentMediaTime(),
+                currentOffsetY: currentY,
+                targetY: y
+            )
+            switch decision {
+            case .allow:
+                isInSyncLayoutMutation = true
+                applyOffsetY(y, on: sv)
+                isInSyncLayoutMutation = false
+                return true
+            case .tripped(let reason, let writesInBurst, let sameTargetReplays):
+                clearImmediateBottomSnap()
+                DiagnosticLogStore.shared.record(
+                    tag: "Scroll",
+                    message: "Sync offset circuit breaker tripped reason=\(reason) writes=\(writesInBurst) replays=\(sameTargetReplays) curY=\(Int(currentY.rounded())) targetY=\(Int(y.rounded()))",
+                    level: "WARN"
+                )
+                fallbackSchedule()
+                return false
+            case .suppressedInCooldown:
+                return false
+            }
         }
 
         /// Synchronously aligns to the bottom edge before Core Animation composites a frame
-        /// when the bootstrap message window expands into the full history slice.
+        /// when the bootstrap message window expands into the full history slice or during
+        /// initial `.bottom` entry commits (also guarding against iOS 26 HostingScrollView
+        /// overwriting `contentOffset` after `contentSize` has already settled).
         func alignBottomPositionBeforeDisplayIfArmed() {
             guard isImmediateBottomSnapArmed,
                   !isApplyingOffset,
+                  !isInSyncLayoutMutation,
+                  !syncOffsetCircuitBreaker.isInCooldown(now: CACurrentMediaTime()),
                   scrollHUD.bottomPinner === self,
                   scrollHUD.isAutoFollowing,
                   scrollHUD.pendingAnchor == nil,
                   !preserveScrollOnReturn,
                   !scrollHUD.isPacingActive,
+                  !scrollHUD.isKeyboardPinningBottom,
+                  !hasPendingBoundsPin,
                   !scrollHUD.isUserDragging,
                   !scrollHUD.hasUserManuallyScrolledThisVisit,
                   let sv = scrollView,
                   sv.window != nil,
+                  !isLeavingInNavigationTransition(for: sv),
                   !sv.isTracking,
                   !sv.isDragging,
                   !sv.isDecelerating,
+                  sv.refreshControl?.isRefreshing != true,
                   sv.bounds.height > 1,
                   sv.contentSize.height > 0 else {
                 return
             }
-            _ = snapToBottomImmediately()
+            _ = snapToBottomImmediately(fromSyncLayoutOrKVO: true)
         }
 
         var isAnimatingFollow: Bool {
@@ -852,10 +965,15 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if !self.isApplyingOffset,
-                       self.scrollHUD.pendingRefillCompensation != nil,
+                       !self.isInSyncLayoutMutation,
+                       !self.isLeavingInNavigationTransition(for: scrollView),
                        !scrollView.isDragging,
                        !scrollView.isDecelerating {
-                        _ = self.applyPendingRefillDeltaIfNeeded()
+                        if self.scrollHUD.pendingRefillCompensation != nil {
+                            _ = self.applyPendingRefillDeltaIfNeeded(fromSyncLayoutOrKVO: true)
+                        } else if !scrollView.isTracking, self.isImmediateBottomSnapArmed {
+                            self.alignBottomPositionBeforeDisplayIfArmed()
+                        }
                     }
                     self.emitScrollMetricsIfChanged(for: scrollView)
                     self.handleLegacyScrollOffsetChanged(for: scrollView)
@@ -893,6 +1011,14 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
                 }
                 schedulePendingAnchorApply()
             } else {
+                if scrollHUD.isAutoFollowing
+                    && scrollHUD.pendingAnchor == nil
+                    && !scrollHUD.hasUserManuallyScrolledThisVisit
+                    && (scrollHUD.entryPhase == .waitingData || scrollHUD.entryPhase == .settlingBottom) {
+                    armImmediateBottomSnapForWindowExpansion(
+                        duration: ChatScrollBottomPolicy.entryBottomSnapWindowDuration
+                    )
+                }
                 if allowImmediateSnap {
                     snapBottomDuringInitialSettleIfNeeded()
                 }
@@ -901,7 +1027,10 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         }
 
         func handleSafeAreaOrLayoutSettling() {
-            guard let sv = scrollView, !isApplyingOffset, !preserveScrollOnReturn else { return }
+            guard let sv = scrollView,
+                  !isApplyingOffset,
+                  !preserveScrollOnReturn,
+                  !isLeavingInNavigationTransition(for: sv) else { return }
             let insets = sv.adjustedContentInset
             let insetChanged = abs(insets.top - lastObservedAdjustedInsets.top) > 0.5
                 || abs(insets.bottom - lastObservedAdjustedInsets.bottom) > 0.5
@@ -956,28 +1085,39 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         }
 
         func scheduleReadingAlignment() {
-            guard scrollHUD.readingAnchor != nil || scrollHUD.pendingRefillCompensation != nil,
+            guard scrollHUD.layoutAnchor != nil || scrollHUD.pendingRefillCompensation != nil,
                   !readingAlignmentScheduled else { return }
             readingAlignmentScheduled = true
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.readingAlignmentScheduled = false
-                self.alignReadingPosition()
+                self.alignReadingPosition(fromSyncLayoutOrKVO: false)
             }
         }
 
         /// Apply before display when the new row frames are already available.
         /// The coalesced call also covers a size notification preceding placement.
-        func alignReadingPosition() {
-            guard !isApplyingOffset, scrollHUD.bottomPinner === self, !preserveScrollOnReturn else { return }
-            if !scrollHUD.isAutoFollowing,
-               !scrollHUD.isScrollMoving,
-               let anchor = scrollHUD.readingAnchor,
+        func alignReadingPosition(fromSyncLayoutOrKVO: Bool = false) {
+            guard !isApplyingOffset,
+                  !isInSyncLayoutMutation,
+                  scrollHUD.bottomPinner === self,
+                  !preserveScrollOnReturn else { return }
+            if let sv = scrollView, isLeavingInNavigationTransition(for: sv) {
+                return
+            }
+            if fromSyncLayoutOrKVO && syncOffsetCircuitBreaker.isInCooldown(now: CACurrentMediaTime()) {
+                return
+            }
+            if !scrollHUD.isScrollMoving,
+               let anchor = scrollHUD.layoutAnchor,
                let sv = scrollView, sv.window != nil,
                let row = scrollHUD.rowProbeViews[anchor.messageId]?.view,
                row.window === sv.window, row.isDescendant(of: sv), row.bounds.height > 0 {
                 let rect = row.convert(row.bounds, to: sv)
-                if applyClampedOffsetY(targetOffset(for: anchor, row: rect, in: sv)) {
+                if applyClampedOffsetY(
+                    targetOffset(for: anchor, row: rect, in: sv),
+                    fromSyncLayoutOrKVO: fromSyncLayoutOrKVO
+                ) {
                     if scrollHUD.pendingRefillCompensation?.anchor.messageId == anchor.messageId {
                         scrollHUD.pendingRefillCompensation?.lastObservedRowMinY = rect.minY
                         scrollHUD.pendingRefillCompensation?.didCompensateRefill = true
@@ -985,7 +1125,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
                     return
                 }
             }
-            _ = applyPendingRefillDeltaIfNeeded()
+            _ = applyPendingRefillDeltaIfNeeded(fromSyncLayoutOrKVO: fromSyncLayoutOrKVO)
         }
 
         /// Compensates an in-flight window refill synchronously even if the user began touching
@@ -993,8 +1133,9 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         /// `HostingScrollView.updateContext` jumped `contentOffset` during slice replacement),
         /// keeping the anchor row pixel-locked under the finger.
         @discardableResult
-        func applyPendingRefillDeltaIfNeeded() -> Bool {
+        func applyPendingRefillDeltaIfNeeded(fromSyncLayoutOrKVO: Bool = false) -> Bool {
             guard !isApplyingOffset,
+                  !isInSyncLayoutMutation,
                   scrollHUD.bottomPinner === self,
                   !preserveScrollOnReturn,
                   !scrollHUD.isAutoFollowing,
@@ -1006,9 +1147,13 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
                 return false
             }
             guard let sv = scrollView, sv.window != nil,
+                  !isLeavingInNavigationTransition(for: sv),
                   sv.bounds.height > 1, sv.contentSize.height > 0,
                   let row = scrollHUD.rowProbeViews[pending.anchor.messageId]?.view,
                   row.window === sv.window, row.isDescendant(of: sv), row.bounds.height > 0 else {
+                return false
+            }
+            if fromSyncLayoutOrKVO && syncOffsetCircuitBreaker.isInCooldown(now: CACurrentMediaTime()) {
                 return false
             }
             let rect = row.convert(row.bounds, to: sv)
@@ -1024,14 +1169,21 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             guard rowShifted || (!sv.isDragging && !sv.isDecelerating && offsetDrifted) else {
                 return false
             }
-            pending.lastObservedRowMinY = rect.minY
-            pending.didCompensateRefill = true
-            scrollHUD.pendingRefillCompensation = pending
 
             stopAllAnimations()
             if offsetDrifted {
-                applyOffsetY(clamped, on: sv)
+                if fromSyncLayoutOrKVO {
+                    let applied = applyOffsetYFromSyncLayoutOrKVO(clamped, on: sv) { [weak self] in
+                        self?.scheduleReadingAlignment()
+                    }
+                    guard applied else { return false }
+                } else {
+                    applyOffsetY(clamped, on: sv)
+                }
             }
+            pending.lastObservedRowMinY = rect.minY
+            pending.didCompensateRefill = true
+            scrollHUD.pendingRefillCompensation = pending
             return true
         }
 
@@ -1073,6 +1225,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             guard let sv = scrollView,
                   !isApplyingOffset,
                   !preserveScrollOnReturn,
+                  !isLeavingInNavigationTransition(for: sv),
                   scrollHUD.entryPhase == .anchoringTarget,
                   let anchor = scrollHUD.pendingAnchor,
                   !scrollHUD.hasUserManuallyScrolledThisVisit,
@@ -1101,12 +1254,16 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
 
             // 若是新未读 Agent 回复开头且该回复短到对齐后已自然触底，直接归位跟底态、不弹回底按钮
             let targetNearBottom: Bool
-            if anchor.isUnreadReplyStart && scrollHUD.includesTail && (maxY <= minY + 1 || maxY - clamped <= 24) {
+            if anchor.isUnreadReplyStart && scrollHUD.includesTail && (maxY <= minY + 1 || maxY - clamped <= ChatScrollBottomPolicy.unreadShortReplyBottomThreshold) {
                 scrollHUD.mode = .followingBottom
                 targetNearBottom = true
             } else {
                 scrollHUD.mode = .userBrowsing
-                targetNearBottom = scrollHUD.includesTail && (maxY <= minY + 1 || maxY - clamped <= 48)
+                targetNearBottom = ChatScrollBottomPolicy.isAtBottom(
+                    distanceFromBottom: max(0, maxY - clamped),
+                    includesTail: scrollHUD.includesTail,
+                    isContentFitting: maxY <= minY + 1
+                )
             }
             if scrollHUD.isNearBottom != targetNearBottom {
                 DispatchQueue.main.async { [weak self] in
@@ -1130,17 +1287,23 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         func snapBottomDuringInitialSettleIfNeeded() {
             guard let sv = scrollView,
                   !isApplyingOffset,
+                  !isLeavingInNavigationTransition(for: sv),
                   hasScrollableContent,
                   !preserveScrollOnReturn,
                   scrollHUD.isAutoFollowing,
                   scrollHUD.pendingAnchor == nil,
-                  (scrollHUD.entryPhase == .waitingData || scrollHUD.entryPhase == .settlingBottom),
+                  (scrollHUD.entryPhase == .waitingData
+                      || scrollHUD.entryPhase == .settlingBottom
+                      || isImmediateBottomSnapArmed),
                   !scrollHUD.isPacingActive,
+                  !scrollHUD.isKeyboardPinningBottom,
+                  !hasPendingBoundsPin,
                   !scrollHUD.hasUserManuallyScrolledThisVisit,
                   !scrollHUD.isUserDragging,
                   !sv.isTracking,
                   !sv.isDragging,
                   !sv.isDecelerating,
+                  sv.refreshControl?.isRefreshing != true,
                   sv.bounds.height > 1,
                   sv.contentSize.height > 0 else {
                 return
@@ -1186,7 +1349,9 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             isEntryPinScheduled = false
             isAnchorApplyScheduled = false
             isBottomLayoutScheduled = false
+            isInSyncLayoutMutation = false
             clearImmediateBottomSnap()
+            syncOffsetCircuitBreaker.reset()
             lastObservedAdjustedInsets = .zero
             lastEmittedScrollMetrics = nil
             contentOffsetObservation?.invalidate()
@@ -1233,10 +1398,11 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
 
         /// 同帧原子贴底（无动画、零跳变）：用于入口对齐、宽窄屏切换等非流式校准。
         @discardableResult
-        func snapToBottomImmediately() -> Bool {
+        func snapToBottomImmediately(fromSyncLayoutOrKVO: Bool = false) -> Bool {
             guard let sv = scrollView,
                   hasScrollableContent,
                   !preserveScrollOnReturn,
+                  !isLeavingInNavigationTransition(for: sv),
                   !scrollHUD.isUserDragging,
                   !sv.isTracking,
                   !sv.isDragging,
@@ -1250,6 +1416,11 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             guard maxY > minY + 1 else { return true }
             stopAllAnimations()
             if abs(sv.contentOffset.y - maxY) >= 0.5 {
+                if fromSyncLayoutOrKVO {
+                    return applyOffsetYFromSyncLayoutOrKVO(maxY, on: sv) { [weak self] in
+                        self?.scheduleEntryBottomPin()
+                    }
+                }
                 applyOffsetY(maxY, on: sv)
             }
             return true
@@ -1312,6 +1483,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
 
         private func handleBoundsHeightChange(scrollView: UIScrollView, oldHeight: CGFloat, newHeight: CGFloat) {
             guard !isApplyingOffset,
+                  !isLeavingInNavigationTransition(for: scrollView),
                   hasScrollableContent,
                   !preserveScrollOnReturn,
                   !scrollHUD.isUserDragging,
@@ -1517,6 +1689,7 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             case .began:
                 // 手指刚触屏拖动：立即中止一切程序化追底与进场定位，绝对不和手指抢方向盘
                 clearImmediateBottomSnap()
+                syncOffsetCircuitBreaker.reset()
                 stopAllAnimations()
                 cancelLegacyScrollIdleCheck()
                 scrollHUD.markUserManualControl()
@@ -1566,10 +1739,12 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
         }
 
         private func handleContentSizeChange(scrollView: UIScrollView, oldSize: CGSize, newSize: CGSize) {
-            guard !isApplyingOffset else { return }
-            guard hasScrollableContent, !preserveScrollOnReturn else { return }
+            guard !isApplyingOffset, !isInSyncLayoutMutation else { return }
+            guard hasScrollableContent,
+                  !preserveScrollOnReturn,
+                  !isLeavingInNavigationTransition(for: scrollView) else { return }
 
-            alignReadingPosition()
+            alignReadingPosition(fromSyncLayoutOrKVO: true)
             scheduleReadingAlignment()
             if scrollView.isDragging {
                 let translationY = scrollView.panGestureRecognizer.translation(in: scrollView).y
@@ -1614,18 +1789,21 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             let newMaxY = max(minY, newH - boundsH + bottomInset)
             let currentY = scrollView.contentOffset.y
 
-            // 0. 首帧精简窗口扩充为完整窗口时的同帧原子贴底（先于 Core Animation 合成，杜绝 1 帧闪跳）
+            // 0. 首帧精简窗口扩充为完整窗口或进场落底期的同帧原子贴底（先于 Core Animation 合成，杜绝 1 帧闪跳）。
+            //    严禁在首次 `newH > oldH` 时提前撤防：长对话扩窗后 Markdown/代码块/折叠卡/图片常分多轮收敛，
+            //    且 iOS 26 HostingScrollView 可能在布局尾声回写旧 contentOffset，须由时间窗 + 触摸即撤防统一兜底。
             if isImmediateBottomSnapArmed
                 && scrollHUD.isAutoFollowing
                 && scrollHUD.pendingAnchor == nil
                 && !scrollHUD.isPacingActive
+                && !scrollHUD.isKeyboardPinningBottom
+                && !hasPendingBoundsPin
                 && !scrollHUD.hasUserManuallyScrolledThisVisit {
-                if newH > oldH + 0.5 {
-                    clearImmediateBottomSnap()
-                }
                 if newMaxY > minY + 1 && abs(scrollView.contentOffset.y - newMaxY) >= 0.5 {
                     stopAllAnimations()
-                    applyOffsetY(newMaxY, on: scrollView)
+                    _ = applyOffsetYFromSyncLayoutOrKVO(newMaxY, on: scrollView) { [weak self] in
+                        self?.scheduleEntryBottomPin()
+                    }
                 }
                 scheduleEntryBottomPin()
                 return
@@ -1791,9 +1969,10 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
 
         /// 无动画精准定位到指定内容偏移（自动钳制在合法 `[minY, maxY]` 内），用于规则 4 恢复离开时的阅读高度。
         @discardableResult
-        func applyClampedOffsetY(_ rawY: CGFloat) -> Bool {
+        func applyClampedOffsetY(_ rawY: CGFloat, fromSyncLayoutOrKVO: Bool = false) -> Bool {
             guard let sv = scrollView,
                   !preserveScrollOnReturn,
+                  !isLeavingInNavigationTransition(for: sv),
                   !scrollHUD.isUserDragging,
                   !sv.isTracking,
                   !sv.isDragging,
@@ -1807,6 +1986,11 @@ struct ChatScrollBottomPinner: UIViewRepresentable {
             let clamped = min(max(rawY, minY), maxY)
             stopAllAnimations()
             if abs(sv.contentOffset.y - clamped) >= 0.5 {
+                if fromSyncLayoutOrKVO {
+                    return applyOffsetYFromSyncLayoutOrKVO(clamped, on: sv) { [weak self] in
+                        self?.scheduleReadingAlignment()
+                    }
+                }
                 applyOffsetY(clamped, on: sv)
             }
             return true
@@ -2016,9 +2200,9 @@ struct ChatRowFrameProbe: UIViewRepresentable {
             if hud.rowProbeViews[messageId]?.view !== self {
                 hud.rowProbeViews[messageId] = WeakUIViewBox(self)
             }
-            if hud.readingAnchor?.messageId == messageId || hud.pendingRefillCompensation?.anchor.messageId == messageId {
-                if allowSyncAlignment {
-                    hud.bottomPinner?.alignReadingPosition()
+            if hud.layoutAnchor?.messageId == messageId || hud.pendingRefillCompensation?.anchor.messageId == messageId {
+                if allowSyncAlignment && !hud.isPoppingBack {
+                    hud.bottomPinner?.alignReadingPosition(fromSyncLayoutOrKVO: true)
                 }
                 hud.bottomPinner?.scheduleReadingAlignment()
             }

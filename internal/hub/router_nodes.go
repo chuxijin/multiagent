@@ -176,12 +176,23 @@ func (h *Hub) handleHubNodes(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if req.ID != "" && h.isVirtualNode(req.ID) {
+			writeJSONError(w, http.StatusBadRequest, "node id conflicts with built-in virtual node")
+			return
+		}
 		enabled := true
 		if req.Enabled != nil {
 			enabled = *req.Enabled
 		}
+		reqID := SanitizeNodeID(req.ID)
+		if isReservedBuiltInNodeID(reqID) || h.isVirtualNode(reqID) {
+			reqID = SanitizeNodeID(req.Name)
+			if isReservedBuiltInNodeID(reqID) || h.isVirtualNode(reqID) {
+				reqID = "node-" + randomHex(4)
+			}
+		}
 		cfg, err := h.store.UpsertNode(NodeConfig{
-			ID:      req.ID,
+			ID:      reqID,
 			Name:    req.Name,
 			BaseURL: baseURL,
 			Token:   strings.TrimSpace(req.Token),
@@ -191,6 +202,10 @@ func (h *Hub) handleHubNodes(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if !cfg.Enabled {
+			h.stopRemoteEventWatcher(cfg.ID)
+			h.purgeNodeIndices(cfg.ID)
 		}
 		h.probeNodeAndRefresh(cfg)
 		respNode := cfg
@@ -215,12 +230,12 @@ func (h *Hub) handleHubNodes(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "node id is required")
 			return
 		}
-		if h.isVirtualNode(id) {
-			writeJSONError(w, http.StatusBadRequest, "cannot remove built-in virtual node")
-			return
-		}
 		node, ok := h.store.GetNode(id)
-		if !ok {
+		if !ok || (h.isVirtualNode(id) && !strings.EqualFold(node.ID, id)) {
+			if h.isVirtualNode(id) {
+				writeJSONError(w, http.StatusBadRequest, "cannot remove built-in virtual node")
+				return
+			}
 			writeJSONError(w, http.StatusNotFound, "node not found")
 			return
 		}
@@ -297,7 +312,8 @@ func (h *Hub) handleNodeRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "forbidden: hub node registration is restricted to direct LAN callers")
 		return
 	}
-	if h.registerRL != nil && !h.registerRL.Allow("hub_reg:"+auth.ExtractClientIP(r), 20, time.Minute) {
+	rateKey := auth.RateLimitKeyIP(auth.ExtractClientIP(r))
+	if h.registerRL != nil && (!h.registerRL.Allow("hub_reg:"+rateKey, 20, time.Minute) || !h.registerRL.Allow("hub_reg:global", 60, time.Minute)) {
 		writeJSONError(w, http.StatusTooManyRequests, "too many registration attempts")
 		return
 	}
@@ -345,10 +361,16 @@ func (h *Hub) handleNodeRegister(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// Block non-loopback LAN callers from registering Hub-local loopback addresses (Hub loopback SSRF).
+	// Block non-loopback LAN callers from registering Hub-local loopback addresses (including
+	// "localhost") or unverified mDNS *.local hostnames that could rebind to loopback/metadata/public IPs.
 	if parsedBase, pErr := url.Parse(baseURL); pErr == nil && !auth.IsLoopbackAddr(r.RemoteAddr) {
-		if auth.IsLoopbackAddr(parsedBase.Hostname()) {
+		host := parsedBase.Hostname()
+		if isLoopbackHost(host) {
 			writeJSONError(w, http.StatusForbidden, "forbidden: non-loopback caller cannot register loopback base_url")
+			return
+		}
+		if !auth.IsPrivateLANAddr(host) {
+			writeJSONError(w, http.StatusForbidden, "forbidden: non-loopback caller must register a literal private LAN IP")
 			return
 		}
 	}
@@ -358,10 +380,10 @@ func (h *Hub) handleNodeRegister(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = nodeID
 	}
-	if nodeID == "" || strings.EqualFold(nodeID, LocalNodeID) {
+	if isReservedBuiltInNodeID(nodeID) || h.isVirtualNode(nodeID) {
 		nodeID = SanitizeNodeID(name)
 	}
-	if nodeID == "" || strings.EqualFold(nodeID, LocalNodeID) {
+	if isReservedBuiltInNodeID(nodeID) || h.isVirtualNode(nodeID) {
 		nodeID = "node-" + randomHex(4)
 	}
 
@@ -567,18 +589,35 @@ func (h *Hub) dispatchNodeEvent(node NodeConfig, ev NodeEventPayload) {
 				if nodeName != "" && d.Title != "" && !strings.HasPrefix(d.Title, prefix) {
 					d.Title = prefix + d.Title
 				}
-				h.opts.Notifier.LiveActivity().EnqueueLatest(&d)
+				if ev.ExistingOnly {
+					h.opts.Notifier.LiveActivity().EnqueueExistingLatest(&d)
+				} else {
+					h.opts.Notifier.LiveActivity().EnqueueLatest(&d)
+				}
 			}
 		}
 
 	case "live_activity_end":
-		if h.opts.Notifier != nil && h.opts.Notifier.LiveActivity() != nil && ev.CascadeID != "" {
+		if h.opts.Notifier != nil && ev.CascadeID != "" {
 			title := ev.Title
 			prefix := "[" + nodeName + "] "
 			if nodeName != "" && title != "" && !strings.HasPrefix(title, prefix) {
 				title = prefix + title
 			}
-			go h.opts.Notifier.LiveActivity().EndSession(context.Background(), ev.CascadeID, title, ev.EndState, ev.TotalSteps)
+			if ev.Immediate {
+				go h.opts.Notifier.EmitLiveEndImmediate(context.Background(), ev.CascadeID, title, ev.EndState, ev.TotalSteps)
+			} else {
+				go h.opts.Notifier.EmitLiveEnd(context.Background(), ev.CascadeID, title, ev.EndState, ev.TotalSteps)
+			}
+		}
+
+	case "cascade_read":
+		if h.opts.Notifier != nil && ev.CascadeID != "" {
+			var readAt time.Time
+			if ev.ReadAtUnixNano > 0 {
+				readAt = time.Unix(0, ev.ReadAtUnixNano)
+			}
+			go h.opts.Notifier.OnCascadeRead(ev.CascadeID, readAt)
 		}
 	}
 }

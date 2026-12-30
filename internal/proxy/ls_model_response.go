@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -362,6 +363,12 @@ func isResolvedProxyFakeIPSet(ips []net.IPAddr) bool {
 	return hasV4Fake || allKnownV6Fake
 }
 
+var (
+	aiAssistNAT64WellKnownPrefix = netip.MustParsePrefix("64:ff9b::/96")
+	aiAssistNAT64LocalPrefix     = netip.MustParsePrefix("64:ff9b:1::/48")
+	aiAssistSIITPrefix           = netip.MustParsePrefix("::ffff:0:0:0/96")
+)
+
 func isBlockedAIAssistIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -379,8 +386,23 @@ func isBlockedAIAssistIP(ip net.IP) bool {
 		if ip4.Equal(aliIMDS) || ip4.Equal(oracleIMDS) {
 			return true
 		}
-	} else if ip.Equal(awsIPv6IMDS) {
-		return true
+	} else {
+		if ip.Equal(awsIPv6IMDS) {
+			return true
+		}
+		if addr, ok := netip.AddrFromSlice(ip.To16()); ok {
+			addr = addr.Unmap()
+			if aiAssistNAT64LocalPrefix.Contains(addr) {
+				return true
+			}
+			if aiAssistNAT64WellKnownPrefix.Contains(addr) || aiAssistSIITPrefix.Contains(addr) {
+				b := addr.As16()
+				embedded := net.IPv4(b[12], b[13], b[14], b[15])
+				if embedded.IsLoopback() || embedded.IsUnspecified() || isBlockedAIAssistIP(embedded) {
+					return true
+				}
+			}
+		}
 	}
 	return ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
 }
@@ -634,6 +656,15 @@ func checkAIAssistResolvedIPsWithPolicy(ips []net.IPAddr, port int, isProtectedP
 	return nil
 }
 
+type aiAssistProxyTransportKey struct {
+	proxyURL string
+	scheme   string
+	host     string
+	rootCAs  *x509.CertPool
+}
+
+const maxAIAssistProxyTransports = 32
+
 type guardedAIAssistRoundTripper struct {
 	directTransport *http.Transport
 	dialer          *net.Dialer
@@ -642,6 +673,23 @@ type guardedAIAssistRoundTripper struct {
 	fallbackProxy   func(*http.Request) *url.URL
 	lookupIP        func(ctx context.Context, host string) ([]net.IPAddr, error)
 	dialContext     func(ctx context.Context, network, addr string) (net.Conn, error)
+
+	proxyTrMu       sync.Mutex
+	proxyTransports map[aiAssistProxyTransportKey]*http.Transport
+}
+
+func (rt *guardedAIAssistRoundTripper) CloseIdleConnections() {
+	if rt == nil {
+		return
+	}
+	if rt.directTransport != nil {
+		rt.directTransport.CloseIdleConnections()
+	}
+	rt.proxyTrMu.Lock()
+	for _, tr := range rt.proxyTransports {
+		tr.CloseIdleConnections()
+	}
+	rt.proxyTrMu.Unlock()
 }
 
 func (rt *guardedAIAssistRoundTripper) resolveIPs(ctx context.Context, host string) ([]net.IPAddr, error) {
@@ -668,11 +716,52 @@ func (rt *guardedAIAssistRoundTripper) roundTripDirectWithDialBudget(req *http.R
 	return rt.directTransport.RoundTrip(req.WithContext(ctx))
 }
 
+func (rt *guardedAIAssistRoundTripper) getProxyTransport(proxyURL *url.URL, reqScheme, origHostname string) *http.Transport {
+	var rootCAs *x509.CertPool
+	if rt != nil && rt.directTransport != nil && rt.directTransport.TLSClientConfig != nil {
+		rootCAs = rt.directTransport.TLSClientConfig.RootCAs
+	}
+	key := aiAssistProxyTransportKey{
+		proxyURL: proxyURL.String(),
+		scheme:   strings.ToLower(reqScheme),
+		host:     strings.ToLower(origHostname),
+		rootCAs:  rootCAs,
+	}
+
+	rt.proxyTrMu.Lock()
+	if tr, ok := rt.proxyTransports[key]; ok {
+		rt.proxyTrMu.Unlock()
+		return tr
+	}
+	tr := rt.newProxyTransport(proxyURL, reqScheme, origHostname)
+	if rt.proxyTransports == nil {
+		rt.proxyTransports = make(map[aiAssistProxyTransportKey]*http.Transport, 4)
+	}
+	var evicted []*http.Transport
+	if len(rt.proxyTransports) >= maxAIAssistProxyTransports {
+		evicted = make([]*http.Transport, 0, len(rt.proxyTransports))
+		for k, old := range rt.proxyTransports {
+			evicted = append(evicted, old)
+			delete(rt.proxyTransports, k)
+		}
+	}
+	rt.proxyTransports[key] = tr
+	rt.proxyTrMu.Unlock()
+
+	for _, old := range evicted {
+		old.CloseIdleConnections()
+	}
+	return tr
+}
+
 func (rt *guardedAIAssistRoundTripper) newProxyTransport(proxyURL *url.URL, reqScheme, origHostname string) *http.Transport {
 	tr := &http.Transport{
 		Proxy:               http.ProxyURL(proxyURL),
 		TLSHandshakeTimeout: 8 * time.Second,
-		DisableKeepAlives:   true,
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 4,
+		IdleConnTimeout:     60 * time.Second,
+		ForceAttemptHTTP2:   true,
 	}
 	if strings.EqualFold(reqScheme, "https") {
 		tlsCfg := &tls.Config{
@@ -841,7 +930,7 @@ func (rt *guardedAIAssistRoundTripper) roundTripViaProxy(req *http.Request, prox
 	if strings.EqualFold(req.URL.Scheme, "https") && isBuiltinPublicTranslateHost(host) {
 		fwdReq := req.Clone(req.Context())
 		fwdReq.Host = origHostHeader
-		tr := rt.newProxyTransport(proxyURL, req.URL.Scheme, origHostname)
+		tr := rt.getProxyTransport(proxyURL, req.URL.Scheme, origHostname)
 		return tr.RoundTrip(fwdReq)
 	}
 
@@ -875,7 +964,7 @@ func (rt *guardedAIAssistRoundTripper) roundTripViaProxy(req *http.Request, prox
 	if allowFakeIP && isResolvedProxyFakeIPSet(ips) {
 		fwdReq := req.Clone(req.Context())
 		fwdReq.Host = origHostHeader
-		tr := rt.newProxyTransport(proxyURL, req.URL.Scheme, origHostname)
+		tr := rt.getProxyTransport(proxyURL, req.URL.Scheme, origHostname)
 		return tr.RoundTrip(fwdReq)
 	}
 
@@ -924,7 +1013,7 @@ func (rt *guardedAIAssistRoundTripper) roundTripViaProxy(req *http.Request, prox
 			pinnedReq.URL.Opaque = "//" + pinnedHostPort + escapedPath
 		}
 
-		tr := rt.newProxyTransport(proxyURL, req.URL.Scheme, origHostname)
+		tr := rt.getProxyTransport(proxyURL, req.URL.Scheme, origHostname)
 		resp, rErr := tr.RoundTrip(pinnedReq)
 		if rErr == nil {
 			return resp, nil
